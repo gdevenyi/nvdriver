@@ -29,6 +29,7 @@ extern void nv_rs_modeset_notify_resume(u32 gpu_id);
 #ifndef NV_RS_PCI_TEST_EDU
 extern bool nv_rs_uvm_bridge_gpu_uuid_by_id(u32 gpu_id, u8 *uuid_out);
 extern bool nv_rs_rmapi_mark_gpu_quiesced(u32 gpu_id);
+extern void nv_rs_uvm_notify_gpu_remove_uuid(const u8 *uuid);
 extern void nv_rs_uvm_release_retained_backing_uuid(const u8 *uuid);
 #endif
 
@@ -162,6 +163,10 @@ static void nv_rs_remove(struct pci_dev *pdev)
     nv_rs_rmapi_node_gpu_remove(pdev);
     pci_set_drvdata(pdev, NULL);
 #ifndef NV_RS_PCI_TEST_EDU
+    /* Stop and drain any bridge BAR0 poller targeting this GPU BEFORE
+     * nv_rs_gpu_owner_remove_quiesce drops the PCI lease and unmaps BAR0. */
+    if (has_uuid)
+        nv_rs_uvm_notify_gpu_remove_uuid(gpu_uuid);
     pci_dma_safe = nv_rs_gpu_owner_remove_quiesce(owner, has_uuid);
     if (pci_dma_safe && has_uuid && nv_rs_rmapi_mark_gpu_quiesced(gpu_id))
         nv_rs_uvm_release_retained_backing_uuid(gpu_uuid);

@@ -832,9 +832,16 @@ impl UvmInterfaceRegistry {
         };
         // Reclaim live caller allocations belonging to this VA space without dropping any
         // in-place quarantined fallback slots (which are reclaimed or detached separately).
-        for alloc in self.allocs.iter_mut() {
-            if alloc.is_some_and(|a| !a.quarantined && a.va_space_handle == va_space) {
-                *alloc = None;
+        // Return internal GPU VA for non-hardware-mapped allocations before deleting their
+        // records so repeated alloc + VAS-destroy cycles cannot exhaust the internal VA window.
+        for idx in 0..self.allocs.len() {
+            if let Some(a) = self.allocs[idx] {
+                if !a.quarantined && a.va_space_handle == va_space {
+                    self.allocs[idx] = None;
+                    if !a.hw_mapped && a.gpu_va != 0 && a.length != 0 {
+                        self.release_internal_gpu_va(a.gpu_va, a.length);
+                    }
+                }
             }
         }
         // When no live hardware PDB was programmed (e.g. unit/edu mode), reclaim any
@@ -2485,6 +2492,47 @@ impl UvmInterfaceRegistry {
 
     /// Purges every `teardown_failed` channel for `gpu_id` after GPU quiescence is confirmed,
     /// returning any retained GPFIFO VA reservations to the internal allocator.
+    /// Records an unpublished channel's unconfirmed GPFIFO VA reservation in GPU-scoped
+    /// quarantine before discarding (or detaching on overflow) `channel`, so confirmed GPU
+    /// quiescence always returns `(gpfifo_va, gpfifo_len)` to the internal GPU VA window.
+    pub fn quarantine_unpublished_gpfifo(
+        &mut self,
+        channel: u64,
+        gpu_id: u32,
+        gpfifo_va: u64,
+        gpfifo_len: u64,
+    ) {
+        if gpfifo_va != 0 && gpfifo_len != 0 {
+            if let Some(qi) = self.quarantined_allocs.iter().position(Option::is_none) {
+                self.quarantined_allocs[qi] = Some(QuarantinedAllocSlot {
+                    va_space_handle: 0,
+                    gpu_id,
+                    gpu_va: gpfifo_va,
+                    length: gpfifo_len,
+                    ptes_cleared: false,
+                });
+                let _ = self.channel_destroy(channel);
+                return;
+            }
+            for slot in self.channels.iter_mut() {
+                if let Some(c) = slot.as_mut() {
+                    if c.handle == channel {
+                        c.tsg_handle = 0;
+                        c.hw_gpu_id = gpu_id;
+                        c.hw_inst_phys = 0;
+                        c.hw_gpfifo_va = gpfifo_va;
+                        c.hw_gpfifo_len = gpfifo_len;
+                        c.hw_vas_pde3 = 0;
+                        c.hw_vas_pde0 = 0;
+                        c.teardown_failed = true;
+                        return;
+                    }
+                }
+            }
+        }
+        let _ = self.channel_destroy(channel);
+    }
+
     pub fn purge_teardown_failed_channels(&mut self, gpu_id: u32) -> usize {
         let mut purged = 0usize;
         for idx in 0..self.channels.len() {
@@ -3958,5 +4006,48 @@ mod tests {
             reg.alloc_internal_gpu_va(0x2000_0000, 0x1000),
             Some(0x1_0000_0000)
         );
+        reg.release_internal_gpu_va(0x1_0000_0000, 0x2000_0000);
+
+        // Unpublished channel GPFIFO quarantine (normal + overflow) returns VA on GPU quiescence.
+        let ch_q = reg
+            .channel_allocate(
+                tsg,
+                UvmGpuChannelAllocParams {
+                    num_gp_fifo_entries: 64,
+                    gp_fifo_loc: 1,
+                    gp_put_loc: 1,
+                },
+            )
+            .unwrap();
+        let gp_q = reg.alloc_internal_gpu_va(0x2000, 0x1000).unwrap();
+        reg.quarantine_unpublished_gpfifo(ch_q, 7, gp_q, 0x2000);
+        assert_eq!(reg.alloc_internal_gpu_va(0x2000_0000, 0x1000), None);
+        reg.reclaim_quarantined_allocs_for_gpu(7);
+        assert_eq!(
+            reg.alloc_internal_gpu_va(0x2000_0000, 0x1000),
+            Some(0x1_0000_0000)
+        );
+        reg.release_internal_gpu_va(0x1_0000_0000, 0x2000_0000);
+
+        // Repeated 64 MiB unmapped FB alloc + address_space_destroy without memory_free must not
+        // exhaust the 512 MiB internal VA window across >8 cycles.
+        let mut info = UvmGpuAllocInfo {
+            gpu_phys_offset: 0,
+            page_size: 4096,
+            alignment: 4096,
+            b_contiguous_phys_alloc: 0,
+            b_mem_grows_down: 0,
+            b_persistent_vidmem: 0,
+            h_phys_handle: 0,
+            b_unprotected: 0,
+        };
+        for _ in 0..10 {
+            let (v, _) = reg
+                .address_space_create(d, 0x1000_0000, 0x1_0000_0000, false)
+                .unwrap();
+            let va = reg.memory_alloc_fb(v, 0x0400_0000, &mut info).unwrap();
+            assert!(va >= 0x1_0000_0000);
+            assert_eq!(reg.address_space_destroy(v), NvStatus::OK);
+        }
     }
 }

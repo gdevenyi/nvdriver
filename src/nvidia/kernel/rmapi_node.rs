@@ -2491,6 +2491,23 @@ pub(crate) unsafe fn uvm_hw_disable_preempt_ce_channel(
 }
 
 #[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn uvm_hw_forget_ce_runlist_channel(gpu_id: u32, runlist: u32, hw_chid: u32) {
+    unsafe {
+        unsafe extern "C" {
+            fn nv_rs_rmapi_node_lock();
+            fn nv_rs_rmapi_node_unlock();
+        }
+        nv_rs_rmapi_node_lock();
+        (&mut *ptr::addr_of_mut!(LIVE_ENGINES))
+            .remove_uvm_runlist_channel(gpu_id, runlist, hw_chid);
+        nv_rs_rmapi_node_unlock();
+    }
+}
+
+#[cfg(nv_rs_edu_guest)]
+pub(crate) unsafe fn uvm_hw_forget_ce_runlist_channel(_gpu_id: u32, _runlist: u32, _hw_chid: u32) {}
+
+#[cfg(not(nv_rs_edu_guest))]
 pub(crate) unsafe fn uvm_hw_finish_unbind_ce_channel(
     gpu_id: u32,
     hw_chid: u32,
@@ -2630,6 +2647,16 @@ pub unsafe extern "C" fn nv_rs_rmapi_mark_gpu_quiesced(gpu_id: u32) -> bool {
         }
         nv_rs_rmapi_node_lock();
         let marked = (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).mark_pci_quiesced(gpu_id);
+        if marked {
+            let node_ptr = RMAPI_NODE_PTR;
+            if !node_ptr.is_null() {
+                let node = &mut *node_ptr;
+                let mut os = KernelOs;
+                node.classes
+                    .memory
+                    .release_dma_quarantine_for_gpu(gpu_id, &mut os);
+            }
+        }
         nv_rs_rmapi_node_unlock();
         marked
     }

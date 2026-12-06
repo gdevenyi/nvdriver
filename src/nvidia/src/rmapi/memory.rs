@@ -2118,10 +2118,6 @@ pub struct Table<A: RmAlloc = DefaultAlloc> {
     /// O(1) chained hash index over `dma_mappings` keyed by `(client, dma_base_key(base))`.
     dma_index: HandleIndex<A>,
     pub last_unmap_dma_size: u64,
-    /// `true` when the most recent `take_dma_va` removed a software-only fallback record
-    /// (`mapped_size == 0`) that never installed GPU PTEs, preventing GA10x native unmap from
-    /// inferring a fallback range and clearing unrelated PTEs.
-    pub last_unmap_was_software_only: bool,
     /// Backings currently pinned by in-flight FD export slots (prevents premature release
     /// when the exporting handle is freed before the peer imports the FD).
     export_pins: Slab<(u32, Backing), 0, A>,
@@ -2195,7 +2191,6 @@ impl<A: RmAlloc> Table<A> {
             dma_mappings: Slab::new(),
             dma_index: HandleIndex::new(),
             last_unmap_dma_size: 0,
-            last_unmap_was_software_only: false,
             export_pins: Slab::new(),
             dma_quarantine_pins: Slab::new(),
             scatter_segments: Slab::new(),
@@ -3359,7 +3354,6 @@ impl<A: RmAlloc> Table<A> {
         req_size: u64,
     ) -> Result<Option<u64>, NvStatus> {
         self.last_unmap_dma_size = 0;
-        self.last_unmap_was_software_only = false;
         let key = dma_base_key(va);
         let slot = if self.dma_index.is_active() {
             self.dma_index.find(client, key, |s| {
@@ -3413,7 +3407,6 @@ impl<A: RmAlloc> Table<A> {
                 return Ok(None);
             };
             self.last_unmap_dma_size = removed.mapped_size;
-            self.last_unmap_was_software_only = removed.mapped_size == 0;
             return Ok(Some(removed.mapped_size));
         }
         // Prefix partial unmap: keep the remaining `[new_base ..= last]` VA range reserved

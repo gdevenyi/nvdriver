@@ -31,26 +31,47 @@ if [ "$UNLOAD" = "1" ]; then
       sudo rm -f -- "$f"
     fi
   done
+  deps_loaded=0
   for m in nvidia_rs_drm nvidia_rs_modeset nvidia_rs_peermem nvidia_rs_modeset_bridge nvidia_rs_uvm_bridge; do
     # A short-circuiting grep can give lsmod SIGPIPE under pipefail.
     module_list=$(lsmod)
     if grep -q "^$m " <<<"$module_list"; then
-      sudo rmmod "$m" 2>/dev/null || echo "WARN: $m is in use and stays loaded until the next boot (sudo fuser -v /dev/nvidia*)." >&2
+      if ! sudo rmmod "$m" 2>/dev/null; then
+        echo "WARN: $m is in use and stays loaded until the next boot (sudo fuser -v /dev/nvidia*)." >&2
+        deps_loaded=1
+      fi
     fi
   done
-  # Unbind every PCI device from nvidia_rs before rmmod so nv_rs_remove() stops
-  # runtimes, confirms hardware/PCI DMA quiescence, and releases any retained
-  # devinit or UVM backing pins when DMA is verified safe.
-  if [ -d /sys/bus/pci/drivers/nvidia_rs ]; then
-    for dev in /sys/bus/pci/drivers/nvidia_rs/0*; do
-      [ -e "$dev" ] || continue
-      bdf=$(basename "$dev")
-      printf '%s' "$bdf" | sudo tee /sys/bus/pci/drivers/nvidia_rs/unbind >/dev/null 2>&1 || true
-    done
-  fi
   module_list=$(lsmod)
   if grep -q "^nvidia_rs " <<<"$module_list"; then
-    sudo rmmod nvidia_rs 2>/dev/null || echo "WARN: nvidia_rs is in use and stays loaded until the next boot (sudo fuser -v /dev/nvidia*)." >&2
+    if ! sudo rmmod nvidia_rs 2>/dev/null; then
+      # Only unbind PCI devices to drain retained devinit/UVM pins when no
+      # dependent module, kernel holder, or open /dev/nvidia* client remains
+      # attached (never tearing down BAR0 under nvidia_rs_uvm_bridge or
+      # interrupting active users).
+      holders=$(ls -A /sys/module/nvidia_rs/holders 2>/dev/null || true)
+      open_clients=$(sudo sh -c '
+        found=0
+        for fd in /proc/[0-9]*/fd/*; do
+          [ -L "$fd" ] || continue
+          target=$(readlink "$fd" 2>/dev/null || true)
+          case "$target" in
+            /dev/nvidia*|/dev/nvidiactl*) found=1; break ;;
+          esac
+        done
+        echo "$found"
+      ' 2>/dev/null || echo 1)
+      if [ "$deps_loaded" = "0" ] && [ -z "$holders" ] && [ "$open_clients" = "0" ] && [ -d /sys/bus/pci/drivers/nvidia_rs ]; then
+        for dev in /sys/bus/pci/drivers/nvidia_rs/*:*:*.*; do
+          [ -L "$dev" ] || continue
+          bdf=$(basename "$dev")
+          printf '%s' "$bdf" | sudo tee /sys/bus/pci/drivers/nvidia_rs/unbind >/dev/null 2>&1 || true
+        done
+        sudo rmmod nvidia_rs 2>/dev/null || echo "WARN: nvidia_rs is in use and stays loaded until the next boot (sudo fuser -v /dev/nvidia*)." >&2
+      else
+        echo "WARN: nvidia_rs is in use and stays loaded until the next boot (sudo fuser -v /dev/nvidia*)." >&2
+      fi
+    fi
   fi
 fi
 

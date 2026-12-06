@@ -145,6 +145,35 @@ impl<T> KernelVec<T> {
         Some(idx)
     }
 
+    /// Retains only elements satisfying `keep`, compacting in place via byte-wise
+    /// volatile copies so LLVM never emits `memcpy`/`memmove` GOT relocations.
+    #[inline(never)]
+    pub fn retain<F: FnMut(&T) -> bool>(&mut self, mut keep: F) {
+        if self.ptr.is_null() || self.len == 0 {
+            return;
+        }
+        let elem_size = mem::size_of::<T>();
+        let mut write = 0usize;
+        for read in 0..self.len {
+            // SAFETY: `read < self.len <= self.cap` and `self.ptr` holds initialized elements.
+            let keep_elem = unsafe { keep(&*self.ptr.add(read)) };
+            if keep_elem {
+                if write != read {
+                    let src = unsafe { self.ptr.add(read) }.cast::<MaybeUninit<u8>>();
+                    let dst = unsafe { self.ptr.add(write) }.cast::<MaybeUninit<u8>>();
+                    for i in 0..elem_size {
+                        // SAFETY: `write < read`, so slots are disjoint within `self.ptr`.
+                        unsafe {
+                            ptr::write_volatile(dst.add(i), ptr::read_volatile(src.add(i)));
+                        }
+                    }
+                }
+                write += 1;
+            }
+        }
+        self.len = write;
+    }
+
     /// Frees the backing kernel allocation and resets length/capacity to 0.
     /// Caller is responsible for releasing any resources owned by elements first.
     pub fn clear_and_free(&mut self) {

@@ -210,6 +210,7 @@ static DEFINE_MUTEX(nv_rs_retained_uvm_lock);
 static LIST_HEAD(nv_rs_retained_uvm_list);
 static DEFINE_MUTEX(nv_rs_quiesce_cb_lock);
 static nv_rs_uvm_quiesce_cb_t nv_rs_uvm_quiesce_cb;
+static nv_rs_uvm_quiesce_cb_t nv_rs_uvm_remove_cb;
 
 void nv_rs_uvm_bridge_register_quiesce_cb(nv_rs_uvm_quiesce_cb_t cb);
 void nv_rs_uvm_bridge_register_quiesce_cb(nv_rs_uvm_quiesce_cb_t cb)
@@ -219,6 +220,26 @@ void nv_rs_uvm_bridge_register_quiesce_cb(nv_rs_uvm_quiesce_cb_t cb)
 	mutex_unlock(&nv_rs_quiesce_cb_lock);
 }
 EXPORT_SYMBOL(nv_rs_uvm_bridge_register_quiesce_cb);
+
+void nv_rs_uvm_bridge_register_remove_cb(nv_rs_uvm_quiesce_cb_t cb);
+void nv_rs_uvm_bridge_register_remove_cb(nv_rs_uvm_quiesce_cb_t cb)
+{
+	mutex_lock(&nv_rs_quiesce_cb_lock);
+	nv_rs_uvm_remove_cb = cb;
+	mutex_unlock(&nv_rs_quiesce_cb_lock);
+}
+EXPORT_SYMBOL(nv_rs_uvm_bridge_register_remove_cb);
+
+void nv_rs_uvm_notify_gpu_remove_uuid(const u8 *uuid);
+void nv_rs_uvm_notify_gpu_remove_uuid(const u8 *uuid)
+{
+	if (!uuid)
+		return;
+	mutex_lock(&nv_rs_quiesce_cb_lock);
+	if (nv_rs_uvm_remove_cb)
+		nv_rs_uvm_remove_cb(uuid);
+	mutex_unlock(&nv_rs_quiesce_cb_lock);
+}
 
 void *nv_rs_uvm_retain_alloc(void);
 void *nv_rs_uvm_retain_alloc(void)

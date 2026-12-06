@@ -2901,9 +2901,6 @@ fn unmap_dma_ga10x_no_flush(
     let Some(root) = objs::vas_root(g, client, space) else {
         return Ok(None);
     };
-    if node.classes.memory.last_unmap_was_software_only {
-        return Ok(None);
-    }
     let sz = if req_sz != 0 {
         page_off.saturating_add(req_sz)
     } else if let Some(m) = mem_obj {
@@ -2989,6 +2986,9 @@ fn pre_unmap_memory_dma(node: &Node, owner: u64, top: &[u8]) -> Option<u32> {
             .saturating_mul(0x1000)
             .min(dm.mapped_size)
     };
+    if effective_sz == 0 {
+        return None;
+    }
     match unmap_dma_ga10x_no_flush(
         node,
         g,
