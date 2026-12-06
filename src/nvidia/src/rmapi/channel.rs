@@ -489,6 +489,12 @@ pub trait Engine {
         timeout_us: Option<u32>,
     ) -> NvStatus;
 
+    /// Returns true on GM20x when the live Maxwell MMU v1 page tree uses 64 KiB big pages
+    /// (`PDB_BIG_PAGE_64K`, bit 11 of `word_200` in `_nv040836rm`). GM10x always returns false.
+    fn maxwell_pdb_big_page_64k(&self, _gpu: u32) -> bool {
+        false
+    }
+
     /// Waits for any earlier pending `runlist_submit` on `(gpu, runlist)` to finish parsing so
     /// channel teardown never unbinds a channel still referenced by an in-flight runlist image.
     fn runlist_wait(&mut self, _gpu: u32, _runlist: u32) -> NvStatus {
@@ -657,8 +663,11 @@ pub trait Engine {
     }
 
     /// Unmaps `[va, va + size)` from the GPU's RM-managed default VA space and flushes the MMU TLB
-    /// (used to roll back partial scatter DMA mappings when a later segment fails).
-    fn unmap_default_vram(&mut self, _gpu: u32, _va: u64, _size: u64) {}
+    /// (used to roll back partial scatter DMA mappings when a later segment fails). Returns `true`
+    /// when the MMU TLB invalidation completed cleanly.
+    fn unmap_default_vram(&mut self, _gpu: u32, _va: u64, _size: u64) -> bool {
+        true
+    }
 }
 
 /// Complete owner of RM-scheduled runlist entries (`channel::Table`), passed into
@@ -2079,7 +2088,11 @@ impl<A: RmAlloc> Table<A> {
         let instance = physical.instance;
         let maxwell_v1 = is_maxwell_channel_class(physical.class);
         let base = if maxwell_v1 {
-            PdbWords::new_v1(&physical.directory, false)
+            // GM10x (`0xa16f`, `_nv040835rm`) never sets PDB bit 11; GM20x (`0xb06f`,
+            // `_nv040836rm`) propagates the page tree's 64 KiB big-page selection.
+            let big_page_64k = physical.class == CLASS_CHANNEL_MAXWELL
+                && (engine.maxwell_pdb_big_page_64k(gpu) || physical.directory.entries == 16_384);
+            PdbWords::new_v1(&physical.directory, big_page_64k)
         } else {
             PdbWords::new(&physical.directory, physical.space.space.fault_capable)
         };
@@ -4093,8 +4106,11 @@ impl<A: RmAlloc> Table<A> {
                 channel.enable_staged = false;
             }
             if let Some(group_id) = group_id {
-                let _ = engine.preempt_group(gpu, group_id, true, None);
+                let preempt_st = engine.preempt_group(gpu, group_id, true, None);
                 engine.bus_flush(gpu);
+                if preempt_st != status::OK && preempt_st != status::NOT_SUPPORTED {
+                    removal_confirmed = false;
+                }
             }
             if on_runlist {
                 if engine.runlist_wait(gpu, runlist) == status::OK {

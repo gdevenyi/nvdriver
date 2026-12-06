@@ -1744,7 +1744,7 @@ pub mod pre_gsp_boot {
 /// - `_nv028126rm`: `fifoRunlistSchedDisable_GM107` (`0x262c = 1 << runlist_id`)
 /// - `_nv027684rm`: `fifoCcsrBind_GM107` (`0x800000 + chid * 8`)
 /// - `_nv027719rm`: `fifoCcsrUnbind_GM107` (`0x800000 + chid * 8 = 0`)
-/// - `_nv027818rm`: `fifoCcsrEnable_GM107` (`0x800004 + chid * 8 |= 0x100`)
+/// - `_nv040207rm`: `fifoChannelEnable_GM107` (`0x800004 + chid * 8 |= 0x400`, `ENABLE_SET` bit 10)
 /// - `_nv040204rm`: `fifoCcsrDisable_GM107` (`0x800004 + chid * 8 |= 0x800`)
 /// - `_nv027717rm`: `fifoCcsrGetStatus_GM107` (`0x800004 + chid * 8`)
 /// - `_nv027896rm`: `fifoPbdmaGpBase_GM107` (`pbdma_id * 0x2000 + 0x40048`)
@@ -1946,7 +1946,7 @@ pub mod fifo {
         }
     }
 
-    /// Exact `_nv027818rm`: enable channel via `0x800004 + chid * 8 |= 0x100`.
+    /// Exact `_nv040207rm`: enable channel via `0x800004 + chid * 8 |= 0x400` (`ENABLE_SET`).
     pub const fn ccsr_enable_mmio(chid: u32, cur_status: u32) -> MmioOp {
         MmioOp::Write32 {
             reg: NV_PCCSR_CHANNEL_BASE + chid * NV_PCCSR_CHANNEL_STRIDE,

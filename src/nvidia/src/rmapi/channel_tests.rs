@@ -5782,6 +5782,181 @@ fn maxwell_pdb_v1_and_ramfc_words_match_580_rea() {
     assert!(!channel::is_legacy_8b_channel_class(channel::CLASS_CHANNEL));
 }
 
+#[test]
+fn maxwell_channel_class_mismatch_is_rejected_and_pdb_propagates_big_page_size() {
+    // 1. GV100 must reject Maxwell channel classes (0xa16f, 0xb06f).
+    let mut gv100 = World::new();
+    gv100.compute_group(TSG, SHARE);
+    let params = ChannelParams::workload(0, NOTIFIER, SHARE);
+    assert_eq!(
+        gv100
+            .alloc(TSG, CH0, channel::CLASS_CHANNEL_MAXWELL, &params.bytes())
+            .0,
+        status::NOT_SUPPORTED.0
+    );
+    assert_eq!(
+        gv100
+            .alloc(TSG, CH0, channel::CLASS_CHANNEL_KEPLER_B, &params.bytes())
+            .0,
+        status::NOT_SUPPORTED.0
+    );
+
+    // 2. GM200 (0x120:0) accepts 0xb06f, rejects 0xa16f / 0xc36f, and propagates 64 KiB
+    // big-page selection (entries == 16384) into PDB word 0x200 bit 11 (`PDB_BIG_PAGE_64K`).
+    let mut gm200 = World::bare();
+    let mut facts = GpuFacts::new(0x1200_80a1, 0x17c8_10de, 0x0000_10de, 0xa1);
+    facts.video = v100().facts.unwrap().video;
+    facts.swept = true;
+    facts.display_fuse = Some(DisplayFuse { jtag: 0xa, fuse: 0 });
+    facts.ce = gpu::CeState::Loaded(CeMapping::default_for_arch([0x120, 0, 0xa1]).unwrap());
+    gm200.node.gpus.set_facts(GPU, facts).unwrap();
+    let client = gm200.client;
+    gm200.populate(client);
+    gm200.compute_group(TSG, SHARE);
+    assert_eq!(
+        gm200
+            .alloc(TSG, CH0, channel::CLASS_CHANNEL, &params.bytes())
+            .0,
+        status::NOT_SUPPORTED.0
+    );
+    assert_eq!(
+        gm200
+            .alloc(TSG, CH0, channel::CLASS_CHANNEL_KEPLER_B, &params.bytes())
+            .0,
+        status::NOT_SUPPORTED.0
+    );
+    let _ = gm200.node.classes.set_page_directory(
+        client,
+        SPACE,
+        Some(PageDir {
+            address: 0x0000_0001_2000_0000,
+            entries: 16_384,
+            sysmem: true,
+        }),
+    );
+    let mut gm200_params = ChannelParams::workload(0, NOTIFIER, SHARE);
+    gm200_params.userd = 0;
+    gm200_params.userd_offset = 0;
+    assert_eq!(
+        gm200
+            .alloc(
+                TSG,
+                CH0,
+                channel::CLASS_CHANNEL_MAXWELL,
+                &gm200_params.bytes()
+            )
+            .0,
+        0
+    );
+    let inst_word_200 = gm200
+        .engine
+        .words
+        .iter()
+        .find_map(|(&(_, offset), &value)| (offset == 0x200).then_some(value))
+        .expect("GM200 PDB word 0x200 written");
+    assert_ne!(
+        inst_word_200 & (1 << 11),
+        0,
+        "GM20x 64 KiB page directory must set PDB_BIG_PAGE_64K (bit 11)"
+    );
+
+    // 3. GM107 (0x110:7) accepts 0xa16f, rejects 0xb06f, and keeps PDB bit 11 clear.
+    let mut gm107 = World::bare();
+    let mut facts107 = GpuFacts::new(0x1170_00a2, 0x1381_10de, 0x0000_10de, 0xa2);
+    facts107.video = v100().facts.unwrap().video;
+    facts107.swept = true;
+    facts107.display_fuse = Some(DisplayFuse { jtag: 0xa, fuse: 0 });
+    facts107.ce = gpu::CeState::Loaded(CeMapping::default_for_arch([0x110, 7, 0xa2]).unwrap());
+    gm107.node.gpus.set_facts(GPU, facts107).unwrap();
+    let client107 = gm107.client;
+    gm107.populate(client107);
+    gm107.compute_group(TSG, SHARE);
+    assert_eq!(
+        gm107
+            .alloc(TSG, CH0, channel::CLASS_CHANNEL_MAXWELL, &params.bytes())
+            .0,
+        status::NOT_SUPPORTED.0
+    );
+    let _ = gm107.node.classes.set_page_directory(
+        client107,
+        SPACE,
+        Some(PageDir {
+            address: 0x0000_0001_2000_0000,
+            entries: 16_384,
+            sysmem: true,
+        }),
+    );
+    assert_eq!(
+        gm107
+            .alloc(
+                TSG,
+                CH0,
+                channel::CLASS_CHANNEL_KEPLER_B,
+                &gm200_params.bytes()
+            )
+            .0,
+        0
+    );
+    let gm107_word_200 = gm107
+        .engine
+        .words
+        .iter()
+        .find_map(|(&(_, offset), &value)| (offset == 0x200).then_some(value))
+        .expect("GM107 PDB word 0x200 written");
+    assert_eq!(
+        gm107_word_200 & (1 << 11),
+        0,
+        "GM10x PDB must retain bit 11 clear"
+    );
+}
+
+#[test]
+fn channel_teardown_defers_retirement_when_preempt_group_times_out() {
+    let mut world = World::new();
+    world.compute_group(TSG, SHARE);
+    let params = ChannelParams::workload(0, NOTIFIER, SHARE);
+    assert_eq!(
+        world
+            .alloc(TSG, CH0, channel::CLASS_CHANNEL, &params.bytes())
+            .0,
+        0
+    );
+    assert_eq!(
+        world
+            .alloc(CH0, 0x5c00_0050, channel::CLASS_COMPUTE, &[0; 16])
+            .0,
+        0
+    );
+    let client = world.client;
+    assert!(world
+        .node
+        .classes
+        .channels
+        .set_context_bound(client, CH0, true));
+    assert_eq!(world.control(TSG, channel::CMD_SCHEDULE, &[1, 0, 0]).0, 0);
+    world.engine.take();
+    world.engine.fail = Some(("preempt", NvStatus(0x65)));
+    assert_eq!(world.free(CH0), 0);
+    assert!(
+        world
+            .engine
+            .log
+            .iter()
+            .any(|entry| entry.starts_with("preempt ")),
+        "expected preempt_group call on teardown: {:?}",
+        world.engine.log
+    );
+    assert!(
+        !world
+            .engine
+            .log
+            .iter()
+            .any(|entry| entry.starts_with("unbind ") || entry.starts_with("instance-free ")),
+        "channel must not unbind or free its instance when TSG preempt timed out: {:?}",
+        world.engine.log
+    );
+}
+
 /// The record of the original (`tools/check_rmapi_channel_binary.py`). Until that record
 /// exists this only checks that the path is given.
 #[test]

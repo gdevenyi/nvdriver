@@ -377,12 +377,33 @@ pub(crate) fn pascal_userd_bar1_active(gpu_id: u32) -> bool {
     }
 }
 
+/// Resolves the MMU v1 big-page shift for `gpu_id`:
+/// - Non-Maxwell GPUs return `Ok(0)` (MMU v2/v3).
+/// - Maxwell GPUs return `Ok(16 | 17)` from the active live engine, or `Err(())` when
+///   no live Maxwell engine is active so callers never commit a non-v1 root for Maxwell.
 #[cfg(not(nv_rs_edu_guest))]
-pub(crate) fn maxwell_mmu_v1_big_page_shift(gpu_id: u32) -> u8 {
+pub(crate) fn maxwell_mmu_v1_layout(gpu_id: u32) -> Result<u8, ()> {
     unsafe {
-        (&*ptr::addr_of!(LIVE_ENGINES))
-            .by_gpu(gpu_id)
-            .map_or(0, |engine| engine.maxwell_big_page_shift)
+        if let Some(engine) = (&*ptr::addr_of!(LIVE_ENGINES)).by_gpu(gpu_id) {
+            if engine.arch_mode.is_maxwell() {
+                let shift = engine.maxwell_big_page_shift;
+                return if matches!(shift, 16 | 17) {
+                    Ok(shift)
+                } else {
+                    Err(())
+                };
+            }
+            return Ok(0);
+        }
+        let ptr = RMAPI_NODE_PTR;
+        if !ptr.is_null() {
+            if let Some(facts) = (&*ptr).gpus.facts(gpu_id) {
+                if matches!(facts.arch()[0], 0x110 | 0x120) {
+                    return Err(());
+                }
+            }
+        }
+        Ok(0)
     }
 }
 
@@ -2415,10 +2436,12 @@ pub(crate) unsafe fn uvm_hw_set_page_directory(
     new_pde3: u64,
     vidmem: bool,
     channel_insts: &[u64],
-) {
+) -> bool {
     unsafe {
         if let Some(eng) = (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).by_gpu_mut(gpu_id) {
-            eng.uvm_set_page_directory(old_pde3, new_pde3, vidmem, channel_insts);
+            eng.uvm_set_page_directory(old_pde3, new_pde3, vidmem, channel_insts)
+        } else {
+            false
         }
     }
 }
@@ -2430,7 +2453,8 @@ pub(crate) unsafe fn uvm_hw_set_page_directory(
     _new_pde3: u64,
     _vidmem: bool,
     _channel_insts: &[u64],
-) {
+) -> bool {
+    true
 }
 
 #[cfg(not(nv_rs_edu_guest))]

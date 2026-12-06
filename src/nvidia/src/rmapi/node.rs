@@ -1596,17 +1596,29 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                     ) {
                         Ok(()) => status::OK,
                         Err(st) => {
-                            if mapped_bytes > 0 {
-                                engine.unmap_default_vram(gpu, aligned_va, mapped_bytes);
+                            let mut rollback_ok = st != NvStatus(0x65);
+                            if mapped_bytes > 0
+                                && !engine.unmap_default_vram(gpu, aligned_va, mapped_bytes)
+                            {
+                                rollback_ok = false;
                             }
-                            st
+                            if rollback_ok {
+                                st
+                            } else {
+                                NvStatus(0x65)
+                            }
                         }
                     }
                 }
                 _ => status::OK,
             };
             if st != status::OK {
-                self.classes.memory.rollback_dma_va(dma_slot, prev_dma);
+                // Keep the VA range unavailable while GPU TLB rollback is unconfirmed (`0x65`),
+                // and never reinstate `prev_dma` after its hardware PTEs may have been overwritten.
+                if st != NvStatus(0x65) {
+                    let restore_prev = prev_dma.filter(|_| false);
+                    self.classes.memory.rollback_dma_va(dma_slot, restore_prev);
+                }
                 return st;
             }
             top[0x30..0x38].copy_from_slice(&reply_va.to_le_bytes());

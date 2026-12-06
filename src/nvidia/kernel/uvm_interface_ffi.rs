@@ -434,8 +434,12 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_memory_alloc_sys(
                         if gpu_id != 0 && pde3 != 0 && pde0 != 0 {
                             let pages =
                                 core::slice::from_raw_parts(page_phys_list, page_count_usize);
-                            let _ =
-                                crate::rmapi_node::uvm_hw_map_pages(gpu_id, pde3, pde0, va, pages);
+                            if crate::rmapi_node::uvm_hw_map_pages(gpu_id, pde3, pde0, va, pages)
+                                .is_none()
+                            {
+                                iface.memory_free(va_space, va);
+                                return NvStatus(0x33).0;
+                            }
                         }
                     }
                 }
@@ -547,6 +551,23 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_set_page_directory(
         let iface = iface_mut();
         let prev_hw = iface.vas_hw_info(va_space);
         let user_vas = iface.vas_user_handles(va_space);
+        if user_vas.is_none() {
+            if let Some((gpu_id, _bar0, old_pde3, _pde0)) = prev_hw {
+                if gpu_id != 0 && old_pde3 != 0 && phys_address != 0 {
+                    let scratch = &mut *ptr::addr_of_mut!(UVM_INST_SCRATCH);
+                    let n = iface.collect_vas_channel_insts(va_space, scratch);
+                    if !crate::rmapi_node::uvm_hw_set_page_directory(
+                        gpu_id,
+                        old_pde3,
+                        phys_address,
+                        vidmem_aperture,
+                        &scratch[..n],
+                    ) {
+                        return NV_ERR_NOT_SUPPORTED.0;
+                    }
+                }
+            }
+        }
         match iface.set_page_directory(va_space, phys_address, num_entries, vidmem_aperture, pasid)
         {
             Ok(addr) => {
@@ -568,19 +589,8 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_set_page_directory(
                         }
                     }
                 } else if let Some((gpu_id, _bar0, old_pde3, _pde0)) = prev_hw {
-                    if gpu_id != 0 && old_pde3 != 0 && phys_address != 0 {
-                        let scratch = &mut *ptr::addr_of_mut!(UVM_INST_SCRATCH);
-                        let n = iface.collect_vas_channel_insts(va_space, scratch);
-                        crate::rmapi_node::uvm_hw_set_page_directory(
-                            gpu_id,
-                            old_pde3,
-                            phys_address,
-                            vidmem_aperture,
-                            &scratch[..n],
-                        );
-                        if vidmem_aperture {
-                            iface.set_vas_hw_pde3(va_space, phys_address);
-                        }
+                    if gpu_id != 0 && old_pde3 != 0 && phys_address != 0 && vidmem_aperture {
+                        iface.set_vas_hw_pde3(va_space, phys_address);
                     }
                 }
                 *dma_addr_out = addr;
@@ -737,7 +747,7 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_channel_allocate(
                                 iface.alloc_internal_gpu_va(gpfifo_bytes, 0x1000),
                                 iface.channel_hw_chid(h),
                             ) {
-                                let _ = crate::rmapi_node::uvm_hw_map_range(
+                                if crate::rmapi_node::uvm_hw_map_range(
                                     gpu_id,
                                     pde3,
                                     pde0,
@@ -745,7 +755,12 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_channel_allocate(
                                     gpfifo_phys,
                                     gpfifo_bytes,
                                     false,
-                                );
+                                )
+                                .is_none()
+                                {
+                                    let _ = iface.channel_destroy(h);
+                                    return NvStatus(0x33).0;
+                                }
                                 if let Some(inst_phys) = crate::rmapi_node::uvm_hw_bind_ce_channel(
                                     gpu_id,
                                     u32::from(hw_chid),

@@ -6073,6 +6073,19 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
             Ok(device) => device,
             Err(status) => return status,
         };
+        if let Some(facts) = self.gpus.facts_mut(device.gpu_id) {
+            let [arch, impl_id, _] = facts.arch();
+            let expected = crate::gpu::chip_arch::profile_for(arch >> 4, impl_id)
+                .map(|p| u32::from(p.channel_class));
+            let is_maxwell_gpu = matches!(arch, 0x110 | 0x120);
+            if channel::is_maxwell_channel_class(object.class) {
+                if !is_maxwell_gpu || expected != Some(object.class) {
+                    return status::NOT_SUPPORTED;
+                }
+            } else if is_maxwell_gpu {
+                return status::NOT_SUPPORTED;
+            }
+        }
         let allow_sysmem_userd = self
             .gpus
             .facts_mut(device.gpu_id)

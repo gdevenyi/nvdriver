@@ -16,7 +16,7 @@ use nv_rs_core::uvm::va_space::{
     FILE_RANGES,
 };
 use nv_rs_core::gpu::legacy_hal::mmu_v1;
-use nv_rs_core::uvm::{mmu_v2, mmu_v3};
+use nv_rs_core::uvm::{mmu_v1 as uvm_mmu_v1, mmu_v2, mmu_v3};
 
 unsafe extern "C" {
     fn nv_rs_uvm_dev_get(gpu_id: u32) -> *mut c_void;
@@ -186,9 +186,13 @@ impl SysmemPageTree {
         if self.active && self.token == token {
             return true;
         }
+        let Ok(v1_shift) = v1_big_page_shift(gpu_id) else {
+            // Maxwell GPU without an active live engine: refuse to commit a non-v1 root.
+            return false;
+        };
         self.dev = unsafe { nv_rs_uvm_dev_get(gpu_id) };
         self.v3 = v3_tables(gpu_id);
-        self.v1_big_shift = v1_big_page_shift(gpu_id);
+        self.v1_big_shift = v1_shift;
         if let Some(root) = self.alloc_page(0) {
             self.token = token;
             self.owner = unsafe { *ptr::addr_of!(CURRENT_UVM_FILE) };
@@ -467,7 +471,7 @@ impl SysmemPageTree {
                 encrypted: false,
                 phys_addr: phys,
                 peer_id: 0,
-                volatile: !cached || !is_video,
+                volatile: !cached,
                 aperture: if is_video {
                     mmu_v1::PteAperture::VideoMemory
                 } else {
@@ -500,7 +504,7 @@ impl SysmemPageTree {
 
     fn map_sked_reflected_4k(&mut self, va: u64) -> bool {
         if self.v1_big_shift != 0 {
-            return self.write_pte_4k_v1(va, 0);
+            return self.write_pte_4k_v1(va, uvm_mmu_v1::make_sked_reflected_pte());
         }
         self.write_pte_4k(va, mmu_v2::make_sked_reflected_pte())
     }
@@ -589,12 +593,12 @@ fn v3_tables(_gpu_id: u32) -> bool {
 }
 
 #[cfg(not(nv_rs_edu_guest))]
-fn v1_big_page_shift(gpu_id: u32) -> u8 {
-    rmapi_node::maxwell_mmu_v1_big_page_shift(gpu_id)
+fn v1_big_page_shift(gpu_id: u32) -> Result<u8, ()> {
+    rmapi_node::maxwell_mmu_v1_layout(gpu_id)
 }
 #[cfg(nv_rs_edu_guest)]
-fn v1_big_page_shift(_gpu_id: u32) -> u8 {
-    0
+fn v1_big_page_shift(_gpu_id: u32) -> Result<u8, ()> {
+    Ok(0)
 }
 
 static mut PAGE_TREES: KernelVec<SysmemPageTree> = KernelVec::new();
@@ -1012,6 +1016,9 @@ impl Backend for KernelUvmBackend {
         }
         let token = (u64::from(rm.client) << 32) | u64::from(rm.object);
         let gpu_id = unsafe { rmapi_node::gpu_id_of_minor(gpu) }.unwrap_or(0);
+        if v1_big_page_shift(gpu_id).is_err() {
+            return Ok(Err(status::INVALID_STATE));
+        }
         if alloc_tree(token, gpu_id).is_none() {
             return Ok(Err(status::NO_MEMORY));
         }
@@ -1027,7 +1034,22 @@ impl Backend for KernelUvmBackend {
         }
         let client = (gpu_va_space >> 32) as u32;
         let handle = gpu_va_space as u32;
-        Ok(unsafe { rmapi_node::set_vaspace_page_directory(client, handle, Some(tree.root_phys)) })
+        let entries = if tree.v1_big_shift == 16 {
+            16_384
+        } else if tree.v1_big_shift == 17 {
+            8_192
+        } else {
+            512
+        };
+        Ok(unsafe {
+            rmapi_node::set_vaspace_page_directory_full(
+                client,
+                handle,
+                Some(tree.root_phys),
+                entries,
+                true,
+            )
+        })
     }
 
     fn destroy_gpu_va_space(&mut self, gpu_va_space: u64) -> Result<(), Unavailable> {
