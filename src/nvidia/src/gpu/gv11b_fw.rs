@@ -42,7 +42,7 @@ pub enum Gv11bFwFile {
     FecsSig = 6,
     Gpccs = 7,
     GpccsSig = 8,
-    NetlistA = 9,
+    Netlist = 9,
 }
 
 impl Gv11bFwFile {
@@ -57,7 +57,7 @@ impl Gv11bFwFile {
         Self::FecsSig,
         Self::Gpccs,
         Self::GpccsSig,
-        Self::NetlistA,
+        Self::Netlist,
     ];
 
     /// Relative firmware path passed to Linux `request_firmware()`.
@@ -72,7 +72,7 @@ impl Gv11bFwFile {
             Self::FecsSig => "gv11b/fecs_sig.bin",
             Self::Gpccs => "gv11b/gpccs.bin",
             Self::GpccsSig => "gv11b/gpccs_sig.bin",
-            Self::NetlistA => "gv11b/NETA_img.bin",
+            Self::Netlist => "gv11b/NETD_img.bin",
         }
     }
 }
@@ -636,7 +636,7 @@ mod tests {
     fn fw_bundle_validates_all_ten_assets_and_rejects_bad_inputs() {
         assert_eq!(Gv11bFwFile::ALL_REQUIRED.len(), 10);
         assert_eq!(Gv11bFwFile::AcrUcodeProd.path(), "gv11b/acr_ucode_prod.bin");
-        assert_eq!(Gv11bFwFile::NetlistA.path(), "gv11b/NETA_img.bin");
+        assert_eq!(Gv11bFwFile::Netlist.path(), "gv11b/NETD_img.bin");
 
         let mut acr = [0u8; 24832];
         for (i, w) in [0x10de, 1, 0x6100, 0x100, 0x200, 0x5f00]

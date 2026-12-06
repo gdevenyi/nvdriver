@@ -2,7 +2,7 @@
 
 This document contains the full technical comparison tables for `nvdriver` (`nvidia_rs.ko`) against the stock closed-source NVIDIA **580.178.04** Linux kernel driver (and **620.70.06** GSP-RM for Turing–Blackwell–Rubin).
 
-For the high-level overview and quick start, see [README.md](../README.md). For the full reverse-engineering report with disassembly and `.rodata` addresses, see [reports/nvidia-580-artificial-restrictions-rea.md](../reports/nvidia-580-artificial-restrictions-rea.md) and [docs/blog-nvidia-artificial-restrictions.md](blog-nvidia-artificial-restrictions.md).
+For the high-level overview and quick start, see [README.md](../README.md). For the operation-granularity closed-world parity inventory and subsystem ownership map (#381), see [docs/PARITY_LEDGER.md](PARITY_LEDGER.md) (generated from [tools/build_parity_ledger.py](../tools/build_parity_ledger.py) into [reports/parity_ledger_580.json](../reports/parity_ledger_580.json)) and the open-PR triage report in [docs/OPERATION_INVENTORY_TRIAGE.md](OPERATION_INVENTORY_TRIAGE.md). For the full reverse-engineering report with disassembly and `.rodata` addresses, see [reports/nvidia-580-artificial-restrictions-rea.md](../reports/nvidia-580-artificial-restrictions-rea.md) and [docs/blog-nvidia-artificial-restrictions.md](blog-nvidia-artificial-restrictions.md).
 
 ---
 

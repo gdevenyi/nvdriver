@@ -117,11 +117,6 @@ pub(crate) const SPARSE_PDE: u64 = 0x8;
 /// `VOL = TRUE (1 << 3)`. Reads return 0 and writes are silently dropped without MMU fault.
 pub(crate) const SPARSE_PTE: u64 = 0x8;
 
-/// MMU v2 PTE to video memory: valid, aperture 0, kind 0 (pitch).
-pub(crate) const fn pte_vid(pa: u64) -> u64 {
-    (pa >> 4) | 0x1
-}
-
 /// The memory side of one GA10x GPU. Valid all-zero.
 pub(crate) struct Ga10xMem {
     pub regs: Regs,

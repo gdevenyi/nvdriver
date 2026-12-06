@@ -5804,6 +5804,8 @@ impl Engine for LiveEngine {
         // - Runlist 5: NVENC2 (0x1d)
         // - Runlists 6..=12: CE2..CE8 (0x0b..=0x11)
         match engine {
+            // Maxwell: CE2 (engine 11) is GRCE and shares runlist 0 with GR0.
+            11 if matches!(self.arch_mode, EngineArchMode::Maxwell(_)) => Some(0),
             9..=17
                 if matches!(
                     self.arch_mode,
@@ -6737,11 +6739,15 @@ impl LiveEnginePool {
         })
     }
 
-    /// Marks `gpu_id` confirmed quiesced after permanent PCI disconnect or verified PCI DMA drain
-    /// on removal, provided no live engine is currently active for `gpu_id` and the confirmation
-    /// can be recorded for deferred UUID-based cleanup.
-    pub fn mark_pci_quiesced(&mut self, gpu_id: u32) -> bool {
+    /// Marks `gpu_id` confirmed quiesced after PCI removal. When `disconnected` is `false`
+    /// (device is still physically present and may be rebound with Bus Master re-enabled), refuses
+    /// to clear or mark quiesced if any incomplete teardown or inactive BAR1 rollback remains
+    /// pending so still-enabled channels cannot DMA into released backing.
+    pub fn mark_pci_quiesced(&mut self, gpu_id: u32, disconnected: bool) -> bool {
         if self.by_gpu(gpu_id).is_some() {
+            return false;
+        }
+        if !disconnected && self.has_pending_teardown(gpu_id) {
             return false;
         }
         if !self.record_quiesced(gpu_id) {

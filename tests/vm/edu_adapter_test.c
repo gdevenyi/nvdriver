@@ -366,6 +366,15 @@ static int rmapi_read32(void *cookie,u64 offset,u32 *value)
  if(offset==0x9a050c){*value=0x111;return 0;}
  if(offset>=0xa10000&&offset<=0xa38000&&!((offset-0xa10000)&0x7fff)){*value=0;return 0;}
  if(offset==0x20400){*value=30<<8;return 0;}
+ /* GV100 FB/L2 geometry registers (FbGeometry::REGISTERS) matching V100-SXM2-32GB
+  * (8 FBPs, 16 HBM2 FBPAs -> 4096-bit bus, 16 LTCs * 4 slices * 96 KiB = 6 MiB L2). */
+ if(offset==0x22438){*value=8;return 0;}
+ if(offset==0x2243c||offset==0x12006c){*value=16;return 0;}
+ if(offset==0x21d38||offset==0x21c14||offset==0x21c00){*value=0;return 0;}
+ if(offset==0x17e480){*value=4U<<28;return 0;}
+ if(offset==0x14058c||offset==0x17e58c){*value=(4U<<16)|96U;return 0;}
+ if(offset==0x9a0590){*value=7;return 0;}
+ if(offset==0x10f590){*value=0xbadf0000U;return 0;}
  return -ERANGE;
 }
 /* System memory of the RM API (rmapi_node.c) DMA-mapped for the listed GPU: an allocation of more than one page is
@@ -377,6 +386,25 @@ void nv_rs_rmapi_os_free_pages(u64 token);
 u32 nv_rs_rmapi_os_page_phys(u64 token,u64 page_index,u64 *phys);
 u32 nv_rs_rmapi_os_page_dma(u32 gpu_id,u64 token,u64 page_index,u64 *dma_out);
 u32 nv_rs_rmapi_os_kernel_write(u64 token,u64 offset,const u8 *bytes,size_t length);
+u32 nv_rs_rmapi_os_page_dma_batch(u32 gpu_id,u64 token,u64 start_page,u64 count,u64 *dmas_out);
+/* The batch lookup runs first on a fresh allocation, so it makes the DMA map. It gives the layout the scalar check
+ * below expects (one IOVA range under a translating domain, else the physical pages), and the scalar lookup then
+ * reads the same addresses. A zero count and a range past the end are refused. */
+static int rmapi_dma_batch_check(u32 gpu_id,bool translated,bool contiguous,u32 cache)
+{
+ u64 token=0,dma[16]={0},spare[2]={0},one=0,phys=0;unsigned int i;int e=0;
+ if(nv_rs_rmapi_os_alloc_pages(16,PAGE_SIZE,contiguous,cache,&token))return -ENOMEM;
+ if(nv_rs_rmapi_os_page_dma_batch(gpu_id,token,0,5,dma)||nv_rs_rmapi_os_page_dma_batch(gpu_id,token,5,11,dma+5))e=-EIO;
+ if(!e&&(!nv_rs_rmapi_os_page_dma_batch(gpu_id,token,0,0,spare)||!nv_rs_rmapi_os_page_dma_batch(gpu_id,token,15,2,spare)))e=-EINVAL;
+ for(i=0;i<16&&!e;i++){
+  if(nv_rs_rmapi_os_page_dma(gpu_id,token,i,&one)||nv_rs_rmapi_os_page_phys(token,i,&phys))e=-EIO;
+  else if(one!=dma[i])e=-EXDEV;
+  else if(translated?dma[i]!=dma[0]+(u64)i*PAGE_SIZE:dma[i]!=phys)e=-ERANGE;
+ }
+ nv_rs_rmapi_os_free_pages(token);
+ if(e)pr_err("NV_RS_VM_FAIL rmapi DMA batch (contiguous %d, cache type %u): %d\n",contiguous,cache,e);
+ return e;
+}
 /* The cache mode of the kernel page-table entry of `address` (the linear map or a vmap), read as rom_fw_adapter.c
  * verify_pages does. */
 static bool rmapi_pte_cache_is(unsigned long address,enum page_cache_mode mode)
@@ -412,6 +440,8 @@ static int rmapi_sysmem_check(struct pci_dev *pdev,u32 cache)
  /* freed pages are write-back again (only the direct map's entry is read) */
  for(i=0;i<16&&!e;i++)if(!rmapi_page_cache_is(phys[i],false))e=-EPROTO;
  if(e)pr_err("NV_RS_VM_FAIL rmapi system memory (cache type %u): %d\n",cache,e);
+ if(!e)e=rmapi_dma_batch_check(gpu_id,translated,false,cache);
+ if(!e)e=rmapi_dma_batch_check(gpu_id,translated,true,cache);
  return e;
 }
 /* Pinned user pages (class 0x71) of anonymous memory, pinned under the mmap lock as os_lock_user_pages does: the

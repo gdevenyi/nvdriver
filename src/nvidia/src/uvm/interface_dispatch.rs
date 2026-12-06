@@ -4,7 +4,10 @@
 //! `/usr/src/nvidia-srv-580.178.04/nvidia/nv_uvm_interface.c` across all supported NVIDIA
 //! architectures (Maxwell through Blackwell) without heap allocation.
 
+use super::device::{ARCH_VOLTA, ARCH_VOLTA2};
+use super::va_space::GpuProperties;
 use crate::gpu::chip_arch::ArchFamily;
+use crate::gpu::gv11b_gr::{GV11B_GPC_COUNT, GV11B_TPC_PER_GPC};
 use crate::gpu::multi_gpu::PeerLink;
 use crate::uvm::interface_abi::{
     arch_uvm_classes_for_chip, ce_cap_bits, UvmGpuAccessCntrConfig, UvmGpuAccessCntrInfo,
@@ -36,6 +39,10 @@ pub const MAX_UVM_QUARANTINED_ALLOCS: usize = 1024;
 const MAX_FREE_INTERNAL_VAS: usize = MAX_UVM_QUARANTINED_ALLOCS;
 pub const MAX_UVM_ACCESS_CNTRS: usize = 32;
 pub const MAX_UVM_ACCESS_BITS_BUFS: usize = 32;
+pub const UVM_ACCESS_BITS_WORDS: usize = 64;
+pub const UVM_ACCESS_BITS_DUMP_MODE_AGGREGATE: u32 = 0;
+pub const UVM_ACCESS_BITS_DUMP_MODE_DIFF: u32 = 1;
+pub const UVM_ACCESS_BITS_DUMP_MODE_CURRENT: u32 = 2;
 pub const MAX_UVM_DUPED_HANDLES: usize = 2048;
 pub const MAX_UVM_RETAINED_CHANNELS: usize = 512;
 pub const MAX_UVM_FAULT_INFOS: usize = 32;
@@ -73,6 +80,16 @@ pub struct UvmGpuDescriptor {
 
 static ECC_ERROR_ZERO: u8 = 0;
 
+const fn copy_gpu_name(src: &[u8]) -> [u8; UVM_GPU_NAME_LENGTH] {
+    let mut name = [0u8; UVM_GPU_NAME_LENGTH];
+    let mut i = 0;
+    while i < src.len() && i < UVM_GPU_NAME_LENGTH - 1 {
+        name[i] = src[i];
+        i += 1;
+    }
+    name
+}
+
 impl UvmGpuDescriptor {
     /// Helper for Tesla V100-SXM2-32GB (GV100).
     pub const fn tesla_v100_32gb(uuid: [u8; 16]) -> Self {
@@ -81,7 +98,6 @@ impl UvmGpuDescriptor {
 
     /// Helper for any GV100 Tesla V100 SKU (16 GiB or 32 GiB, SXM2/PCIe/SXM3).
     pub const fn tesla_v100(uuid: [u8; 16], pci_device_id: u32, fb_size_bytes: u64) -> Self {
-        let mut name = [0u8; UVM_GPU_NAME_LENGTH];
         let src: &[u8] = match pci_device_id >> 16 {
             0x1db1 => b"Tesla V100-SXM2-16GB",
             0x1db4 => b"Tesla V100-PCIE-16GB",
@@ -91,11 +107,7 @@ impl UvmGpuDescriptor {
             _ if fb_size_bytes <= 16 * 1024 * 1024 * 1024 => b"Tesla V100-SXM2-16GB",
             _ => b"Tesla V100-SXM2-32GB",
         };
-        let mut i = 0;
-        while i < src.len() {
-            name[i] = src[i];
-            i += 1;
-        }
+        let name = copy_gpu_name(src);
         let fb_size = if fb_size_bytes > 0 {
             fb_size_bytes
         } else {
@@ -110,7 +122,7 @@ impl UvmGpuDescriptor {
             uuid,
             name,
             family: ArchFamily::Volta,
-            gpu_arch: 0x140,
+            gpu_arch: ARCH_VOLTA,
             gpu_implementation: 0x0,
             gpc_count: 6,
             max_gpc_count: 6,
@@ -131,6 +143,44 @@ impl UvmGpuDescriptor {
             gpu_id: 0,
             live_probe: false,
         }
+    }
+
+    /// Helper for the Tegra194 Jetson AGX Xavier integrated GPU (`GV11B`, architecture
+    /// `0x150`, implementation `0xb`): unified system memory only (`fb_size_bytes == 0`,
+    /// `PDB_PROP_GPU_ZERO_FB`), a streaming DMA limit from
+    /// [`GpuProperties::dma_bits_for_arch`], no NVLink, and the `gv11b_gr` GPC/TPC count.
+    pub const fn gv11b(uuid: [u8; 16]) -> Self {
+        let dma_bits = GpuProperties::dma_bits_for_arch(ARCH_VOLTA2);
+        Self {
+            uuid,
+            name: copy_gpu_name(b"NVIDIA Jetson AGX Xavier (GV11B)"),
+            family: ArchFamily::Volta,
+            gpu_arch: ARCH_VOLTA2,
+            gpu_implementation: 0xb,
+            gpc_count: GV11B_GPC_COUNT,
+            max_gpc_count: GV11B_GPC_COUNT,
+            tpc_count: GV11B_GPC_COUNT * GV11B_TPC_PER_GPC,
+            max_tpc_per_gpc_count: GV11B_TPC_PER_GPC,
+            fb_size_bytes: 0,
+            reserved_fb_bytes: 0,
+            ecc_enabled: false,
+            nvlink_recovery_enabled: false,
+            numa_enabled: false,
+            numa_node_id: 0,
+            pci_dev_cookie: 0,
+            dma_addressable_start: 0,
+            dma_addressable_limit: (1u64 << dma_bits) - 1,
+            bar0_vaddr: 0,
+            fault_ring_cpu: 0,
+            fault_ring_size: 0,
+            gpu_id: 0,
+            live_probe: false,
+        }
+    }
+
+    /// Whether this is an integrated GPU without vidmem (`PDB_PROP_GPU_ZERO_FB`).
+    pub const fn is_zero_fb(&self) -> bool {
+        self.fb_size_bytes == 0
     }
 }
 
@@ -268,8 +318,33 @@ struct AccessCntrSlot {
 
 #[derive(Clone, Copy)]
 struct AccessBitsBufSlot {
+    in_use: bool,
+    hw_populated: bool,
+    gsp_backed: bool,
     handle: u64,
     device_handle: u64,
+    dirty_bits: bool,
+    granularity: u32,
+    enabled_mask: [u64; UVM_ACCESS_BITS_WORDS],
+    live_bits: [u64; UVM_ACCESS_BITS_WORDS],
+    accumulated_bits: [u64; UVM_ACCESS_BITS_WORDS],
+    prev_bits: [u64; UVM_ACCESS_BITS_WORDS],
+}
+
+impl AccessBitsBufSlot {
+    const EMPTY: Self = Self {
+        in_use: false,
+        hw_populated: false,
+        gsp_backed: false,
+        handle: 0,
+        device_handle: 0,
+        dirty_bits: false,
+        granularity: 0,
+        enabled_mask: [0u64; UVM_ACCESS_BITS_WORDS],
+        live_bits: [0u64; UVM_ACCESS_BITS_WORDS],
+        accumulated_bits: [0u64; UVM_ACCESS_BITS_WORDS],
+        prev_bits: [0u64; UVM_ACCESS_BITS_WORDS],
+    };
 }
 
 #[allow(dead_code)]
@@ -327,7 +402,7 @@ pub struct UvmInterfaceRegistry {
     reclaimed_vas_queue: [u64; MAX_UVM_ADDRESS_SPACES],
     unconfirmed_vas_queue: [u64; MAX_UVM_ADDRESS_SPACES],
     access_cntrs: [Option<AccessCntrSlot>; MAX_UVM_ACCESS_CNTRS],
-    access_bits_bufs: [Option<AccessBitsBufSlot>; MAX_UVM_ACCESS_BITS_BUFS],
+    access_bits_bufs: [AccessBitsBufSlot; MAX_UVM_ACCESS_BITS_BUFS],
     duped_handles: [Option<DupedHandleSlot>; MAX_UVM_DUPED_HANDLES],
     retained_channels: [Option<RetainedChannelSlot>; MAX_UVM_RETAINED_CHANNELS],
     fault_infos: [Option<FaultInfoSlot>; MAX_UVM_FAULT_INFOS],
@@ -365,7 +440,7 @@ impl UvmInterfaceRegistry {
             reclaimed_vas_queue: [0; MAX_UVM_ADDRESS_SPACES],
             unconfirmed_vas_queue: [0; MAX_UVM_ADDRESS_SPACES],
             access_cntrs: [None; MAX_UVM_ACCESS_CNTRS],
-            access_bits_bufs: [None; MAX_UVM_ACCESS_BITS_BUFS],
+            access_bits_bufs: [AccessBitsBufSlot::EMPTY; MAX_UVM_ACCESS_BITS_BUFS],
             duped_handles: [None; MAX_UVM_DUPED_HANDLES],
             retained_channels: [None; MAX_UVM_RETAINED_CHANNELS],
             fault_infos: [None; MAX_UVM_FAULT_INFOS],
@@ -570,8 +645,10 @@ impl UvmInterfaceRegistry {
             }
         }
         for slot in self.access_bits_bufs.iter_mut() {
-            if slot.is_some_and(|s| s.device_handle == device) {
-                *slot = None;
+            if slot.in_use && slot.device_handle == device {
+                slot.in_use = false;
+                slot.handle = 0;
+                slot.device_handle = 0;
             }
         }
         for slot in self.access_cntrs.iter_mut() {
@@ -675,6 +752,23 @@ impl UvmInterfaceRegistry {
     /// `nvUvmInterfaceGetFbInfo` (`nv_uvm_interface.c:794-811`).
     pub fn get_fb_info(&self, device: u64) -> Result<UvmGpuFbInfo, NvStatus> {
         let g = self.device_gpu(device)?;
+        // queryFbInfo (`uvm::device`, replayed against the original by
+        // `gpu_ops2_tests`): on a zero-FB integrated GPU the device's fbInfo stays zeroed
+        // and none of the FB controls are issued, so every field reads back as 0.
+        if g.is_zero_fb() {
+            return Ok(UvmGpuFbInfo {
+                max_allocatable_address: 0,
+                heap_size: 0,
+                reserved_heap_size: 0,
+                b_zero_fb: 0,
+                max_vidmem_page_size: 0,
+                b_static_bar1_enabled: 0,
+                b_static_bar1_write_combined: 0,
+                static_bar1_start_offset: 0,
+                static_bar1_size: 0,
+                heap_start: 0,
+            });
+        }
         let max_vidmem_page_size = match g.family {
             ArchFamily::Hopper
             | ArchFamily::Blackwell1
@@ -1217,9 +1311,13 @@ impl UvmInterfaceRegistry {
             Ok(g) => *g,
             Err(st) => return st,
         };
+        // GV11B has four LCEs (`rmapi::gpu::ce_all_caps_for_arch`, architecture 0x150) and
+        // no NVLink, so none of them is an NVLink P2P engine.
+        let integrated_volta = g.gpu_arch == ARCH_VOLTA2;
         let num_ces = match g.family {
             ArchFamily::Maxwell1 | ArchFamily::Maxwell2 => 3,
             ArchFamily::Pascal => 6,
+            ArchFamily::Volta if integrated_volta => 4,
             ArchFamily::Volta => 9,
             ArchFamily::Turing => 5,
             ArchFamily::Ampere | ArchFamily::Ada => 10,
@@ -1239,6 +1337,7 @@ impl UvmInterfaceRegistry {
                     flags |= ce_cap_bits::SYSMEM_READ | ce_cap_bits::SYSMEM_WRITE;
                 }
                 if idx >= 3
+                    && !integrated_volta
                     && matches!(
                         g.family,
                         ArchFamily::Pascal
@@ -2355,6 +2454,39 @@ impl UvmInterfaceRegistry {
         }
     }
 
+    /// Returns the architecture-appropriate GPFIFO host class (e.g. `0xa16f` GM10x, `0xb06f`
+    /// GM20x, `0xc06f` GP10x, `0xc36f` GV100) for the GPU owning `tsg`.
+    pub fn tsg_host_class(&self, tsg: u64) -> u32 {
+        let Some(t) = self.tsgs.iter().flatten().find(|x| x.handle == tsg) else {
+            return 0xc36f;
+        };
+        let Some(vas) = self
+            .address_spaces
+            .iter()
+            .flatten()
+            .find(|s| s.handle == t.va_space_handle)
+        else {
+            return 0xc36f;
+        };
+        let Some(dev) = self
+            .devices
+            .iter()
+            .flatten()
+            .find(|d| d.handle == vas.device_handle)
+        else {
+            return 0xc36f;
+        };
+        let Some(gpu) = self.gpus.get(dev.gpu_index).and_then(Option::as_ref) else {
+            return 0xc36f;
+        };
+        arch_uvm_classes_for_chip(
+            gpu.desc.family,
+            gpu.desc.gpu_arch,
+            gpu.desc.gpu_implementation,
+        )
+        .0
+    }
+
     /// Returns `(va_space_handle, gpu_id, bar0_vaddr, hw_pde3, hw_pde0, hw_runlist, hw_tsg_id)`
     /// for a TSG handle.
     pub fn tsg_hw_info(&self, tsg: u64) -> Option<(u64, u32, usize, u64, u64, u32, u16)> {
@@ -3008,26 +3140,184 @@ impl UvmInterfaceRegistry {
     }
 
     /// R620 `nvUvmInterfaceAccessBitsBufAlloc`: allocates a tracked per-GPU access-bits
-    /// buffer slot (`Blackwell+` / R620 `nvidia-uvm.ko`), released on `access_bits_buf_free`,
-    /// `device_destroy`, or `session_destroy`.
+    /// buffer slot (`NVC763` / `MMU_VIDMEM_ACCESS_BIT_BUFFER` semantics), released on
+    /// `access_bits_buf_free`, `device_destroy`, or `session_destroy`.
     pub fn access_bits_buf_alloc(&mut self, device: u64) -> Result<u64, NvStatus> {
-        let _ = self.device_gpu(device)?;
+        let fb_size_bytes = self.device_gpu(device)?.fb_size_bytes;
         // R620 stores this handle in NvHandle (NvU32). Reject before consuming a
         // handle or creating a slot once the shared counter leaves that range.
         if self.next_handle > u32::MAX as u64 {
             return Err(NV_ERR_INSUFFICIENT_RESOURCES);
         }
         let handle = self.alloc_handle();
+        let total_64k_pages = fb_size_bytes / 0x10000;
+        let active_bits = if total_64k_pages == 0 {
+            (UVM_ACCESS_BITS_WORDS * 64) as u64
+        } else {
+            total_64k_pages.min((UVM_ACCESS_BITS_WORDS * 64) as u64)
+        };
         for slot in self.access_bits_bufs.iter_mut() {
-            if slot.is_none() {
-                *slot = Some(AccessBitsBufSlot {
-                    handle,
-                    device_handle: device,
-                });
+            if !slot.in_use {
+                slot.in_use = true;
+                slot.hw_populated = false;
+                slot.gsp_backed = false;
+                slot.handle = handle;
+                slot.device_handle = device;
+                slot.dirty_bits = false;
+                slot.granularity = 0; // NVC763_CTRL_VIDMEM_ACCESS_BIT_BUFFER_GRANULARITY_64KB
+                for i in 0..UVM_ACCESS_BITS_WORDS {
+                    let word_start = (i as u64) * 64;
+                    let mask = if active_bits <= word_start {
+                        0u64
+                    } else if active_bits - word_start >= 64 {
+                        u64::MAX
+                    } else {
+                        (1u64 << (active_bits - word_start)) - 1
+                    };
+                    slot.enabled_mask[i] = core::hint::black_box(mask);
+                    slot.live_bits[i] = core::hint::black_box(0u64);
+                    slot.accumulated_bits[i] = core::hint::black_box(0u64);
+                    slot.prev_bits[i] = core::hint::black_box(0u64);
+                }
                 return Ok(handle);
             }
         }
         Err(NV_ERR_INSUFFICIENT_RESOURCES)
+    }
+
+    /// Marks whether `(device, handle)` is backed by a live GSP-RM `0xc763`/`0xc863` object.
+    pub fn access_bits_buf_set_gsp_backed(&mut self, device: u64, handle: u64, backed: bool) {
+        for slot in self.access_bits_bufs.iter_mut() {
+            if slot.in_use && slot.handle == handle && slot.device_handle == device {
+                slot.gsp_backed = backed;
+                return;
+            }
+        }
+    }
+
+    /// Returns whether `(device, handle)` is backed by a live GSP-RM `0xc763`/`0xc863` object.
+    pub fn access_bits_buf_is_gsp_backed(&self, device: u64, handle: u64) -> bool {
+        self.access_bits_bufs.iter().any(|slot| {
+            slot.in_use && slot.handle == handle && slot.device_handle == device && slot.gsp_backed
+        })
+    }
+
+    /// Collects `(gpu_id, handle_u32)` pairs for all GSP-backed access-bits buffer slots owned by `device`.
+    pub fn collect_access_bits_bufs_for_device(
+        &self,
+        device: u64,
+        out: &mut [core::mem::MaybeUninit<(u32, u32)>; MAX_UVM_ACCESS_BITS_BUFS],
+    ) -> usize {
+        let Some((gpu_id, _)) = self.device_hw_ids(device) else {
+            return 0;
+        };
+        let mut n = 0usize;
+        for slot in self.access_bits_bufs.iter() {
+            if slot.in_use && slot.gsp_backed && slot.device_handle == device && n < out.len() {
+                out[n].write((gpu_id, slot.handle as u32));
+                n += 1;
+            }
+        }
+        n
+    }
+
+    /// Collects `(gpu_id, handle_u32)` pairs for all GSP-backed access-bits buffer slots owned by `session`.
+    pub fn collect_access_bits_bufs_for_session(
+        &self,
+        session: u64,
+        out: &mut [core::mem::MaybeUninit<(u32, u32)>; MAX_UVM_ACCESS_BITS_BUFS],
+    ) -> usize {
+        let mut n = 0usize;
+        for slot in self.access_bits_bufs.iter() {
+            if !slot.in_use || !slot.gsp_backed || n >= out.len() {
+                continue;
+            }
+            let dev_in_session = self
+                .devices
+                .iter()
+                .flatten()
+                .any(|d| d.handle == slot.device_handle && d.session_handle == session);
+            if dev_in_session {
+                if let Some((gpu_id, _)) = self.device_hw_ids(slot.device_handle) {
+                    out[n].write((gpu_id, slot.handle as u32));
+                    n += 1;
+                }
+            }
+        }
+        n
+    }
+
+    /// Validates that `(device, handle)` refers to an active allocated access-bits buffer slot.
+    pub fn access_bits_buf_has_slot(&self, device: u64, handle: u64) -> NvStatus {
+        if handle == 0 {
+            return NvStatus::INVALID_ARGUMENT;
+        }
+        if let Err(st) = self.device_gpu(device) {
+            return st;
+        }
+        if self
+            .access_bits_bufs
+            .iter()
+            .any(|slot| slot.in_use && slot.handle == handle && slot.device_handle == device)
+        {
+            NvStatus::OK
+        } else {
+            NV_ERR_INVALID_OBJECT_HANDLE
+        }
+    }
+
+    /// Reads the allocation metadata (`dirty_bits`, `granularity`, `enabled_mask`) for an
+    /// allocated access-bits buffer slot, matching `nvGpuOpsAccessBitsBufAlloc` output fields.
+    pub fn access_bits_buf_get_info(
+        &self,
+        device: u64,
+        handle: u64,
+        dirty_out: &mut bool,
+        granularity_out: &mut u32,
+        enabled_mask_out: &mut [u64; UVM_ACCESS_BITS_WORDS],
+    ) -> NvStatus {
+        if handle == 0 {
+            return NvStatus::INVALID_ARGUMENT;
+        }
+        if let Err(st) = self.device_gpu(device) {
+            return st;
+        }
+        for slot in self.access_bits_bufs.iter() {
+            if slot.in_use && slot.handle == handle && slot.device_handle == device {
+                *dirty_out = slot.dirty_bits;
+                *granularity_out = slot.granularity;
+                for i in 0..UVM_ACCESS_BITS_WORDS {
+                    enabled_mask_out[i] = core::hint::black_box(slot.enabled_mask[i]);
+                }
+                return NvStatus::OK;
+            }
+        }
+        NV_ERR_INVALID_OBJECT_HANDLE
+    }
+
+    /// Updates a live 64-bit word in an allocated access-bits buffer slot (used by MMU/BAR0
+    /// access-bit readers and deterministic parity tests).
+    pub fn access_bits_buf_set_live_word(
+        &mut self,
+        device: u64,
+        handle: u64,
+        word_idx: usize,
+        bits: u64,
+    ) -> NvStatus {
+        if handle == 0 || word_idx >= UVM_ACCESS_BITS_WORDS {
+            return NvStatus::INVALID_ARGUMENT;
+        }
+        if let Err(st) = self.device_gpu(device) {
+            return st;
+        }
+        for slot in self.access_bits_bufs.iter_mut() {
+            if slot.in_use && slot.handle == handle && slot.device_handle == device {
+                slot.live_bits[word_idx] = bits;
+                slot.hw_populated = true;
+                return NvStatus::OK;
+            }
+        }
+        NV_ERR_INVALID_OBJECT_HANDLE
     }
 
     /// R620 `nvUvmInterfaceAccessBitsBufFree`: releases a tracked access-bits buffer slot.
@@ -3039,31 +3329,65 @@ impl UvmInterfaceRegistry {
             return st;
         }
         for slot in self.access_bits_bufs.iter_mut() {
-            if slot.is_some_and(|s| s.handle == handle && s.device_handle == device) {
-                *slot = None;
+            if slot.in_use && slot.handle == handle && slot.device_handle == device {
+                slot.in_use = false;
+                slot.handle = 0;
+                slot.device_handle = 0;
                 return NvStatus::OK;
             }
         }
         NV_ERR_INVALID_OBJECT_HANDLE
     }
 
-    /// R620 `nvUvmInterfaceAccessBitsBufDump`: validates the live `(device, handle)` slot
-    /// and fails closed with `NV_ERR_NOT_SUPPORTED` until hardware access-bits ring dumping
-    /// is wired (never fabricates a zero snapshot).
-    pub fn access_bits_buf_dump(&mut self, device: u64, handle: u64) -> Result<u32, NvStatus> {
-        if handle == 0 {
+    /// R620 `nvUvmInterfaceAccessBitsDump`: executes `NVC763_CTRL_CMD_VIDMEM_ACCESS_BIT_DUMP`
+    /// semantics (`AGGREGATE` = 0, `DIFF` = 1, `CURRENT` = 2) over the 64-word access-bit
+    /// vector masked by `enabled_mask`, returning the total number of set bits in the snapshot.
+    pub fn access_bits_buf_dump(
+        &mut self,
+        device: u64,
+        handle: u64,
+        mode: u32,
+        mut out_bits: Option<&mut [u64; UVM_ACCESS_BITS_WORDS]>,
+    ) -> Result<u32, NvStatus> {
+        if handle == 0 || mode > UVM_ACCESS_BITS_DUMP_MODE_CURRENT {
             return Err(NvStatus::INVALID_ARGUMENT);
         }
         let _ = self.device_gpu(device)?;
-        let valid = self
-            .access_bits_bufs
-            .iter()
-            .flatten()
-            .any(|s| s.handle == handle && s.device_handle == device);
-        if !valid {
-            return Err(NV_ERR_INVALID_OBJECT_HANDLE);
+        for slot in self.access_bits_bufs.iter_mut() {
+            if slot.in_use && slot.handle == handle && slot.device_handle == device {
+                if !slot.hw_populated {
+                    return Err(NV_ERR_NOT_SUPPORTED);
+                }
+                let mut total_set_bits: u32 = 0;
+                for i in 0..UVM_ACCESS_BITS_WORDS {
+                    let masked = slot.live_bits[i] & slot.enabled_mask[i];
+                    let word = match mode {
+                        UVM_ACCESS_BITS_DUMP_MODE_AGGREGATE => {
+                            slot.accumulated_bits[i] |= masked;
+                            slot.prev_bits[i] = masked;
+                            slot.accumulated_bits[i]
+                        }
+                        UVM_ACCESS_BITS_DUMP_MODE_DIFF => {
+                            let diff = masked & !slot.prev_bits[i];
+                            slot.prev_bits[i] = masked;
+                            diff
+                        }
+                        UVM_ACCESS_BITS_DUMP_MODE_CURRENT => {
+                            slot.accumulated_bits[i] = core::hint::black_box(0u64);
+                            slot.prev_bits[i] = masked;
+                            masked
+                        }
+                        _ => return Err(NvStatus::INVALID_ARGUMENT),
+                    };
+                    if let Some(ref mut out) = out_bits {
+                        out[i] = core::hint::black_box(word);
+                    }
+                    total_set_bits = total_set_bits.saturating_add(word.count_ones());
+                }
+                return Ok(total_set_bits);
+            }
         }
-        Err(NV_ERR_NOT_SUPPORTED)
+        Err(NV_ERR_INVALID_OBJECT_HANDLE)
     }
 
     /// R620 `nvUvmInterfaceRegisterUvmEvents`: registers UVM event callbacks (`cookie != 0`).
@@ -3570,11 +3894,19 @@ mod tests {
         // R620 5 new nvUvmInterface* symbols: AccessBitsBuf* + Register/DeRegisterUvmEvents.
         let ab = reg.access_bits_buf_alloc(h32).unwrap();
         assert_ne!(ab, 0);
-        // Dump fails closed with NV_ERR_NOT_SUPPORTED (no fabricated zero snapshot).
-        assert_eq!(reg.access_bits_buf_dump(h32, ab), Err(NV_ERR_NOT_SUPPORTED));
+        // Unobserved slots fail closed with NV_ERR_NOT_SUPPORTED (never fabricate an empty snapshot).
+        let mut bits = [0u64; UVM_ACCESS_BITS_WORDS];
+        assert_eq!(
+            reg.access_bits_buf_dump(h32, ab, UVM_ACCESS_BITS_DUMP_MODE_CURRENT, Some(&mut bits)),
+            Err(NV_ERR_NOT_SUPPORTED)
+        );
+        assert_eq!(
+            reg.access_bits_buf_dump(h32, ab, 3, Some(&mut bits)),
+            Err(NvStatus::INVALID_ARGUMENT)
+        );
         // Wrong device cannot dump or free another device's access-bits buffer.
         assert_eq!(
-            reg.access_bits_buf_dump(h16, ab),
+            reg.access_bits_buf_dump(h16, ab, UVM_ACCESS_BITS_DUMP_MODE_CURRENT, None),
             Err(NV_ERR_INVALID_OBJECT_HANDLE)
         );
         assert_eq!(
@@ -3588,7 +3920,7 @@ mod tests {
             NV_ERR_INVALID_OBJECT_HANDLE
         );
         assert_eq!(
-            reg.access_bits_buf_dump(h32, ab),
+            reg.access_bits_buf_dump(h32, ab, UVM_ACCESS_BITS_DUMP_MODE_CURRENT, None),
             Err(NV_ERR_INVALID_OBJECT_HANDLE)
         );
         assert_eq!(reg.register_uvm_events(0x1234), NvStatus::OK);
@@ -3631,7 +3963,10 @@ mod tests {
         let (sess2, _) = reg.session_create().unwrap();
         let dev3 = reg.device_create(sess2, &uuid).unwrap();
         let h = reg.access_bits_buf_alloc(dev3).unwrap();
-        assert_eq!(reg.access_bits_buf_dump(dev3, h), Err(NV_ERR_NOT_SUPPORTED));
+        assert_eq!(
+            reg.access_bits_buf_dump(dev3, h, UVM_ACCESS_BITS_DUMP_MODE_CURRENT, None),
+            Err(NV_ERR_NOT_SUPPORTED)
+        );
         assert_eq!(reg.access_bits_buf_free(dev3, h), NvStatus::OK);
     }
 
@@ -3650,12 +3985,132 @@ mod tests {
             reg.access_bits_buf_alloc(dev),
             Err(NV_ERR_INSUFFICIENT_RESOURCES)
         );
-        assert_eq!(reg.access_bits_bufs.iter().flatten().count(), 0);
+        assert_eq!(reg.access_bits_bufs.iter().filter(|s| s.in_use).count(), 0);
 
         // The rejected attempt must not consume a slot; a valid handle still works.
         reg.next_handle = 0x1000;
         let handle = reg.access_bits_buf_alloc(dev).unwrap();
         assert!(handle <= u32::MAX as u64);
+        assert_eq!(reg.access_bits_buf_free(dev, handle), NvStatus::OK);
+    }
+
+    #[test]
+    fn access_bits_buf_dump_matches_nvc763_aggregate_diff_current_semantics() {
+        let mut reg = UvmInterfaceRegistry::new(false, false);
+        let uuid = [0xb6u8; 16];
+        reg.add_probed_gpu(UvmGpuDescriptor::tesla_v100_32gb(uuid))
+            .unwrap();
+        let (sess, _) = reg.session_create().unwrap();
+        let dev = reg.device_create(sess, &uuid).unwrap();
+        let handle = reg.access_bits_buf_alloc(dev).unwrap();
+
+        let mut dirty = true;
+        let mut gran = 99;
+        let mut mask = [0u64; UVM_ACCESS_BITS_WORDS];
+        assert_eq!(
+            reg.access_bits_buf_get_info(dev, handle, &mut dirty, &mut gran, &mut mask),
+            NvStatus::OK
+        );
+        assert!(!dirty);
+        assert_eq!(gran, 0);
+        assert_eq!(mask[0], u64::MAX);
+
+        // Unobserved slot fails closed before any hardware word is recorded.
+        let mut out = [0u64; UVM_ACCESS_BITS_WORDS];
+        assert_eq!(
+            reg.access_bits_buf_dump(
+                dev,
+                handle,
+                UVM_ACCESS_BITS_DUMP_MODE_CURRENT,
+                Some(&mut out)
+            ),
+            Err(NV_ERR_NOT_SUPPORTED)
+        );
+
+        // Set word 0 = 0b0101 and word 1 = 0b1000; AGGREGATE ORs across dumps and advances DIFF baseline.
+        assert_eq!(
+            reg.access_bits_buf_set_live_word(dev, handle, 0, 0b0101),
+            NvStatus::OK
+        );
+        assert_eq!(
+            reg.access_bits_buf_set_live_word(dev, handle, 1, 0b1000),
+            NvStatus::OK
+        );
+        assert_eq!(
+            reg.access_bits_buf_dump(
+                dev,
+                handle,
+                UVM_ACCESS_BITS_DUMP_MODE_AGGREGATE,
+                Some(&mut out)
+            ),
+            Ok(3)
+        );
+        assert_eq!(out[0], 0b0101);
+        assert_eq!(out[1], 0b1000);
+
+        // Unchanged DIFF immediately after AGGREGATE reports 0 new transitions.
+        assert_eq!(
+            reg.access_bits_buf_dump(dev, handle, UVM_ACCESS_BITS_DUMP_MODE_DIFF, Some(&mut out)),
+            Ok(0)
+        );
+        assert_eq!(out[0], 0);
+        assert_eq!(out[1], 0);
+
+        // Next live state changes word 0 to 0b0010 (bits 0 and 2 cleared, bit 1 set).
+        // AGGREGATE preserves prior bits via bitwise OR -> 0b0111.
+        assert_eq!(
+            reg.access_bits_buf_set_live_word(dev, handle, 0, 0b0010),
+            NvStatus::OK
+        );
+        assert_eq!(
+            reg.access_bits_buf_dump(
+                dev,
+                handle,
+                UVM_ACCESS_BITS_DUMP_MODE_AGGREGATE,
+                Some(&mut out)
+            ),
+            Ok(4)
+        );
+        assert_eq!(out[0], 0b0111);
+        assert_eq!(out[1], 0b1000);
+
+        // CURRENT returns raw live bits (0b0010, 0b1000) and clears aggregation.
+        assert_eq!(
+            reg.access_bits_buf_dump(
+                dev,
+                handle,
+                UVM_ACCESS_BITS_DUMP_MODE_CURRENT,
+                Some(&mut out)
+            ),
+            Ok(2)
+        );
+        assert_eq!(out[0], 0b0010);
+        assert_eq!(out[1], 0b1000);
+
+        // After CURRENT, DIFF only reports 0 -> 1 transitions (word 0: 0b0010 -> 0b1010 => 0b1000;
+        // word 1: 0b1000 -> 0b0000 => 0).
+        assert_eq!(
+            reg.access_bits_buf_set_live_word(dev, handle, 0, 0b1010),
+            NvStatus::OK
+        );
+        assert_eq!(
+            reg.access_bits_buf_set_live_word(dev, handle, 1, 0),
+            NvStatus::OK
+        );
+        assert_eq!(
+            reg.access_bits_buf_dump(dev, handle, UVM_ACCESS_BITS_DUMP_MODE_DIFF, Some(&mut out)),
+            Ok(1)
+        );
+        assert_eq!(out[0], 0b1000);
+        assert_eq!(out[1], 0);
+
+        // A second DIFF with unchanged live bits reports 0 transitions.
+        assert_eq!(
+            reg.access_bits_buf_dump(dev, handle, UVM_ACCESS_BITS_DUMP_MODE_DIFF, Some(&mut out)),
+            Ok(0)
+        );
+        assert_eq!(out[0], 0);
+
         assert_eq!(reg.access_bits_buf_free(dev, handle), NvStatus::OK);
     }
 
@@ -3786,6 +4241,64 @@ mod tests {
         assert_eq!(
             reg.p2p_object_destroy(sess2, p_other),
             NV_ERR_INVALID_OBJECT_HANDLE
+        );
+    }
+
+    #[test]
+    fn gv11b_zero_fb_descriptor_gpu_fb_and_ce_info() {
+        let uuid = [0x0bu8; 16];
+        let desc = UvmGpuDescriptor::gv11b(uuid);
+        assert!(desc.is_zero_fb());
+        assert_eq!(desc.reserved_fb_bytes, 0);
+        assert_eq!(desc.dma_addressable_limit, (1u64 << 40) - 1);
+        assert_eq!(
+            desc.dma_addressable_limit,
+            (1u64 << GpuProperties::dma_bits_for_arch(ARCH_VOLTA2)) - 1
+        );
+        assert!(desc.name.starts_with(b"NVIDIA Jetson AGX Xavier (GV11B)\0"));
+
+        let mut reg = UvmInterfaceRegistry::new(false, false);
+        reg.add_probed_gpu(desc).unwrap();
+        let (sess, _) = reg.session_create().unwrap();
+        let dev = reg.device_create(sess, &uuid).unwrap();
+
+        let client = UvmGpuClientInfo {
+            h_client: 0,
+            h_smc_part_ref: 0,
+        };
+        let info = reg.get_gpu_info(&uuid, client).unwrap();
+        assert_eq!((info.gpu_arch, info.gpu_implementation), (0x150, 0xb));
+        assert_eq!(
+            (info.host_class, info.ce_class, info.compute_class),
+            (0xc36f, 0xc3b5, 0xc3c0)
+        );
+        assert_eq!((info.gpc_count, info.tpc_count), (1, 4));
+
+        // Zero FB: queryFbInfo leaves every field zeroed, never "size - 1" wrapping.
+        let fb = reg.get_fb_info(dev).unwrap();
+        assert_eq!(fb.max_allocatable_address, 0);
+        assert_eq!(fb.heap_size, 0);
+        assert_eq!(fb.reserved_heap_size, 0);
+        assert_eq!(fb.max_vidmem_page_size, 0);
+
+        // Four LCEs, none of them an NVLink P2P engine.
+        let caps = reg.query_copy_engines_caps(dev).unwrap();
+        for (idx, ce) in caps.copy_engine_caps.iter().enumerate() {
+            assert_eq!(ce.flags & ce_cap_bits::SUPPORTED != 0, idx < 4, "CE {idx}");
+            assert_eq!(ce.flags & ce_cap_bits::NVLINK_P2P, 0, "CE {idx}");
+        }
+
+        // A discrete GV100 keeps nine CEs with NVLink P2P from CE 3.
+        let v100 = [0x64u8; 16];
+        reg.add_probed_gpu(UvmGpuDescriptor::tesla_v100_32gb(v100))
+            .unwrap();
+        let dev_v100 = reg.device_create(sess, &v100).unwrap();
+        let caps = reg.query_copy_engines_caps(dev_v100).unwrap();
+        assert_ne!(caps.copy_engine_caps[8].flags & ce_cap_bits::SUPPORTED, 0);
+        assert_ne!(caps.copy_engine_caps[3].flags & ce_cap_bits::NVLINK_P2P, 0);
+        assert_ne!(
+            reg.get_fb_info(dev_v100).unwrap().max_allocatable_address,
+            0
         );
     }
 

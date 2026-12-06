@@ -3,6 +3,9 @@
 #define NV_RS_GPU_OWNER_H
 #include "gpu_bridge.h"
 struct nv_rs_gpu_owner;
+/* Open/remove path tracing (bring-up diagnostics, issue #24). */
+int nv_rs_open_trace_enabled(void);
+void nv_rs_open_trace(const char *where);
 /* External GPU references pin module text; driver base refs do not. The final
  * put runs in active VFS/probe or exit-joined work context, which keeps current
  * callback code alive through the return after module_put. */
@@ -21,7 +24,11 @@ int nv_rs_gpu_owner_register_open(struct nv_rs_gpu_owner *);
  * waiting for a sequence mutex. Caller holds no lock a sequence needs.
  * No owner access after return. Hardware must already be quiescent. */
 void nv_rs_gpu_owner_remove(struct nv_rs_gpu_owner *);
-bool nv_rs_gpu_owner_remove_quiesce(struct nv_rs_gpu_owner *, bool check_pci_dma);
+/* Variant of nv_rs_gpu_owner_remove() that optionally verifies PCI disconnect
+ * or DMA quiescence while still holding the operation lock: returns 2 when the
+ * PCI device is permanently disconnected, 1 when Bus Master DMA drained cleanly
+ * while still present, or 0 otherwise. */
+int nv_rs_gpu_owner_remove_quiesce(struct nv_rs_gpu_owner *, bool check_pci_dma);
 /* Caller holds registry/removal serialization until acquiring its Rust lease. */
 void *nv_rs_gpu_owner_state(struct nv_rs_gpu_owner *);
 struct nv_rs_pci *nv_rs_gpu_owner_pci_get(struct nv_rs_gpu_owner *);

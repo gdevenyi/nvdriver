@@ -16,6 +16,7 @@
 #include "ioctl_policy.h"
 #include "pci_driver.h"
 #include "gpu_owner.h"
+#include "sriov_reveal.h"
 #include "file_cleanup.h"
 #include "event_work_adapter.h"
 #include "rmapi_node.h"
@@ -64,8 +65,6 @@ static int nv_rs_open(struct inode *inode, struct file *file)
 {
     struct nv_rs_file *context;
     int result;
-    if (nv_rs_module_is_draining())
-        return -EBUSY;
     context = kzalloc(sizeof(*context), GFP_KERNEL);
     if (!context)
         return -ENOMEM;
@@ -238,11 +237,13 @@ static int __init nvidia_rs_init(void)
     if (status) goto fail_software_manager;
     status = nv_rs_uvm_node_init();
     if (status) { nv_rs_rmapi_node_exit(); goto fail_software_manager; }
-    status = nv_rs_pci_driver_register();
+    status = nv_rs_sriov_reveal_init();
     if (status) { nv_rs_uvm_node_exit(); nv_rs_rmapi_node_exit(); goto fail_software_manager; }
+    status = nv_rs_pci_driver_register();
+    if (status) { nv_rs_sriov_reveal_exit(); nv_rs_uvm_node_exit(); nv_rs_rmapi_node_exit(); goto fail_software_manager; }
     /* Publish fops only after every owning subsystem is initialized. */
     status=misc_register(&nv_rs_control);
-    if (status) { nv_rs_pci_driver_unregister(); nv_rs_uvm_node_exit(); nv_rs_rmapi_node_exit(); goto fail_software_manager; }
+    if (status) { nv_rs_pci_driver_unregister(); nv_rs_sriov_reveal_exit(); nv_rs_uvm_node_exit(); nv_rs_rmapi_node_exit(); goto fail_software_manager; }
     pr_info("nvidia_rs: /dev/nvidia-rsctl protocol %u (runtime_engines=%u)\n",
             protocol_version, nv_rs_runtime_engines() ? 1u : 0u);
     return 0;
@@ -259,6 +260,7 @@ static void __exit nvidia_rs_exit(void)
 {
     misc_deregister(&nv_rs_control);
     nv_rs_pci_driver_unregister();
+    nv_rs_sriov_reveal_exit();
     nv_rs_uvm_node_exit();
     nv_rs_rmapi_node_exit();
     nv_rs_event_workqueue_destroy();

@@ -212,13 +212,13 @@ pub struct ExternalHostMapFailure {
     pub mapped_bytes: u64,
 }
 
-/// Map an aligned external host allocation one 4 KiB page at a time. Keep the
-/// original RM status and count only successful PTE writes on this GPU so callers
-/// can roll back `[base, base + failure.mapped_bytes)` and flush the GPU TLB.
-#[inline]
+/// Fetch DMA addresses for up to 64 consecutive 4 KiB pages per batch. Write one
+/// PTE per page after a successful lookup. On failure, report the RM status and
+/// the bytes already mapped on this GPU for rollback and TLB invalidation.
+#[inline(never)]
 pub fn map_external_host_pages(
     length: u64,
-    mut page_dma: impl FnMut(u64) -> Option<u64>,
+    mut page_dma_batch: impl FnMut(u64, &mut [u64]) -> bool,
     mut write_pte: impl FnMut(u64, u64) -> bool,
 ) -> Result<(), ExternalHostMapFailure> {
     if !length.is_multiple_of(PAGE_SIZE_4K) {
@@ -228,23 +228,29 @@ pub fn map_external_host_pages(
             mapped_bytes: 0,
         });
     }
+    // Initialize the kernel stack buffer without emitting a bulk memset.
+    let mut dmas = [core::hint::black_box(0u64); 64];
     let mut done = 0;
     while done < length {
-        let Some(dma) = page_dma(done / PAGE_SIZE_4K) else {
+        let count = ((length - done) / PAGE_SIZE_4K).min(dmas.len() as u64) as usize;
+        let batch = &mut dmas[..count];
+        if !page_dma_batch(done / PAGE_SIZE_4K, batch) {
             return Err(ExternalHostMapFailure {
                 status: status::INVALID_ARGUMENT,
                 stage: c"host-dma",
                 mapped_bytes: done,
             });
-        };
-        if !write_pte(done, dma) {
-            return Err(ExternalHostMapFailure {
-                status: status::NO_MEMORY,
-                stage: c"host-pte",
-                mapped_bytes: done,
-            });
         }
-        done += PAGE_SIZE_4K;
+        for &dma in batch.iter() {
+            if !write_pte(done, dma) {
+                return Err(ExternalHostMapFailure {
+                    status: status::NO_MEMORY,
+                    stage: c"host-pte",
+                    mapped_bytes: done,
+                });
+            }
+            done += PAGE_SIZE_4K;
+        }
     }
     Ok(())
 }
@@ -522,6 +528,17 @@ pub enum RangeKind {
         /// The one GPU allowed to cache the pool.
         owner: Option<u8>,
     },
+}
+
+/// `uvm_api_range_type_t` (`uvm_policy.h` / `uvm_policy.c:59-106`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ApiRangeType {
+    /// Range is misaligned, overflows, contains gaps, or overlaps a non-managed UVM range.
+    Invalid,
+    /// Range is completely covered by contiguous `RangeKind::Managed` VA ranges.
+    Managed,
+    /// Valid page-aligned span with no overlapping UVM ranges on an ATS-enabled VA space.
+    Ats,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2137,13 +2154,39 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
         Ok(status::OK)
     }
 
-    /// `uvm_api_range_type_check` (`uvm_policy.c:66-109`): true iff `[base, base + length - 1]`
-    /// is valid, page-aligned, and completely covered by contiguous `RangeKind::Managed` ranges.
-    fn is_managed_range(&self, base: u64, length: u64) -> bool {
+    /// `uvm_api_range_type_check` (`uvm_policy.c:59-106`): classifies `[base, base + length - 1]`
+    /// as `Invalid`, `Managed` (completely covered by contiguous `RangeKind::Managed` ranges),
+    /// or `Ats` (valid page-aligned span with no overlapping UVM VA ranges when ATS is enabled).
+    pub fn uvm_api_range_type_check(
+        &self,
+        base: u64,
+        length: u64,
+        ats_enabled: bool,
+    ) -> ApiRangeType {
         if range_invalid(base, length, 0x1000) {
-            return false;
+            return ApiRangeType::Invalid;
         }
-        self.is_managed_byte_range(base, length)
+        if self.is_managed_byte_range(base, length) {
+            return ApiRangeType::Managed;
+        }
+        let Some(last) = base.checked_add(length - 1) else {
+            return ApiRangeType::Invalid;
+        };
+        let has_overlap = self.ranges[..self.range_count]
+            .iter()
+            .flatten()
+            .any(|r| r.start <= last && base <= r.end);
+        if !has_overlap && ats_enabled {
+            ApiRangeType::Ats
+        } else {
+            ApiRangeType::Invalid
+        }
+    }
+
+    /// True iff `[base, base + length - 1]` is valid, page-aligned, and completely covered
+    /// by contiguous `RangeKind::Managed` ranges.
+    fn is_managed_range(&self, base: u64, length: u64) -> bool {
+        self.uvm_api_range_type_check(base, length, false) == ApiRangeType::Managed
     }
 
     /// True iff `[base, base + length - 1]` (non-empty, no overflow) is completely covered

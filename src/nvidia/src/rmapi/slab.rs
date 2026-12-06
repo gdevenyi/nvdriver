@@ -178,6 +178,14 @@ impl<T, const CAP: usize, A: RmAlloc> Slab<T, CAP, A> {
     }
 
     #[inline]
+    pub fn get(&self, index: usize) -> Option<T>
+    where
+        T: Copy,
+    {
+        self.slots.as_slice().get(index).copied().flatten()
+    }
+
+    #[inline]
     pub fn is_empty(&self) -> bool {
         self.slots.as_slice().is_empty()
     }
@@ -300,6 +308,22 @@ impl<T, const CAP: usize, A: RmAlloc> Slab<T, CAP, A> {
         let idx = self.alloc_slot()?;
         self.slots.as_mut_slice()[idx] = Some(value);
         Some(idx)
+    }
+
+    /// Ensures at least `extra` free (`None`) slots exist in the slab before mutating state.
+    /// Returns `false` if `CAP != 0` would be exceeded or allocation fails.
+    pub fn reserve_extra(&mut self, extra: usize) -> bool {
+        let mut free = self.slots.as_slice().iter().filter(|s| s.is_none()).count();
+        while free < extra {
+            if CAP != 0 && self.slots.as_slice().len() >= CAP {
+                return false;
+            }
+            if self.slots.push_none().is_none() {
+                return false;
+            }
+            free += 1;
+        }
+        true
     }
 
     /// Reserves space and returns a mutable reference to a free (`None`) slot.

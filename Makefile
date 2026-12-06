@@ -6,26 +6,26 @@ all: modules
 modules:
 	@test "$(NV_KERNEL_MODULES)" = "" -o "$(NV_KERNEL_MODULES)" = "nvidia_rs" || { echo "modules builds nvidia_rs only; use uvm-bridge or modeset-bridge for those bridges"; exit 2; }
 	$(MAKE) -C $(ROOT)/src/nvidia all
-	$(MAKE) -C $(KERNEL_OUTPUT) M=$(ROOT)/kernel-open modules
+	$(MAKE) -C $(KERNEL_OUTPUT) $(if $(LLVM),LLVM=$(LLVM)) M=$(ROOT)/kernel-open modules
 	cd $(ROOT) && \
 		KERNEL_OUTPUT=$(call nv_rs_shell_quote,$(realpath $(KERNEL_OUTPUT))) \
 		python3 tools/check_kernel_module.py
 uvm-bridge: modules
-	$(MAKE) -C $(KERNEL_OUTPUT) M=$(ROOT)/kernel-open/uvm_bridge KBUILD_EXTRA_SYMBOLS=$(ROOT)/kernel-open/Module.symvers modules
+	$(MAKE) -C $(KERNEL_OUTPUT) $(if $(LLVM),LLVM=$(LLVM)) M=$(ROOT)/kernel-open/uvm_bridge KBUILD_EXTRA_SYMBOLS=$(ROOT)/kernel-open/Module.symvers modules
 	cd $(ROOT) && python3 tools/check_uvm_symbol_conformance.py $(UVM_CONFORMANCE_ARGS)
 modeset-bridge: modules
-	$(MAKE) -C $(KERNEL_OUTPUT) M=$(ROOT)/kernel-open/modeset_bridge KBUILD_EXTRA_SYMBOLS=$(ROOT)/kernel-open/Module.symvers modules
+	$(MAKE) -C $(KERNEL_OUTPUT) $(if $(LLVM),LLVM=$(LLVM)) M=$(ROOT)/kernel-open/modeset_bridge KBUILD_EXTRA_SYMBOLS=$(ROOT)/kernel-open/Module.symvers modules
 	cd $(ROOT) && python3 tools/check_modeset_symbol_conformance.py $(MODESET_CONFORMANCE_ARGS)
 # Staging is mandatory: this project must never replace the working driver.
 modules_install: modules
 	@stage=$(call nv_rs_shell_quote,$(INSTALL_MOD_PATH)); \
 	resolved=$$(python3 -c 'import os, sys; print(os.path.realpath(os.path.abspath(sys.argv[1])))' "$$stage") && \
 	test -n "$$stage" && test "$$resolved" != / || { echo "Set INSTALL_MOD_PATH to a staging directory" >&2; exit 2; }; \
-	$(MAKE) -C $(KERNEL_OUTPUT) M=$(ROOT)/kernel-open INSTALL_MOD_PATH="$$resolved" DEPMOD=true modules_install
+	$(MAKE) -C $(KERNEL_OUTPUT) $(if $(LLVM),LLVM=$(LLVM)) M=$(ROOT)/kernel-open INSTALL_MOD_PATH="$$resolved" DEPMOD=true modules_install
 clean:
-	$(MAKE) -C $(KERNEL_OUTPUT) M=$(ROOT)/kernel-open/modeset_bridge clean
-	$(MAKE) -C $(KERNEL_OUTPUT) M=$(ROOT)/kernel-open/uvm_bridge clean
-	$(MAKE) -C $(KERNEL_OUTPUT) M=$(ROOT)/kernel-open clean
+	$(MAKE) -C $(KERNEL_OUTPUT) $(if $(LLVM),LLVM=$(LLVM)) M=$(ROOT)/kernel-open/modeset_bridge clean
+	$(MAKE) -C $(KERNEL_OUTPUT) $(if $(LLVM),LLVM=$(LLVM)) M=$(ROOT)/kernel-open/uvm_bridge clean
+	$(MAKE) -C $(KERNEL_OUTPUT) $(if $(LLVM),LLVM=$(LLVM)) M=$(ROOT)/kernel-open clean
 	$(MAKE) -C $(ROOT)/src/nvidia clean
 help:
 	@echo "make modules: build the nvidia_rs kernel module"
@@ -64,6 +64,7 @@ check:
 	cd $(ROOT) && $(CARGO) clippy --workspace --all-targets -- -D warnings
 	cd $(ROOT) && $(CARGO) test --workspace --lib
 	cd $(ROOT) && python3 tools/generate_hardware.py --check
+	cd $(ROOT) && python3 tools/driver_profile.py generate --check
 	cd $(ROOT) && python3 tests/kernel-module-gate/test_gate_cases.py
 	cd $(ROOT) && python3 tests/kernel-module-gate/test_symbol_conformance.py
 	@if [ -d "$(NV_RS_ANALYSIS_ROOT)/extracted/kernel" ]; then \

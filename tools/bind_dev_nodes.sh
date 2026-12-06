@@ -53,7 +53,8 @@ unbind_one() {
 
 case "$MODE" in
     --bind)
-        if [ -d /sys/module/nvidia ] || [ -d /sys/module/nvidia_uvm ] || [ -d /sys/module/nvidia_drm ]; then
+        if { [ -d /sys/module/nvidia ] && [ ! -L /sys/module/nvidia ]; } \
+            || [ -d /sys/module/nvidia_uvm ] || [ -d /sys/module/nvidia_drm ]; then
             echo "ABORT: stock NVIDIA kernel module (nvidia/nvidia_uvm/nvidia_drm) is loaded; refusing to overwrite /dev/nvidia*." >&2
             exit 1
         fi
@@ -61,13 +62,43 @@ case "$MODE" in
             echo "ABORT: /dev/nvidia-rs-rmapi-ctl not found (is nvidia_rs loaded?)." >&2
             exit 1
         fi
-        bind_one /dev/nvidia-rs-rmapi-ctl /dev/nvidiactl
+        # When nvidia_rs registered major 195 directly (stock nvidia.ko unloaded),
+        # /dev/nvidiactl (195:255) and /dev/nvidia0 (195:0) already route to nvidia_rs;
+        # do not shadow them with misc (major 10) nodes because libnvidia-ml checks major==195.
+        if grep -qE '^\s*195\s+(nvidia-ctl|nvidiactl)$' /proc/devices 2>/dev/null; then
+            if [ -L /dev/nvidiactl ] || [ ! -c /dev/nvidiactl ] || [ "$(stat -Lc '%t:%T' /dev/nvidiactl 2>/dev/null || true)" != "c3:ff" ]; then
+                if mountpoint -q /dev/nvidiactl 2>/dev/null; then
+                    umount /dev/nvidiactl
+                fi
+                rm -f /dev/nvidiactl
+                mknod -m 666 /dev/nvidiactl c 195 255
+            fi
+        else
+            bind_one /dev/nvidia-rs-rmapi-ctl /dev/nvidiactl
+        fi
+        if grep -qE '^\s*195\s+(nvidia-ctl|nvidiactl)$' /proc/devices 2>/dev/null &&
+           grep -qE '^\s*195\s+(nvidia-gpu|nvidia)$' /proc/devices 2>/dev/null; then
+            for src in /dev/nvidia-rs-rmapi-gpu[0-9]*; do
+                [ -c "$src" ] || continue
+                idx="${src#/dev/nvidia-rs-rmapi-gpu}"
+                hex_idx=$(printf '%x' "$idx")
+                dst="/dev/nvidia${idx}"
+                if [ -L "$dst" ] || [ ! -c "$dst" ] || [ "$(stat -Lc '%t:%T' "$dst" 2>/dev/null || true)" != "c3:${hex_idx}" ]; then
+                    if mountpoint -q "$dst" 2>/dev/null; then
+                        umount "$dst"
+                    fi
+                    rm -f "$dst"
+                    mknod -m 666 "$dst" c 195 "$idx"
+                fi
+            done
+        else
+            for src in /dev/nvidia-rs-rmapi-gpu[0-9]*; do
+                [ -c "$src" ] || continue
+                idx="${src#/dev/nvidia-rs-rmapi-gpu}"
+                bind_one "$src" "/dev/nvidia${idx}"
+            done
+        fi
         bind_one /dev/nvidia-rs-uvm /dev/nvidia-uvm
-        for src in /dev/nvidia-rs-rmapi-gpu[0-9]*; do
-            [ -c "$src" ] || continue
-            idx="${src#/dev/nvidia-rs-rmapi-gpu}"
-            bind_one "$src" "/dev/nvidia${idx}"
-        done
         if [ -c /dev/nvidia-rs-modeset ] && [ ! -d /sys/module/nvidia_modeset ]; then
             bind_one /dev/nvidia-rs-modeset /dev/nvidia-modeset
         fi

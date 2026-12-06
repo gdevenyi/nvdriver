@@ -18,9 +18,6 @@
 #include <linux/compat.h>
 #endif
 #include "gpu_owner.h"
-#ifndef NV_RS_PCI_TEST_EDU
-#include "pci_driver.h"
-#endif
 #include "dmabuf_p2p.h"
 #include "rmapi_node.h"
 #include "uvm_node.h"
@@ -180,7 +177,7 @@ extern int nv_rs_uvm_dma_insert(void *cpu_ptr, struct page *page, u32 gpu_id,
 extern bool nv_rs_uvm_dma_pop_cpu(void *cpu_ptr, struct nv_rs_uvm_cpu_dma_record *out);
 extern u32 nv_rs_uvm_dma_detach_dev(struct device *dev);
 extern bool nv_rs_uvm_dma_pop_detached(u32 *head, struct nv_rs_uvm_cpu_dma_record *out);
-extern bool nv_rs_uvm_dma_pop_any(struct nv_rs_uvm_cpu_dma_record *out);
+extern u32 nv_rs_uvm_dma_pop_batch(struct nv_rs_uvm_cpu_dma_record *out, u32 capacity);
 extern void nv_rs_uvm_dma_release_storage(void);
 
 /* Leaf mutex serializing Rust's `UvmCpuDmaLedger` (never acquires uvm or rmapi locks). */
@@ -494,10 +491,6 @@ static int nv_rs_uvm_open(struct inode *inode, struct file *file)
     struct nv_rs_uvm_handle *handle;
     int err;
     (void)inode;
-#ifndef NV_RS_PCI_TEST_EDU
-    if (nv_rs_module_is_draining())
-        return -EBUSY;
-#endif
     if (nv_rs_uvm_file_align() > ARCH_KMALLOC_MINALIGN ||
         nv_rs_uvm_file_size() > 4 * 1024 * 1024)
         return -EINVAL;
@@ -768,19 +761,22 @@ int nv_rs_uvm_node_init(void)
 
 static void nv_rs_uvm_drain_cpu_dma_ht(void)
 {
-    struct nv_rs_uvm_cpu_dma_record rec;
+    struct nv_rs_uvm_cpu_dma_record records[16] = {};
 
     for (;;) {
-        bool found;
+        u32 count, i;
 
         mutex_lock(&nv_rs_uvm_cpu_dma_lock);
-        found = nv_rs_uvm_dma_pop_any(&rec);
+        count = nv_rs_uvm_dma_pop_batch(records, ARRAY_SIZE(records));
         mutex_unlock(&nv_rs_uvm_cpu_dma_lock);
-        if (!found)
+        if (!count)
             break;
-        dma_unmap_page(rec.dev, (dma_addr_t)rec.dma, PAGE_SIZE, DMA_BIDIRECTIONAL);
-        put_page(rec.page);
-        put_device(rec.dev);
+        for (i = 0; i < count; i++) {
+            dma_unmap_page(records[i].dev, (dma_addr_t)records[i].dma,
+                           PAGE_SIZE, DMA_BIDIRECTIONAL);
+            put_page(records[i].page);
+            put_device(records[i].dev);
+        }
     }
     mutex_lock(&nv_rs_uvm_cpu_dma_lock);
     nv_rs_uvm_dma_release_storage();

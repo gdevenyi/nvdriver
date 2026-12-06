@@ -28,7 +28,7 @@ pub struct Route {
     pub heap: bool,
 }
 
-const fn route(
+pub const fn route(
     command: u32,
     name: &'static str,
     size: usize,

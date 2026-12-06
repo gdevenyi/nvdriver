@@ -177,6 +177,16 @@ def read_bindata(
             f"{sym}: symbol range [{voff}, {voff + size}) exceeds .rodata size {rodata_size}"
         )
     raw = data[rodata_off + voff : rodata_off + voff + size]
+    # 615.x bindata arrays are NvU64-aligned (NV_DECLARE_ALIGNED(NvU64, 8)): an uncompressed 4- or 12-byte item
+    # occupies 8 or 16 bytes. Strip exactly that alignment padding (zero bytes up to the next multiple of 8).
+    if (
+        compressed is False
+        and expected_len is not None
+        and len(raw) == align_up(expected_len, 8)
+        and len(raw) > expected_len
+        and not any(raw[expected_len:])
+    ):
+        raw = raw[:expected_len]
     if compressed is False and (expected_len is None or len(raw) == expected_len):
         return raw
     if compressed is True or (expected_len is not None and len(raw) != expected_len):

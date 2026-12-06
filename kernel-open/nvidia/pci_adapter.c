@@ -24,10 +24,10 @@
 #endif
 #endif
 #include "pci_adapter.h"
-#if !defined(NV_RS_PCI_TEST_EDU) && !defined(NV_RS_PCI_HOST_FIXTURE)
-#include "pci_driver.h"
-#endif
 #if (!defined(NV_RS_PCI_HOST_FIXTURE) || defined(NV_RS_PCI_TEST_REBAR)) && !defined(NV_RS_PCI_TEST_EDU)
+#if !defined(NV_RS_PCI_HOST_FIXTURE)
+#include "sriov_reveal.h"
+#endif
 static bool enable_resizable_bar = true;
 #ifndef NV_RS_PCI_HOST_FIXTURE
 module_param(enable_resizable_bar, bool, 0444);
@@ -42,6 +42,84 @@ static bool nv_rs_pci_is_primary_display(struct pci_dev *pdev)
 #endif
     return vga_default_device() == pdev;
 }
+
+#if !defined(NV_RS_PCI_HOST_FIXTURE)
+#if !defined(NV_RS_PCI_HOST_FIXTURE) && defined(CONFIG_PCI_IOV)
+struct nv_rs_vf_bar_snap {
+    unsigned long flags;
+    resource_size_t size;
+    bool populated;
+};
+
+static bool nv_rs_pci_capture_vf_bar_snaps(struct pci_dev *pdev,
+                                           struct nv_rs_vf_bar_snap *vf_snaps)
+{
+    bool any_populated = false;
+    int iov_idx;
+
+    memset(vf_snaps, 0, sizeof(*vf_snaps) * PCI_SRIOV_NUM_BARS);
+    if (!pdev->is_physfn || !pci_find_ext_capability(pdev, PCI_EXT_CAP_ID_SRIOV) ||
+        pci_sriov_get_totalvfs(pdev) <= 0)
+        return false;
+    for (iov_idx = 0; iov_idx < PCI_SRIOV_NUM_BARS; iov_idx++) {
+        struct resource *r = &pdev->resource[PCI_IOV_RESOURCES + iov_idx];
+        resource_size_t sz = resource_size(r);
+
+        if (r->flags == 0 || sz == 0)
+            continue;
+        any_populated = true;
+        vf_snaps[iov_idx].flags = r->flags;
+        vf_snaps[iov_idx].size = sz;
+        vf_snaps[iov_idx].populated = true;
+    }
+    return any_populated;
+}
+
+static void nv_rs_pci_restore_cleared_vf_bars(struct pci_dev *pdev,
+                                              const struct nv_rs_vf_bar_snap *vf_snaps)
+{
+    int iov_idx;
+
+    for (iov_idx = 0; iov_idx < PCI_SRIOV_NUM_BARS; iov_idx++) {
+        int resno = PCI_IOV_RESOURCES + iov_idx;
+        struct resource *r = &pdev->resource[resno];
+
+        if (!vf_snaps[iov_idx].populated || r->flags != 0)
+            continue;
+        if ((vf_snaps[iov_idx].flags & IORESOURCE_MEM) && vf_snaps[iov_idx].size != 0) {
+            r->flags = (vf_snaps[iov_idx].flags & ~IORESOURCE_BUSY) | IORESOURCE_UNSET;
+            r->start = 0;
+            r->end = vf_snaps[iov_idx].size - 1;
+        }
+    }
+}
+#endif
+
+static bool nv_rs_pci_bar_is_assigned(const struct pci_dev *pdev, int bar)
+{
+    const struct resource *r = &pdev->resource[bar];
+
+    return (r->flags & IORESOURCE_MEM) != 0 &&
+           !(r->flags & IORESOURCE_UNSET) &&
+           r->parent != NULL &&
+           r->start != 0 &&
+           resource_size(r) != 0;
+}
+
+static void nv_rs_pci_restore_cleared_bar_metadata(struct pci_dev *pdev, int bar,
+                                                   const struct resource *saved)
+{
+    struct resource *r = &pdev->resource[bar];
+    resource_size_t size = resource_size(saved);
+
+    if (r->flags != 0 || !(saved->flags & IORESOURCE_MEM) || size == 0)
+        return;
+
+    r->flags = (saved->flags & ~IORESOURCE_BUSY) | IORESOURCE_UNSET;
+    r->start = 0;
+    r->end = size - 1;
+}
+#endif
 #endif
 struct nv_rs_pci {
     struct pci_dev *pdev;
@@ -105,13 +183,8 @@ static void nv_rs_pci_release(struct kref *ref)
     }
     pci_dev_put(p->pdev);
     kfree(p);
-    if (retained) {
-#if !defined(NV_RS_PCI_TEST_EDU) && !defined(NV_RS_PCI_HOST_FIXTURE)
-        nv_rs_retained_pin_put();
-#else
+    if (retained)
         module_put(THIS_MODULE);
-#endif
-    }
 }
 bool nv_rs_pci_get(struct nv_rs_pci *p)
 {
@@ -278,72 +351,322 @@ int nv_rs_pci_open(struct pci_dev *pdev, struct nv_rs_pci **out)
      * but refuses to disable PCI_COMMAND_MEMORY or release BAR1 when the GPU is the primary
      * boot display device or a child resource (e.g. simpledrm/efifb framebuffer) claims BAR1/BAR3. */
     if (enable_resizable_bar) {
-        const int bar1 = 1;
-        const int bar3 = 3;
-        resource_size_t bar1_len = pci_resource_len(pdev, bar1);
-        unsigned long sizes = bar1_len ? pci_rebar_get_possible_sizes(pdev, bar1) : 0;
-        if (sizes != 0) {
-            int requested = fls(sizes) - 1;
-            int old_size = pci_rebar_bytes_to_size(bar1_len);
-            struct pci_host_bridge *host = pci_find_host_bridge(pdev->bus);
-            if (old_size >= 0 && requested > old_size && (!host || !host->preserve_config)) {
-                if (nv_rs_pci_is_primary_display(pdev) ||
-                    pdev->resource[bar1].child != NULL ||
-                    pdev->resource[bar3].child != NULL) {
-                    dev_info(&pdev->dev,
-                             "nvdriver: skipping BAR1 ReBAR resize on active primary/framebuffer GPU\n");
-                } else {
-                    u16 cmd = 0;
-                    int r;
-                    bool release_bar3 = pci_resource_len(pdev, bar3) != 0 &&
-                                        !(pci_resource_flags(pdev, bar3) & IORESOURCE_UNSET);
-                    bool resized = false;
+        bool skip_rebar = false;
+        bool sriov_layout_err = false;
+#if !defined(NV_RS_PCI_HOST_FIXTURE)
+        int reveal_target = nv_rs_sriov_is_verified_reveal_target(pdev);
 
-                    pci_read_config_word(pdev, PCI_COMMAND, &cmd);
-                    pci_write_config_word(pdev, PCI_COMMAND, cmd & ~PCI_COMMAND_MEMORY);
-                    pci_release_resource(pdev, bar1);
-                    if (release_bar3)
-                        pci_release_resource(pdev, bar3);
-                    for (;;) {
-#if defined(NV_RS_PCI_RESIZE_EXCLUDE_BARS) || LINUX_VERSION_CODE >= KERNEL_VERSION(6, 19, 0)
-                        r = pci_resize_resource(pdev, bar1, requested, 0);
-#else
-                        r = pci_resize_resource(pdev, bar1, requested);
+        skip_rebar = pdev->is_physfn || reveal_target > 0;
+#ifdef CONFIG_PCI_ATS
+        if (pdev->sriov != NULL)
+            skip_rebar = true;
 #endif
-                        if (r == 0) {
-                            resized = (requested != old_size);
+        if (!skip_rebar && reveal_target < 0) {
+            sriov_layout_err = true;
+            dev_warn(&pdev->dev,
+                     "nvidia_rs: failed to read GA10x SR-IOV capability layout (%d); skipping BAR1 ReBAR expansion\n",
+                     reveal_target);
+        }
+#endif
+        if (sriov_layout_err) {
+            /* Layout verification failed transiently on a matched GA10x target;
+             * avoid growing BAR1 into bridge window space that VF BARs may need. */
+        } else if (skip_rebar) {
+#if !defined(NV_RS_PCI_HOST_FIXTURE)
+            const int bar1 = 1;
+            const int bar3 = 3;
+            const int target_bar1_size = 8; /* 256 MiB (1 MiB << 8) */
+            bool had_bar1 = nv_rs_pci_bar_is_assigned(pdev, bar1);
+            resource_size_t bar1_len = had_bar1 ? pci_resource_len(pdev, bar1) : 0;
+            int old_size = bar1_len ? pci_rebar_bytes_to_size(bar1_len) : -1;
+            u64 possible_sizes = bar1_len ? pci_rebar_get_possible_sizes(pdev, bar1) : 0;
+            bool target_supported = (possible_sizes & BIT_ULL(target_bar1_size)) != 0;
+            struct pci_host_bridge *host = pci_find_host_bridge(pdev->bus);
+            bool active_vfs = false;
+
+#ifdef CONFIG_PCI_IOV
+            if (pdev->is_physfn && pci_num_vf(pdev) > 0)
+                active_vfs = true;
+#endif
+            if (active_vfs) {
+                pr_info("nvidia_rs: %s: PF has enabled VFs on rebind; preserving existing PCI BAR/bridge layout\n",
+                        pci_name(pdev));
+            } else {
+#ifdef CONFIG_PCI_IOV
+                struct nv_rs_vf_bar_snap vf_snaps[PCI_SRIOV_NUM_BARS];
+                bool any_vf_populated = nv_rs_pci_capture_vf_bar_snaps(pdev, vf_snaps);
+#endif
+                pr_info("nvidia_rs: %s: skipping BAR1 ReBAR expansion on SR-IOV PF/target device to preserve VF BAR1/BAR3 bridge windows\n",
+                        pci_name(pdev));
+
+                if (had_bar1 &&
+                    old_size > target_bar1_size &&
+                    target_supported &&
+                    (!host || !host->preserve_config)) {
+                    if (nv_rs_pci_is_primary_display(pdev) ||
+                        pdev->resource[bar1].child != NULL ||
+                        pdev->resource[bar3].child != NULL) {
+                        dev_info(&pdev->dev,
+                                 "nvdriver: skipping SR-IOV BAR1 shrink on active primary/framebuffer GPU\n");
+                    } else {
+                        u16 cmd = 0;
+                        int r;
+                        struct resource orig_bar1 = pdev->resource[bar1];
+                        struct resource orig_bar3 = pdev->resource[bar3];
+                        bool release_bar3 = nv_rs_pci_bar_is_assigned(pdev, bar3);
+                        bool resized = false;
+                        bool bars_ok;
+
+                        if (pci_read_config_word(pdev, PCI_COMMAND, &cmd) != PCIBIOS_SUCCESSFUL) {
+                            dev_warn(&pdev->dev,
+                                     "nvidia_rs: failed to read PCI_COMMAND; skipping SR-IOV BAR1 shrink\n");
+                        } else if (pci_write_config_word(pdev, PCI_COMMAND,
+                                                         cmd & ~PCI_COMMAND_MEMORY) != PCIBIOS_SUCCESSFUL) {
+                            dev_warn(&pdev->dev,
+                                     "nvidia_rs: failed to disable PCI_COMMAND_MEMORY; skipping SR-IOV BAR1 shrink\n");
+                        } else {
+                            pci_release_resource(pdev, bar1);
+                            if (release_bar3)
+                                pci_release_resource(pdev, bar3);
+#if defined(NV_RS_PCI_RESIZE_EXCLUDE_BARS) || LINUX_VERSION_CODE >= KERNEL_VERSION(6, 19, 0)
+                            r = pci_resize_resource(pdev, bar1, target_bar1_size, 0);
+#else
+                            r = pci_resize_resource(pdev, bar1, target_bar1_size);
+#endif
+                            if (r == 0)
+                                resized = true;
+                            /* Reassign only this PF's moved BARs so sibling devices and
+                             * unassigned VF BARs are not disturbed during shrink; restore
+                             * any VF BAR metadata that pci_resize_resource() may have cleared. */
+                            (void)pci_assign_resource(pdev, bar1);
+                            if (release_bar3)
+                                (void)pci_assign_resource(pdev, bar3);
+#ifdef CONFIG_PCI_IOV
+                            nv_rs_pci_restore_cleared_vf_bars(pdev, vf_snaps);
+#endif
+                            bars_ok = nv_rs_pci_bar_is_assigned(pdev, 0) &&
+                                      nv_rs_pci_bar_is_assigned(pdev, bar1) &&
+                                      (!release_bar3 || nv_rs_pci_bar_is_assigned(pdev, bar3));
+                            if (!bars_ok) {
+                                /* Linux 6.18+ can zero a BAR's flags on failed assignment;
+                                 * restore saved resource metadata before rollback reassignment. */
+                                if (release_bar3)
+                                    nv_rs_pci_restore_cleared_bar_metadata(pdev, bar3, &orig_bar3);
+                                if (resized) {
+                                    int restore_rc;
+#if !defined(NV_RS_PCI_RESIZE_EXCLUDE_BARS) && LINUX_VERSION_CODE < KERNEL_VERSION(6, 19, 0)
+                                    /* The 3-argument pci_resize_resource() returns -EBUSY if
+                                     * BAR1 is currently assigned; release moved BARs first. */
+                                    if (pdev->resource[bar1].parent != NULL)
+                                        pci_release_resource(pdev, bar1);
+                                    if (release_bar3 && pdev->resource[bar3].parent != NULL)
+                                        pci_release_resource(pdev, bar3);
+#endif
+                                    nv_rs_pci_restore_cleared_bar_metadata(pdev, bar1, &orig_bar1);
+#if defined(NV_RS_PCI_RESIZE_EXCLUDE_BARS) || LINUX_VERSION_CODE >= KERNEL_VERSION(6, 19, 0)
+                                    restore_rc = pci_resize_resource(pdev, bar1, old_size, 0);
+#else
+                                    restore_rc = pci_resize_resource(pdev, bar1, old_size);
+#endif
+                                    if (restore_rc != 0)
+                                        dev_warn(&pdev->dev,
+                                                 "nvidia_rs: failed to restore original BAR1 size (%d)\n",
+                                                 restore_rc);
+                                    nv_rs_pci_restore_cleared_bar_metadata(pdev, bar1, &orig_bar1);
+                                    if (release_bar3)
+                                        nv_rs_pci_restore_cleared_bar_metadata(pdev, bar3, &orig_bar3);
+                                    (void)pci_assign_resource(pdev, bar1);
+                                    if (release_bar3)
+                                        (void)pci_assign_resource(pdev, bar3);
+                                } else {
+                                    nv_rs_pci_restore_cleared_bar_metadata(pdev, bar1, &orig_bar1);
+                                    (void)pci_assign_resource(pdev, bar1);
+                                    if (release_bar3)
+                                        (void)pci_assign_resource(pdev, bar3);
+                                }
+#ifdef CONFIG_PCI_IOV
+                                nv_rs_pci_restore_cleared_vf_bars(pdev, vf_snaps);
+#endif
+                                bars_ok = nv_rs_pci_bar_is_assigned(pdev, 0) &&
+                                          nv_rs_pci_bar_is_assigned(pdev, bar1) &&
+                                          (!release_bar3 || nv_rs_pci_bar_is_assigned(pdev, bar3));
+                            }
+                            if (!bars_ok) {
+                                dev_err(&pdev->dev,
+                                        "nvidia_rs: required PF BAR remained unassigned after SR-IOV BAR1 shrink recovery (rc=%d); failing probe\n",
+                                        r);
+                                return -ENOSPC;
+                            }
+                            if (pci_write_config_word(pdev, PCI_COMMAND, cmd) != PCIBIOS_SUCCESSFUL) {
+                                dev_err(&pdev->dev,
+                                        "nvidia_rs: failed to restore PCI_COMMAND (0x%04x) after SR-IOV BAR1 shrink; failing probe\n",
+                                        cmd);
+                                return -EIO;
+                            }
+                            if (resized &&
+                                pci_resource_len(pdev, bar1) == ((resource_size_t)1ULL << (target_bar1_size + 20))) {
+                                pr_info("nvidia_rs: %s: shrank PF BAR1 to 256 MiB for SR-IOV (rc=%d)\n",
+                                        pci_name(pdev), r);
+                            } else {
+                                dev_warn(&pdev->dev,
+                                         "nvidia_rs: SR-IOV BAR1 shrink rolled back to %llu MiB (rc=%d)\n",
+                                         (unsigned long long)(pci_resource_len(pdev, bar1) >> 20), r);
+                            }
+                        }
+                    }
+                }
+#ifdef CONFIG_PCI_IOV
+                if (pdev->is_physfn && pdev->bus && pdev->bus->self) {
+                    struct pci_dev *bridge = pdev->bus->self;
+                    int sriov_cap = pci_find_ext_capability(pdev, PCI_EXT_CAP_ID_SRIOV);
+                    u16 total_vfs = (u16)pci_sriov_get_totalvfs(pdev);
+                    bool need_mem = false;
+                    bool need_pref = false;
+                    int iov_idx;
+
+                    if (sriov_cap && total_vfs > 0) {
+                        for (iov_idx = 0; iov_idx < PCI_SRIOV_NUM_BARS; iov_idx++) {
+                            if (!vf_snaps[iov_idx].populated)
+                                continue;
+                            if (nv_rs_pci_bar_is_assigned(pdev, PCI_IOV_RESOURCES + iov_idx))
+                                continue;
+                            if (vf_snaps[iov_idx].flags & IORESOURCE_PREFETCH)
+                                need_pref = true;
+                            else if (vf_snaps[iov_idx].flags & IORESOURCE_MEM)
+                                need_mem = true;
+                        }
+                        if (!any_vf_populated) {
+                            dev_warn(&pdev->dev,
+                                     "nvidia_rs: SR-IOV PF has no VF BAR resources populated by PCI core; "
+                                     "VF enablement requires PCI core SR-IOV initialization during bring-up\n");
+                        }
+                    }
+                    if (need_mem || need_pref) {
+                        if (host && host->preserve_config) {
+                            pr_warn("nvidia_rs: %s: unassigned SR-IOV VF BARs (mem=%d pref=%d) cannot be repaired while host bridge preserve_config is set\n",
+                                    pci_name(pdev), need_mem ? 1 : 0, need_pref ? 1 : 0);
+                        } else if (nv_rs_pci_is_primary_display(pdev) ||
+                                   pdev->resource[bar1].child != NULL ||
+                                   pdev->resource[bar3].child != NULL) {
+                            dev_warn(&pdev->dev,
+                                     "nvidia_rs: unassigned SR-IOV VF BARs (mem=%d pref=%d) skipped on active primary/framebuffer GPU\n",
+                                     need_mem ? 1 : 0, need_pref ? 1 : 0);
+                        } else {
+                            bool had_bar1_before = nv_rs_pci_bar_is_assigned(pdev, bar1);
+                            bool had_bar3_before = nv_rs_pci_bar_is_assigned(pdev, bar3);
+                            unsigned int pending_mem = 0;
+                            unsigned int pending_pref = 0;
+
+                            /* Assign only this PF's own unassigned VF BARs into existing
+                             * free space on pdev->bus via pci_assign_resource(); never
+                             * touch sibling devices, subordinate buses, or bridge windows. */
+                            for (iov_idx = 0; iov_idx < PCI_SRIOV_NUM_BARS; iov_idx++) {
+                                int resno = PCI_IOV_RESOURCES + iov_idx;
+                                int assign_rc;
+
+                                if (!vf_snaps[iov_idx].populated ||
+                                    nv_rs_pci_bar_is_assigned(pdev, resno))
+                                    continue;
+                                assign_rc = pci_assign_resource(pdev, resno);
+                                if (assign_rc != 0 || !nv_rs_pci_bar_is_assigned(pdev, resno)) {
+                                    /* Restore cleared VF BAR metadata so a subsequent probe
+                                     * can still see and retry the unassigned VF BAR. */
+                                    nv_rs_pci_restore_cleared_vf_bars(pdev, vf_snaps);
+                                    if (vf_snaps[iov_idx].flags & IORESOURCE_PREFETCH)
+                                        pending_pref++;
+                                    else if (vf_snaps[iov_idx].flags & IORESOURCE_MEM)
+                                        pending_mem++;
+                                }
+                            }
+
+                            if (!nv_rs_pci_bar_is_assigned(pdev, 0) ||
+                                (had_bar1_before && !nv_rs_pci_bar_is_assigned(pdev, bar1)) ||
+                                (had_bar3_before && !nv_rs_pci_bar_is_assigned(pdev, bar3))) {
+                                dev_err(&pdev->dev,
+                                        "nvidia_rs: required PF BAR became unassigned during VF BAR assignment; failing probe\n");
+                                return -ENOSPC;
+                            }
+
+                            if (pending_mem > 0 || pending_pref > 0) {
+                                dev_warn(&pdev->dev,
+                                         "nvidia_rs: %u non-prefetch / %u prefetch SR-IOV VF BAR(s) still unassigned in bridge %s windows; "
+                                         "deferring occupied bridge-window resize until PCI hierarchy is quiesced\n",
+                                         pending_mem, pending_pref, pci_name(bridge));
+                            }
+                        }
+                    }
+                }
+#endif
+            }
+#endif
+        } else {
+            const int bar1 = 1;
+            const int bar3 = 3;
+            resource_size_t bar1_len = pci_resource_len(pdev, bar1);
+            unsigned long sizes = bar1_len ? pci_rebar_get_possible_sizes(pdev, bar1) : 0;
+            if (sizes != 0) {
+                int requested = fls(sizes) - 1;
+                int old_size = pci_rebar_bytes_to_size(bar1_len);
+                struct pci_host_bridge *host = pci_find_host_bridge(pdev->bus);
+                if (old_size >= 0 && requested > old_size && (!host || !host->preserve_config)) {
+                    if (nv_rs_pci_is_primary_display(pdev) ||
+                        pdev->resource[bar1].child != NULL ||
+                        pdev->resource[bar3].child != NULL) {
+                        dev_info(&pdev->dev,
+                                 "nvdriver: skipping BAR1 ReBAR resize on active primary/framebuffer GPU\n");
+                    } else {
+                        u16 cmd = 0;
+                        int r;
+                        bool release_bar3 = pci_resource_len(pdev, bar3) != 0 &&
+                                            !(pci_resource_flags(pdev, bar3) & IORESOURCE_UNSET);
+                        bool resized = false;
+
+                        pci_read_config_word(pdev, PCI_COMMAND, &cmd);
+                        pci_write_config_word(pdev, PCI_COMMAND, cmd & ~PCI_COMMAND_MEMORY);
+                        pci_release_resource(pdev, bar1);
+                        if (release_bar3)
+                            pci_release_resource(pdev, bar3);
+                        for (;;) {
+#if defined(NV_RS_PCI_RESIZE_EXCLUDE_BARS) || LINUX_VERSION_CODE >= KERNEL_VERSION(6, 19, 0)
+                            r = pci_resize_resource(pdev, bar1, requested, 0);
+#else
+                            r = pci_resize_resource(pdev, bar1, requested);
+#endif
+                            if (r == 0) {
+                                resized = (requested != old_size);
+                                break;
+                            }
+                            if (r == -ENOSPC && requested > old_size) {
+                                clear_bit(requested, &sizes);
+                                if (sizes == 0)
+                                    break;
+                                requested = fls(sizes) - 1;
+                                if (requested <= old_size)
+                                    break;
+                                continue;
+                            }
                             break;
                         }
-                        if (r == -ENOSPC && requested > old_size) {
-                            clear_bit(requested, &sizes);
-                            if (sizes == 0)
-                                break;
-                            requested = fls(sizes) - 1;
-                            if (requested <= old_size)
-                                break;
-                            continue;
-                        }
-                        break;
-                    }
-                    pci_assign_unassigned_bus_resources(pdev->bus);
-                    if ((pci_resource_flags(pdev, bar1) & IORESOURCE_UNSET) ||
-                        (release_bar3 && (pci_resource_flags(pdev, bar3) & IORESOURCE_UNSET))) {
-                        if (resized) {
+                        pci_assign_unassigned_bus_resources(pdev->bus);
+                        if ((pci_resource_flags(pdev, bar1) & IORESOURCE_UNSET) ||
+                            (release_bar3 && (pci_resource_flags(pdev, bar3) & IORESOURCE_UNSET))) {
+                            if (resized) {
 #if defined(NV_RS_PCI_RESIZE_EXCLUDE_BARS) || LINUX_VERSION_CODE >= KERNEL_VERSION(6, 19, 0)
-                            r = pci_resize_resource(pdev, bar1, old_size, 0);
+                                r = pci_resize_resource(pdev, bar1, old_size, 0);
 #else
-                            r = pci_resize_resource(pdev, bar1, old_size);
+                                r = pci_resize_resource(pdev, bar1, old_size);
 #endif
-                            if (r != 0)
+                                if (r != 0)
+                                    dev_warn(&pdev->dev,
+                                             "nvdriver: failed to restore original BAR1 size (%d)\n", r);
+                                pci_assign_unassigned_bus_resources(pdev->bus);
+                            }
+                            if (pci_resource_flags(pdev, bar1) & IORESOURCE_UNSET)
                                 dev_warn(&pdev->dev,
-                                         "nvdriver: failed to restore original BAR1 size (%d)\n", r);
-                            pci_assign_unassigned_bus_resources(pdev->bus);
+                                         "nvdriver: BAR1 remained unassigned after ReBAR resize attempt\n");
                         }
-                        if (pci_resource_flags(pdev, bar1) & IORESOURCE_UNSET)
-                            dev_warn(&pdev->dev,
-                                     "nvdriver: BAR1 remained unassigned after ReBAR resize attempt\n");
+                        pci_write_config_word(pdev, PCI_COMMAND, cmd);
                     }
-                    pci_write_config_word(pdev, PCI_COMMAND, cmd);
                 }
             }
         }
@@ -501,11 +824,7 @@ void nv_rs_pci_retain_devinit_dma(struct nv_rs_pci *p)
         return;
     /* The first-open GPU lease already pins this module. Transfer an extra
      * pin to cleanup so rmmod reports busy before module_exit can wait. */
-#if !defined(NV_RS_PCI_TEST_EDU) && !defined(NV_RS_PCI_HOST_FIXTURE)
-    nv_rs_retained_pin_get();
-#else
     __module_get(THIS_MODULE);
-#endif
     p->devinit_dma_retained = true;
     mutex_lock(&retained_lock);
     p->next_retained = retained_pci;
@@ -536,63 +855,6 @@ int nv_rs_pci_drain_removed_dma(struct nv_rs_pci *p)
     }
     return error;
 }
-#ifndef NV_RS_PCI_HOST_FIXTURE
-int nv_rs_pci_quiesce_dma_pdev_locked(struct pci_dev *pdev)
-{
-    u16 command, status;
-
-    if (!pdev)
-        return -EINVAL;
-    if (pci_dev_is_disconnected(pdev))
-        return 0;
-    if (!pci_is_pcie(pdev))
-        return -ENODEV;
-    pci_clear_master(pdev);
-    if (pci_read_config_word(pdev, PCI_COMMAND, &command) ||
-        command == U16_MAX || (command & PCI_COMMAND_MASTER))
-        return -EIO;
-    if (!pci_wait_for_pending_transaction(pdev))
-        return -ETIMEDOUT;
-    if (pcie_capability_read_word(pdev, PCI_EXP_DEVSTA, &status) ||
-        status == U16_MAX || (status & PCI_EXP_DEVSTA_TRPND))
-        return -EIO;
-    return 0;
-}
-
-int nv_rs_pci_try_drain_unbound_pdev(struct pci_dev *pdev)
-{
-    int error = -EBUSY;
-
-    if (!pdev)
-        return -EINVAL;
-    if (pci_dev_is_disconnected(pdev))
-        return 0;
-    if (device_trylock(&pdev->dev)) {
-        if (!pdev->driver)
-            error = nv_rs_pci_quiesce_dma_pdev_locked(pdev);
-        device_unlock(&pdev->dev);
-    }
-    return error;
-}
-
-bool nv_rs_pci_has_retained_devinit(struct pci_dev *pdev)
-{
-    struct nv_rs_pci *cur;
-    bool found = false;
-
-    if (!pdev)
-        return false;
-    mutex_lock(&retained_lock);
-    for (cur = retained_pci; cur; cur = cur->next_retained) {
-        if (cur->pdev == pdev) {
-            found = true;
-            break;
-        }
-    }
-    mutex_unlock(&retained_lock);
-    return found;
-}
-#endif
 
 int nv_rs_pci_function_present(struct nv_rs_pci *p, u32 domain, u32 bus,
                                u32 slot, u32 function, bool *present)

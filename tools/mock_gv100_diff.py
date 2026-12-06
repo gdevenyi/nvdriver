@@ -5645,6 +5645,7 @@ def main() -> int:
         "oracle_gsp_rm",
         "oracle_display_modeset",
         "oracle_maxwell_pascal",
+        "oracle_maxwell_fb_size",
         "oracle_enterprise_subsystems",
         "oracle_live_runtime_wiring",
         "oracle_display_advanced_e2e",

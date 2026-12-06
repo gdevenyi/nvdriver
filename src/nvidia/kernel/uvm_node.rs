@@ -12,8 +12,7 @@ use nv_rs_core::uvm::replayable_faults::{CoalescedFault, FaultMapResult, FaultPa
 use nv_rs_core::uvm::status;
 use nv_rs_core::uvm::va_space::{
     map_external_host_pages, Backend, ChannelInfo, ChannelResource, ChannelStop, Environment,
-    GpuProperties, KernelFile, Protection, RmUserObject, TreeHold, Vma, FILE_CHANNELS,
-    FILE_RANGES,
+    GpuProperties, KernelFile, Protection, RmUserObject, TreeHold, Vma, FILE_CHANNELS, FILE_RANGES,
 };
 use nv_rs_core::gpu::legacy_hal::mmu_v1;
 use nv_rs_core::uvm::{mmu_v1 as uvm_mmu_v1, mmu_v2, mmu_v3};
@@ -44,7 +43,13 @@ unsafe extern "C" {
     fn nv_rs_uvm_insert_page(vma: *mut c_void, addr: u64, cpu_ptr: *mut c_void) -> i32;
     fn nv_rs_uvm_kvzalloc(size: usize) -> *mut c_void;
     fn nv_rs_uvm_kvfree(ptr: *mut c_void);
-    fn nv_rs_rmapi_os_page_dma(gpu_id: u32, token: u64, page_index: u64, dma_out: *mut u64) -> u32;
+    fn nv_rs_rmapi_os_page_dma_batch(
+        gpu_id: u32,
+        token: u64,
+        start_page: u64,
+        count: u64,
+        dmas_out: *mut u64,
+    ) -> u32;
 }
 
 const MAX_RANGES: usize = FILE_RANGES;
@@ -1318,12 +1323,14 @@ impl Backend for KernelUvmBackend {
         let gpu_id = tree.gpu_id;
         let result = map_external_host_pages(
             length,
-            |page| {
-                let mut dma = 0;
-                let rc = unsafe {
-                    nv_rs_rmapi_os_page_dma(gpu_id, token_or_vram, start_page + page, &mut dma)
-                };
-                (rc == 0).then_some(dma)
+            |start, out| unsafe {
+                nv_rs_rmapi_os_page_dma_batch(
+                    gpu_id,
+                    token_or_vram,
+                    start_page + start,
+                    out.len() as u64,
+                    out.as_mut_ptr(),
+                ) == 0
             },
             |bytes, dma| tree.map_page_4k_kind(base + bytes, dma, false, prot, cached, kind),
         );

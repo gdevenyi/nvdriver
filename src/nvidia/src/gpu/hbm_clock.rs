@@ -1538,6 +1538,23 @@ pub const PROFILE_GA100: HbmArchProfile = HbmArchProfile {
     backoff_ladder: &GA100_BACKOFF_LADDER,
 };
 
+/// Live HBM2 memory clock of a GP100 (Tesla P100) in kHz, from the PLL coefficient word read at
+/// FBPA site 2 (`0x909250`). Uses the same frequency rule as the unlock path
+/// ([`HbmArchProfile::coeff_khz`]), so a card holding `0x0001_3501` reports 715 500 kHz and not the
+/// 1 431 000 kHz VCO frequency. `None` for an unreadable word or a result outside 400 to 1 500 MHz.
+#[inline]
+pub const fn gp100_live_mclk_khz(raw_coeff: u32) -> Option<u32> {
+    if (raw_coeff >> 20) == 0xbad || raw_coeff == u32::MAX || raw_coeff == 0 {
+        return None;
+    }
+    let khz = PROFILE_GP100.coeff_khz(HbmCoeff(raw_coeff));
+    if khz >= 400_000 && khz <= 1_500_000 {
+        Some(khz)
+    } else {
+        None
+    }
+}
+
 /// Resolves the static [`HbmArchProfile`] matching `PMC_BOOT_0`, if any.
 #[inline]
 pub const fn profile_for_boot0(boot0: u32) -> Option<&'static HbmArchProfile> {
@@ -3387,6 +3404,23 @@ mod tests {
             matches!(step, HbmUnlockStatus::Unlocked { from, to, .. } if from.ndiv() == 55 && to.ndiv() == 53)
         );
         assert_eq!(sess.active_ndiv, 53);
+    }
+
+    #[test]
+    fn gp100_live_mclk_reads_the_memory_clock_not_the_vco() {
+        // Word held by two Tesla P100-PCIE-16GB (10de:15f8): PLDIV=1, NDIV=53, MDIV=1.
+        // Plain `HbmCoeff::khz` gives the 1431 MHz VCO; the memory clock is half of it.
+        assert_eq!(HbmCoeff(0x0001_3501).khz(), 1_431_000);
+        assert_eq!(gp100_live_mclk_khz(0x0001_3501), Some(715_500));
+        // The MDIV=2 form of the same clock.
+        assert_eq!(gp100_live_mclk_khz(0x0001_3502), Some(715_500));
+        // One overclock step is 13.5 MHz: NDIV 62 is 837 MHz.
+        assert_eq!(gp100_live_mclk_khz(0x0001_3e01), Some(837_000));
+        // Unreadable words and out-of-range results are not published.
+        assert_eq!(gp100_live_mclk_khz(0), None);
+        assert_eq!(gp100_live_mclk_khz(u32::MAX), None);
+        assert_eq!(gp100_live_mclk_khz(0xbadf_1100), None);
+        assert_eq!(gp100_live_mclk_khz(0x0001_0a01), None);
     }
 
     #[test]

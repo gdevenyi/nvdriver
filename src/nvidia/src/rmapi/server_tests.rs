@@ -706,3 +706,57 @@ fn may_share_follows_the_dup_share_policy() {
         Err(status::INSUFFICIENT_PERMISSIONS)
     );
 }
+
+/// Controls a Turing-Blackwell GPU answers in nvdriver's own server although the object is
+/// mirrored in GSP-RM. 0x20800195 (GET_COMPUTE_POLICY_CONFIG) is a CPU-RM control in 580.178.04
+/// (flags 0x10b, no ROUTE_TO_PHYSICAL); GSP-RM answered it with 0x57 on an A100 and cuInit
+/// returned 100.
+#[test]
+fn gsp_host_side_controls_keep_cpu_rm_compute_policy_off_gsp_rm() {
+    for cmd in [0x0080_1401, 0x2080_8165, 0x2080_183c, 0x2080_0195] {
+        assert!(gsp_host_side_control(cmd), "{cmd:#x}");
+    }
+    let flags = control_info(0x2080_0195).unwrap().flags;
+    assert_eq!(flags & 0x40, 0, "no ROUTE_TO_PHYSICAL");
+    assert!(!gsp_host_side_control(0x2080_1303));
+    assert!(!gsp_host_side_control(0x90e6_0102));
+}
+
+#[test]
+fn gss_legacy_controls_are_not_sized_by_an_exported_row_under_615() {
+    use crate::rmapi::abi::{self, Abi};
+    let mut server: Server<4, 64> = Server::new();
+    let mut request = Alloc {
+        root: 0,
+        parent: 0,
+        new: 0,
+        class: 0x41,
+        flags: 0,
+    };
+    assert_eq!(
+        server.alloc(&CALLER, &mut request, false, &mut [], &mut NoObjects),
+        status::OK
+    );
+    let control = |cmd: u32, params_size: u32| Control {
+        client: request.new,
+        object: request.new,
+        cmd,
+        flags: 0,
+        params_size,
+        pointer_nonnull: params_size != 0,
+    };
+    // 0x208081f4 is exported by a 615 class with 2052 bytes; the 615 RM forwards it to GSP-RM before any lookup
+    let row = abi::tables(Abi::Gmc)
+        .methods
+        .iter()
+        .find(|m| m.id == 0x2080_81f4)
+        .map(|m| m.param_size);
+    assert_eq!(row, Some(2052));
+    abi::set_thread_override(Some(Abi::Gmc));
+    let gss = server.control_plan(&CALLER, &control(0x2080_81f4, 7));
+    // an ordinary 615 control keeps its fixed size
+    let ordinary = server.control_plan(&CALLER, &control(0x2080_0102, 7));
+    abi::set_thread_override(None);
+    assert_eq!(gss, ControlPlan::Copy(7));
+    assert_eq!(ordinary, ControlPlan::Done(status::INVALID_ARGUMENT));
+}

@@ -12,8 +12,9 @@
 //! table is full the request fails with INSUFFICIENT_RESOURCES, where the original would
 //! only fail on memory exhaustion.
 use crate::resources::{self, ResourceDescriptor};
+use crate::rmapi::abi;
 use crate::rmapi::client::{self, ShareList, SystemView, UserWrites};
-use crate::rmapi::control_table::{ControlMethod, ANCESTORS, METHODS};
+use crate::rmapi::control_table::ControlMethod;
 use crate::rmapi::slab::{DefaultAlloc, DynVec, HandleIndex, RmAlloc, Slab};
 use crate::rmapi::{escape, r620_translate, status};
 use nv_rs_abi::NvStatus;
@@ -267,14 +268,23 @@ pub const fn r620_resized_control(cmd: u32) -> Option<u32> {
     }
 }
 
-/// Returns `true` when `size` matches either the 580.178.04 table size, the 620.73.04
-/// resized control size, or the deprecated `0x101` (40-byte) build-version converter.
+/// The 620.73.04 extra size of `cmd`, accepted next to the 580.178.04 table size. The 615.71.09
+/// interface has its own exact table, so nothing extra is accepted there.
+pub fn extra_control_size(cmd: u32) -> Option<u32> {
+    match abi::current() {
+        abi::Abi::R580 => r620_resized_control(cmd),
+        abi::Abi::Gmc => None,
+    }
+}
+
+/// Returns `true` when `size` matches either the active table's size, the 620.73.04
+/// resized control size (580 interface only), or the deprecated `0x101` (40-byte)
+/// build-version converter.
 pub fn control_size_matches(cmd: u32, size: u32) -> bool {
     if cmd == client::CMD_BUILD_VERSION {
         return size == 40;
     }
-    control_info(cmd)
-        .is_some_and(|m| m.param_size == size || r620_resized_control(cmd) == Some(size))
+    control_info(cmd).is_some_and(|m| m.param_size == size || extra_control_size(cmd) == Some(size))
 }
 
 /// Static synthetic descriptors for controls handled outside the 580 class export table
@@ -332,7 +342,7 @@ const SYNTH_CMD_2080_0101: ControlMethod = ControlMethod {
 /// 580.178.04 open-RM `DispObject` (`0x36aa0b`) and `DispCommon` (`0x41f4f2`) controls
 /// extracted from `__nvoc_exported_method_def_DispObject` / `DispCommon` in stock
 /// `nv-kernel.o_binary` (used by `nvidia-modeset.ko` on GSP-RM desktop GPUs).
-const OPEN_RM_DISP_METHODS: &[ControlMethod] = &[
+pub(crate) const OPEN_RM_DISP_METHODS: &[ControlMethod] = &[
     ControlMethod {
         class: 0x41f4f2,
         id: 0x0073_02a0,
@@ -506,15 +516,23 @@ const OPEN_RM_DISP_METHODS: &[ControlMethod] = &[
 /// `_nv054283rm` (rmapiutilGetControlInfo): the class is named by the command's upper half
 /// and only that class's own export table is searched.
 pub fn control_info(cmd: u32) -> Option<&'static ControlMethod> {
-    if let Some(desc) = resources::lookup(cmd >> 16) {
-        if let Some(method) = object_method(desc.internal_class, cmd) {
+    control_info_in(abi::current(), cmd)
+}
+
+/// [`control_info`] in the tables of `abi`. The synthetic entries are commands the original
+/// answers outside its export tables (the deprecated-command converters); `0x3d0f` is in
+/// the 615.71.09 table itself.
+pub fn control_info_in(abi: abi::Abi, cmd: u32) -> Option<&'static ControlMethod> {
+    let t = abi::tables(abi);
+    if let Some(desc) = abi::resource_in(abi, cmd >> 16) {
+        if let Some(method) = object_method(&t, desc.internal_class, cmd) {
             return Some(method);
         }
     }
-    if let Some(method) = METHODS.iter().find(|method| method.id == cmd) {
+    if let Some(method) = t.methods.iter().find(|method| method.id == cmd) {
         return Some(method);
     }
-    if let Some(method) = OPEN_RM_DISP_METHODS.iter().find(|method| method.id == cmd) {
+    if let Some(method) = t.extra.iter().find(|method| method.id == cmd) {
         return Some(method);
     }
     match cmd {
@@ -528,15 +546,25 @@ pub fn control_info(cmd: u32) -> Option<&'static ControlMethod> {
     }
 }
 
-fn find_method(class: u32, cmd: u32) -> Option<&'static ControlMethod> {
-    if let Some(method) = METHODS
+/// Controls on a GSP-RM-mirrored object that nvdriver's own server answers (the kernel's
+/// gsp_route.rs does not forward them): v1 pointer control 0x00801401, `_nv057857rm` 0x20808165,
+/// 0x2080183c (BUS_GET_PCI_INFO_V2, newer than the 580.178.04 export table), and 0x20800195
+/// GET_COMPUTE_POLICY_CONFIG, a CPU-RM control in 580.178.04 (no ROUTE_TO_PHYSICAL) that GSP-RM
+/// refuses with 0x57.
+pub fn gsp_host_side_control(cmd: u32) -> bool {
+    matches!(cmd, 0x0080_1401 | 0x2080_8165 | 0x2080_183c | 0x2080_0195)
+}
+
+fn find_method(t: &abi::Tables, class: u32, cmd: u32) -> Option<&'static ControlMethod> {
+    let methods = t.methods;
+    if let Some(method) = methods
         .binary_search_by(|method| (method.class, method.id).cmp(&(class, cmd)))
         .ok()
-        .map(|index| &METHODS[index])
+        .map(|index| &methods[index])
     {
         return Some(method);
     }
-    OPEN_RM_DISP_METHODS
+    t.extra
         .iter()
         .find(|method| method.class == class && method.id == cmd)
 }
@@ -553,17 +581,18 @@ const fn root_object(client: u32) -> ObjectRef {
 }
 
 /// The object's class first, then its ancestors, as `resControlLookup` walks them.
-fn object_method(class: u32, cmd: u32) -> Option<&'static ControlMethod> {
-    if let Some(method) = find_method(class, cmd) {
+fn object_method(t: &abi::Tables, class: u32, cmd: u32) -> Option<&'static ControlMethod> {
+    if let Some(method) = find_method(t, class, cmd) {
         return Some(method);
     }
-    let ancestors = ANCESTORS
+    let ancestors = t.ancestors;
+    let ancestors = ancestors
         .binary_search_by(|entry| entry.0.cmp(&class))
         .ok()
-        .map(|index| ANCESTORS[index].1)?;
+        .map(|index| ancestors[index].1)?;
     ancestors
         .iter()
-        .find_map(|ancestor| find_method(*ancestor, cmd))
+        .find_map(|ancestor| find_method(t, *ancestor, cmd))
 }
 
 impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
@@ -1065,7 +1094,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
 
     /// `NV_ESC_RM_ALLOC` after the dispatcher. `pointer_nonnull` says whether the caller
     /// passed a parameter pointer; `params` is the copied-in block, whose length is
-    /// `resources::parameter_size(class, pointer_nonnull)` (empty when that fails: the
+    /// `abi::parameter_size(class, pointer_nonnull)` (empty when that fails: the
     /// failure is reported from here). The size field of NVOS64 is not consulted, as in the
     /// original.
     pub fn alloc<O: Objects>(
@@ -1077,7 +1106,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         objects: &mut O,
     ) -> NvStatus {
         // serverAllocApiCopyIn (_nv056291rm): class and parameter rules come first.
-        let expected = match resources::parameter_size(request.class, pointer_nonnull) {
+        let expected = match abi::parameter_size(request.class, pointer_nonnull) {
             Ok(size) => size as usize,
             Err(status) => return status,
         };
@@ -1617,10 +1646,15 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         if self.clients[slot].is_some_and(|client| client.owner != caller.owner) {
             return ControlPlan::Done(status::INVALID_CLIENT);
         }
-        if control_info(request.cmd).is_some_and(|method| {
-            method.param_size != request.params_size
-                && r620_resized_control(request.cmd) != Some(request.params_size)
-        }) || (request.params_size != 0) != request.pointer_nonnull
+        // a GSS-legacy command of the 615 interface goes to GSP-RM before any table lookup
+        // (`RmDeprecatedGetControlHandler` -> `RmGssLegacyRpcCmd`): an exported row of it sizes nothing
+        let table_sized = !abi::gss_legacy(abi::current(), request.cmd);
+        if (table_sized
+            && control_info(request.cmd).is_some_and(|method| {
+                method.param_size != request.params_size
+                    && extra_control_size(request.cmd) != Some(request.params_size)
+            }))
+            || (request.params_size != 0) != request.pointer_nonnull
         {
             return ControlPlan::Done(status::INVALID_ARGUMENT);
         }
@@ -1691,7 +1725,16 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             Err(status) => return status,
         };
         let synth;
-        let method = if let Some(method) = object_method(object.internal_class, request.cmd) {
+        // the object's NVOC class in the active interface's tables (named by its external class: a few NVOC ids,
+        // e.g. the event classes', differ between 580 and 615)
+        let active = abi::current();
+        let tables = abi::tables(active);
+        let internal = match active {
+            abi::Abi::R580 => object.internal_class,
+            abi::Abi::Gmc => abi::resource_in(active, object.class)
+                .map_or(object.internal_class, |d| d.internal_class),
+        };
+        let method = if let Some(method) = object_method(&tables, internal, request.cmd) {
             method
         } else if request.cmd == 0x0000_3d0f
             && object.internal_class == CLIENT_CLASS_ID
@@ -1735,6 +1778,9 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         };
         if request.flags & CONTROL_FLAG_SERIALIZED != 0 {
             return status::LIB_RM_VERSION_MISMATCH;
+        }
+        if !abi::native_body_applies(active, request.cmd, request.params_size) {
+            return status::NOT_SUPPORTED;
         }
         if object.internal_class != CLIENT_CLASS_ID {
             return objects.control(&object, method, params);

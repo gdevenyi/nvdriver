@@ -39,6 +39,7 @@ Where stock NVIDIA `580.178.04` avoids `#if LINUX_VERSION_CODE` guards altogethe
 | `file->f_count` → `get_file_active()` | declaration in `fs.h` (6.8+, required on 6.12+ `file_ref_t f_ref`) | `dmabuf_p2p.c` (via `NV_RS_HAVE_GET_FILE_ACTIVE` from `kernel-open/compat_probes.mk`) |
 | `dma_buf_attach_revocable()` (without it importers cannot attach: CPU mmap only) | declaration in `dma-buf.h` (7.x) | `dmabuf_p2p.c` (via `NV_RS_HAVE_DMABUF_ATTACH_REVOCABLE` from `kernel-open/compat_probes.mk`) |
 | `dma_resv_wait_timeout(obj, bool wait_all, …)` → `(obj, enum dma_resv_usage, …)` | `enum dma_resv_usage` in `dma-resv.h` (**5.19**) | `dmabuf_p2p.c` (via `NV_RS_HAVE_DMA_RESV_USAGE` from `kernel-open/compat_probes.mk`) |
+| `ftrace_regs_set_instruction_pointer` / `ftrace_regs_has_args` | declarations in `linux/ftrace.h` / `asm/ftrace.h` (**6.2** upstream for both, with `ftrace_regs_set_instruction_pointer` on x86-64); `NV_RS_HAVE_FTRACE_REGS_SET_IP` and `NV_RS_HAVE_FTRACE_REGS_HAS_ARGS` header probes together with kernel configuration (`CONFIG_PCI_IOV`, `CONFIG_DYNAMIC_FTRACE_WITH_REGS`, `CONFIG_HAVE_DYNAMIC_FTRACE_WITH_ARGS`, `CONFIG_X86_64`) determine support on upstream and backported kernels | `nvidia/sriov_reveal.c` (via `kernel-open/compat_probes.mk`) |
 
 - Host-fixture builds (`NV_RS_*_HOST_FIXTURE`) do not pull `<linux/version.h>`. `tests/irq-mock/irq_mock.h` and `tests/rom-fw-mock/rom_fw_mock.h` define `LINUX_VERSION_CODE 0` and `KERNEL_VERSION(a,b,c)` so the guards preprocess cleanly on the host-fixture side.
 

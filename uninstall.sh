@@ -31,58 +31,50 @@ if [ "$UNLOAD" = "1" ]; then
       sudo rm -f -- "$f"
     fi
   done
-  deps_loaded=0
-  for m in nvidia_rs_drm nvidia_rs_modeset nvidia_rs_peermem nvidia_rs_modeset_bridge nvidia_rs_uvm_bridge; do
+  for m in nvidia_rs_drm nvidia_rs_modeset nvidia_rs_peermem nvidia_rs_modeset_bridge nvidia_rs_uvm_bridge nvidia_rs; do
     # A short-circuiting grep can give lsmod SIGPIPE under pipefail.
     module_list=$(lsmod)
     if grep -q "^$m " <<<"$module_list"; then
-      if ! sudo rmmod "$m" 2>/dev/null; then
-        echo "WARN: $m is in use and stays loaded until the next boot (sudo fuser -v /dev/nvidia*)." >&2
-        deps_loaded=1
+      if [ "$m" = nvidia_rs ]; then
+        # fuser exits 1 both for "no clients" and for a scanner that cannot run, so prove it
+        # works first: this shell holds /dev/null open, and a working fuser must see that.
+        exec 9</dev/null
+        if ! sudo fuser -s /dev/null 2>/dev/null; then
+          echo "WARN: fuser is missing or cannot see open files, so open clients cannot be checked; $m stays loaded and its GPUs stay bound until the next boot (install psmisc and run ./uninstall.sh again)." >&2
+          continue
+        fi
+        # A process with a device node open is a real client: leave its GPUs bound.
+        if sudo fuser -s /dev/nvidia* 2>/dev/null; then
+          echo "WARN: $m has open clients and stays loaded until the next boot (sudo fuser -v /dev/nvidia*)." >&2
+          continue
+        fi
+        # GSP-RM and the runtime engines hold module references until the GPU
+        # is removed; unbinding runs that teardown (docs/GPU_BRINGUP_GUIDE.md).
+        unbound=()
+        for d in /sys/bus/pci/drivers/nvidia_rs/*:*:*.*; do
+          [ -e "$d" ] || continue
+          if echo "${d##*/}" | sudo tee /sys/bus/pci/drivers/nvidia_rs/unbind >/dev/null; then
+            unbound+=("${d##*/}")
+          fi
+        done
+        # The check above and the unbind are separate steps, so a program can open a GPU node
+        # between them; the unbind then removes that GPU under it. Name that loss.
+        if [ ${#unbound[@]} -gt 0 ] && sudo fuser -s /dev/nvidia* 2>/dev/null; then
+          echo "WARN: a program opened a GPU node during uninstall and has lost its GPU (sudo fuser -v /dev/nvidia*); restart it after the module is reloaded." >&2
+        fi
+        if ! sudo rmmod "$m" 2>/dev/null; then
+          echo "WARN: $m is in use and stays loaded until the next boot (sudo fuser -v /dev/nvidia*; cat /sys/module/$m/refcnt)." >&2
+          # The module stays loaded, so it takes back the GPUs this run unbound.
+          for bdf in ${unbound[@]+"${unbound[@]}"}; do
+            echo "$bdf" | sudo tee /sys/bus/pci/drivers/nvidia_rs/bind >/dev/null ||
+              echo "WARN: $bdf has no driver; rebind it with: echo $bdf | sudo tee /sys/bus/pci/drivers/nvidia_rs/bind" >&2
+          done
+        fi
+        continue
       fi
+      sudo rmmod "$m" 2>/dev/null || echo "WARN: $m is in use and stays loaded until the next boot (sudo fuser -v /dev/nvidia*; cat /sys/module/$m/refcnt)." >&2
     fi
   done
-  module_list=$(lsmod)
-  if grep -q "^nvidia_rs " <<<"$module_list"; then
-    if ! sudo rmmod nvidia_rs 2>/dev/null; then
-      # Kernel-enforced drain protocol: reject new opens on every nvidia_rs char
-      # device node while retrying previously unbound UVM DMA drains, and only
-      # unbind the exact PCI BDFs holding retained pins when zero external
-      # holders and zero open file descriptors remain (refcnt == retained pins).
-      unloaded=0
-      if [ "$deps_loaded" = "0" ] && [ -e /sys/module/nvidia_rs/parameters/draining ]; then
-        printf '1' | sudo tee /sys/module/nvidia_rs/parameters/draining >/dev/null 2>&1 || true
-        if [ -e /sys/module/nvidia_rs/parameters/retry_retained_drain ]; then
-          printf '1' | sudo tee /sys/module/nvidia_rs/parameters/retry_retained_drain >/dev/null 2>&1 || true
-        fi
-        if sudo rmmod nvidia_rs 2>/dev/null; then
-          unloaded=1
-        else
-          holders=$(ls -A /sys/module/nvidia_rs/holders 2>/dev/null || true)
-          retained_only=$(cat /sys/module/nvidia_rs/parameters/retained_only 2>/dev/null || echo 0)
-          if [ -z "$holders" ] && [ "$retained_only" = "1" ] && [ -d /sys/bus/pci/drivers/nvidia_rs ]; then
-            retained_bdfs=$(cat /sys/module/nvidia_rs/parameters/retained_bdfs 2>/dev/null || true)
-            for bdf in $retained_bdfs; do
-              [ -L "/sys/bus/pci/drivers/nvidia_rs/$bdf" ] || continue
-              printf '%s' "$bdf" | sudo tee /sys/bus/pci/drivers/nvidia_rs/unbind >/dev/null 2>&1 || true
-            done
-            if [ -e /sys/module/nvidia_rs/parameters/retry_retained_drain ]; then
-              printf '1' | sudo tee /sys/module/nvidia_rs/parameters/retry_retained_drain >/dev/null 2>&1 || true
-            fi
-            if sudo rmmod nvidia_rs 2>/dev/null; then
-              unloaded=1
-            fi
-          fi
-        fi
-        if [ "$unloaded" = "0" ] && [ -e /sys/module/nvidia_rs/parameters/draining ]; then
-          printf '0' | sudo tee /sys/module/nvidia_rs/parameters/draining >/dev/null 2>&1 || true
-        fi
-      fi
-      if [ "$unloaded" = "0" ]; then
-        echo "WARN: nvidia_rs is in use and stays loaded until the next boot (sudo fuser -v /dev/nvidia*)." >&2
-      fi
-    fi
-  fi
 fi
 
 echo "== remove modules =="

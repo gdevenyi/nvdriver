@@ -4210,6 +4210,7 @@ fn vulkan_rm_escapes_controls_and_usermode_bar0_parity() {
     // 8. NV_ESC_RM_MAP_MEMORY_DMA through a ContextDma with nonzero offset maps `eff_offset`.
     struct RecordVramMap {
         calls: Vec<(u64, u64, u64)>,
+        vram_kinds: Vec<(u64, u64, u64, u8)>,
         unmaps: Vec<(u32, u64, u64)>,
         outcome: crate::rmapi::channel::DmaMapOutcome,
         unmap_ok: bool,
@@ -4379,9 +4380,10 @@ fn vulkan_rm_escapes_controls_and_usermode_bar0_parity() {
             va: u64,
             vram_phys: u64,
             size: u64,
-            _: u8,
+            pte_kind: u8,
         ) -> crate::rmapi::channel::DmaMapOutcome {
             self.calls.push((va, vram_phys, size));
+            self.vram_kinds.push((va, vram_phys, size, pte_kind));
             self.outcome
         }
         fn map_default_sysmem(
@@ -4413,6 +4415,7 @@ fn vulkan_rm_escapes_controls_and_usermode_bar0_parity() {
     map_dma[0x18..0x20].copy_from_slice(&0x1000u64.to_le_bytes()); // length = 0x1000
     let mut eng = RecordVramMap {
         calls: Vec::new(),
+        vram_kinds: Vec::new(),
         unmaps: Vec::new(),
         outcome: crate::rmapi::channel::DmaMapOutcome::Ok,
         unmap_ok: true,
@@ -4438,6 +4441,171 @@ fn vulkan_rm_escapes_controls_and_usermode_bar0_parity() {
         std::vec![(r1.base, base_phys + 0x3000, 0x1000)],
         "map_memory_dma must apply ContextDma offset (0x1000) + mem_offset (0x2000)"
     );
+    assert_eq!(
+        eng.vram_kinds,
+        std::vec![(r1.base, base_phys + 0x3000, 0x1000, 0x06)],
+        "map_memory_dma must apply ContextDma offset (0x1000) + mem_offset (0x2000)"
+    );
+
+    // 9. On Turing+ GPUs, MAP_MEMORY_DMA must downgrade a compressible virtual PTE kind (0x09)
+    //    to uncompressed (0x06) before calling `engine.map_default_vram` when physical VRAM
+    //    backing is uncompressed (0x06), and reject invalid kind_override before mapping.
+    {
+        let gpu_id = node.classes.memory.find(cl, mem_h).unwrap().gpu;
+        let saved_facts = node.gpus.facts(gpu_id).cloned();
+        let saved_virt_kind = match node.classes.memory.find(cl, 0x5000_0020).unwrap().backing {
+            memory::Backing::Virtual { pte_kind, .. } => pte_kind,
+            _ => 0,
+        };
+        let saved_mem_kind = match node.classes.memory.find(cl, mem_h).unwrap().backing {
+            memory::Backing::Video { pte_kind, .. } => pte_kind,
+            _ => 0,
+        };
+        if let Some(f) = node.gpus.facts_mut(gpu_id) {
+            *f = GpuFacts::new(0x1720_00a1, 0x2204_10de, 0x2204_10de, 0xa1);
+        }
+        if let Some(v) = node.classes.memory.find_mut(cl, 0x5000_0020) {
+            if let memory::Backing::Virtual { pte_kind, .. } = &mut v.backing {
+                *pte_kind = 0x09;
+            }
+        }
+        if let Some(m) = node.classes.memory.find_mut(cl, mem_h) {
+            if let memory::Backing::Video { pte_kind, .. } = &mut m.backing {
+                *pte_kind = 0x06;
+            }
+        }
+        eng.vram_kinds.clear();
+        let mut bad_override = map_dma;
+        bad_override[0x20..0x24].copy_from_slice(&0x0008_0000u32.to_le_bytes()); // FLAG_PTE_KIND_OVERRIDE
+        bad_override[0x28..0x2c].copy_from_slice(&0xffu32.to_le_bytes()); // invalid Turing+ kind
+        let rc_bad = node.execute_full(
+            &mut crate::rmapi::memory::NoOs,
+            &mut eng,
+            &map_call,
+            &mut bad_override,
+            &mut [],
+            &mut [],
+            &mut writes,
+        );
+        assert_eq!(
+            (rc_bad, word(&bad_override, 0x38)),
+            (0, status::INVALID_ARGUMENT.0)
+        );
+        assert!(eng.vram_kinds.is_empty());
+
+        let mut virt_kind_map = map_dma;
+        virt_kind_map[0x20..0x24].copy_from_slice(&0x8u32.to_le_bytes()); // FLAG_USE_VIRTUAL_PTE_KIND
+        let rc_vk = node.execute_full(
+            &mut crate::rmapi::memory::NoOs,
+            &mut eng,
+            &map_call,
+            &mut virt_kind_map,
+            &mut [],
+            &mut [],
+            &mut writes,
+        );
+        assert_eq!((rc_vk, word(&virt_kind_map, 0x38)), (0, status::OK.0));
+        assert_eq!(
+            eng.vram_kinds,
+            std::vec![(r1.base, base_phys + 0x3000, 0x1000, 0x06)]
+        );
+
+        // Compressible backing (0x09) keeps the compressible virtual kind (0x09).
+        if let Some(m) = node.classes.memory.find_mut(cl, mem_h) {
+            if let memory::Backing::Video { pte_kind, .. } = &mut m.backing {
+                *pte_kind = 0x09;
+            }
+        }
+        eng.vram_kinds.clear();
+        let rc_comp = node.execute_full(
+            &mut crate::rmapi::memory::NoOs,
+            &mut eng,
+            &map_call,
+            &mut virt_kind_map,
+            &mut [],
+            &mut [],
+            &mut writes,
+        );
+        assert_eq!((rc_comp, word(&virt_kind_map, 0x38)), (0, status::OK.0));
+        assert_eq!(
+            eng.vram_kinds,
+            std::vec![(r1.base, base_phys + 0x3000, 0x1000, 0x09)]
+        );
+
+        // Write-only Video DMA mapping (`flags = 2`, NVOS46_FLAGS_ACCESS_WRITE_ONLY) must
+        // succeed with OK and the expected PTE kind (matching 580.178.04 dmaUpdateVASpace_GF100).
+        eng.vram_kinds.clear();
+        let mut write_only_map = map_dma;
+        write_only_map[0x20..0x24].copy_from_slice(&2u32.to_le_bytes());
+        let rc_wo = node.execute_full(
+            &mut crate::rmapi::memory::NoOs,
+            &mut eng,
+            &map_call,
+            &mut write_only_map,
+            &mut [],
+            &mut [],
+            &mut writes,
+        );
+        assert_eq!((rc_wo, word(&write_only_map, 0x38)), (0, status::OK.0));
+        assert_eq!(
+            eng.vram_kinds,
+            std::vec![(r1.base, base_phys + 0x3000, 0x1000, 0x09)]
+        );
+
+        // Legacy Volta explicit overrides (`0xfe` -> `0x06`, `0xca` -> `0x0f`) translate
+        // consistently with the GA10x page-table writer (`ga10x_kind`).
+        eng.vram_kinds.clear();
+        let mut legacy_override = map_dma;
+        legacy_override[0x20..0x24].copy_from_slice(&0x0008_0000u32.to_le_bytes());
+        legacy_override[0x28..0x2c].copy_from_slice(&0xfeu32.to_le_bytes());
+        let rc_fe = node.execute_full(
+            &mut crate::rmapi::memory::NoOs,
+            &mut eng,
+            &map_call,
+            &mut legacy_override,
+            &mut [],
+            &mut [],
+            &mut writes,
+        );
+        assert_eq!((rc_fe, word(&legacy_override, 0x38)), (0, status::OK.0));
+        assert_eq!(
+            eng.vram_kinds,
+            std::vec![(r1.base, base_phys + 0x3000, 0x1000, 0x06)]
+        );
+
+        eng.vram_kinds.clear();
+        legacy_override[0x28..0x2c].copy_from_slice(&0xcau32.to_le_bytes());
+        let rc_ca = node.execute_full(
+            &mut crate::rmapi::memory::NoOs,
+            &mut eng,
+            &map_call,
+            &mut legacy_override,
+            &mut [],
+            &mut [],
+            &mut writes,
+        );
+        assert_eq!((rc_ca, word(&legacy_override, 0x38)), (0, status::OK.0));
+        assert_eq!(
+            eng.vram_kinds,
+            std::vec![(r1.base, base_phys + 0x3000, 0x1000, 0x0f)]
+        );
+
+        if let (Some(f), Some(orig)) = (node.gpus.facts_mut(gpu_id), saved_facts) {
+            *f = orig;
+        }
+        if let Some(v) = node.classes.memory.find_mut(cl, 0x5000_0020) {
+            if let memory::Backing::Virtual { pte_kind, .. } = &mut v.backing {
+                *pte_kind = saved_virt_kind;
+            }
+        }
+        if let Some(m) = node.classes.memory.find_mut(cl, mem_h) {
+            if let memory::Backing::Video { pte_kind, .. } = &mut m.backing {
+                *pte_kind = saved_mem_kind;
+            }
+        }
+        eng.calls.clear();
+        eng.vram_kinds.clear();
+    }
 
     // 8b. Fixed-VA replacement outcomes: FailedBeforeWrite restores previous record,
     //     FailedAfterWrite drops it, and UnconfirmedRollback quarantines the VA (`0x65`).
@@ -5437,10 +5605,19 @@ fn wave8_wpr_info_three_tier_vram_pascal_uvm_and_ptop_discovery() {
         Some((0x0003_f000_0000, 0x0003_f0f1_ffff))
     );
 
-    // 2. 3-tier VRAM sizing: Maxwell (0x10f20c), Pascal/Volta/Turing (0x100ce0), Ampere+ (0x1183a4).
+    // 2. 3-tier VRAM sizing: Maxwell (sum of per-FBPA CSTATUS 0x11020c + i * 0x1000, NOT the
+    //    broadcast 0x10f20c), Pascal/Volta/Turing (0x100ce0), Ampere+ (0x1183a4).
     assert_eq!(
         read_vram_bytes_for_family(ArchFamily::Maxwell2, |r| {
-            (r == 0x10_f20c).then_some(8192)
+            Some(match r {
+                0x2_2438 | 0x2_243c => 2,
+                0x2_2458 => 1,
+                0x2_2450 => 2,
+                0x2_1d70 | 0x2_1d74 => 0,
+                0x2_1c14 | 0x2_1d38 => 0,
+                0x10_f20c | 0x11_020c | 0x11_120c => 4096,
+                _ => 0xbadf_1100,
+            })
         }),
         Some(8u64 << 30)
     );
@@ -6629,7 +6806,7 @@ fn gsp_rm_desktop_classes_and_bar0_windows_allocate_cleanly() {
     use super::memory::Backing;
 
     // 1. Ampere GA102 (boot0 = 0x1720_00a1): 3D (0xc797), 2D (0x902d), I2M (0xa140),
-    //    Display (0x0073, 0xc670, 0xc67d, 0xc67e), DispSfUser (0xc671 -> BAR0 0x690000),
+    //    Display (0x0073, 0xc670, 0xc67d, 0xc67e), DispSfUser (0xc671 -> BAR0 0x6f0000),
     //    SemaphoreSurface (0x00da), MemoryExport (0x00e0), Hopper usermode (0xc661 -> BAR0 0x010000).
     {
         let mut node = Box::new(Node::new());
@@ -6705,8 +6882,8 @@ fn gsp_rm_desktop_classes_and_bar0_windows_allocate_cleanly() {
         );
     }
 
-    // 2. Ada AD102 (boot0 = 0x1920_00a1): 3D (0xc997), Display (0x0073, 0xc770, 0xc67d, 0xc67e),
-    //    DispSfUser (0xc671 -> BAR0 0x690000).
+    // 2. Ada AD102 (boot0 = 0x1920_00a1): 3D (0xc997), Display (0x0073, 0xc770, 0xc77d, 0xc67e, 0xc67b, 0xc67a),
+    //    DispSfUser (0xc771 -> BAR0 0x6f0000), DispCapabilities (0xc773 -> BAR0 0x640000).
     {
         let mut node = Box::new(Node::new());
         node.gpus
@@ -6730,10 +6907,12 @@ fn gsp_rm_desktop_classes_and_bar0_windows_allocate_cleanly() {
         assert_eq!(alloc(&mut node, &who, device, 0x0073, &[]).0, 0);
         let (st, disp) = alloc(&mut node, &who, device, 0xc770, &[]);
         assert_eq!(st, 0);
-        assert_eq!(alloc(&mut node, &who, disp, 0xc67d, &[0; 40]).0, 0);
+        assert_eq!(alloc(&mut node, &who, disp, 0xc77d, &[0; 40]).0, 0);
         assert_eq!(alloc(&mut node, &who, disp, 0xc67e, &[0; 40]).0, 0);
+        assert_eq!(alloc(&mut node, &who, disp, 0xc67b, &[0; 40]).0, 0);
+        assert_eq!(alloc(&mut node, &who, disp, 0xc67a, &[0; 16]).0, 0);
 
-        let (st, sf_user) = alloc(&mut node, &who, subdevice, 0xc671, &[]);
+        let (st, sf_user) = alloc(&mut node, &who, subdevice, 0xc771, &[]);
         assert_eq!(st, 0);
         assert_eq!(
             node.classes.memory.find(client, sf_user).unwrap().backing,
@@ -6744,10 +6923,23 @@ fn gsp_rm_desktop_classes_and_bar0_windows_allocate_cleanly() {
                 bar1: false,
             }
         );
+        let (st, disp_caps) = alloc(&mut node, &who, disp, 0xc773, &[]);
+        assert_eq!(st, 0);
+        assert_eq!(
+            node.classes.memory.find(client, disp_caps).unwrap().backing,
+            Backing::Register {
+                offset: 0x64_0000,
+                bytes: 0x1000,
+                write_only: false,
+                bar1: false,
+            }
+        );
     }
 
-    // 3. Blackwell GB202 (boot0 = 0x1b20_00a1): 3D (0xcd97), DispSfUser (0xc971 -> BAR0 0x6f0000),
-    //    Blackwell usermode (0xc761 -> BAR0 0x010000), SemaphoreSurface (0x00da), MemoryExport (0x00e0).
+    // 3. Blackwell GB202 (boot0 = 0x1b20_00a1): GPFIFO (0xca6f), 3D (0xce97),
+    //    Disp (0xca70), Core/Win/WinImm/Cur (0xca7d/0xca7e/0xca7b/0xca7a),
+    //    DispSfUser (0xca71 -> BAR0 0x6f0000), DispCapabilities (0xca73 -> BAR0 0x640000),
+    //    Blackwell usermode (0xc761 -> BAR0 0xbb0000), SemaphoreSurface (0x00da), MemoryExport (0x00e0).
     {
         let mut node = Box::new(Node::new());
         node.gpus
@@ -6762,22 +6954,39 @@ fn gsp_rm_desktop_classes_and_bar0_windows_allocate_cleanly() {
         let (st, subdevice) = alloc(&mut node, &who, device, CLASS_SUBDEVICE, &[0; 4]);
         assert_eq!(st, 0);
 
-        let (st, channel) = alloc(&mut node, &who, device, 0xc96f, &[0; 368]);
+        let (st, channel) = alloc(&mut node, &who, device, 0xca6f, &[0; 368]);
         assert_eq!(st, 0);
-        assert_eq!(alloc(&mut node, &who, channel, 0xcd97, &[0; 16]).0, 0);
+        assert_eq!(alloc(&mut node, &who, channel, 0xce97, &[0; 16]).0, 0);
         assert_eq!(alloc(&mut node, &who, channel, 0x902d, &[0; 16]).0, 0);
         assert_eq!(alloc(&mut node, &who, channel, 0xa140, &[0; 16]).0, 0);
 
         assert_eq!(alloc(&mut node, &who, device, 0x0073, &[]).0, 0);
-        assert_eq!(alloc(&mut node, &who, device, 0xc770, &[]).0, 0);
+        let (st, disp) = alloc(&mut node, &who, device, 0xca70, &[]);
+        assert_eq!(st, 0);
+        assert_eq!(alloc(&mut node, &who, disp, 0xca7d, &[0; 40]).0, 0);
+        assert_eq!(alloc(&mut node, &who, disp, 0xca7e, &[0; 40]).0, 0);
+        assert_eq!(alloc(&mut node, &who, disp, 0xca7b, &[0; 40]).0, 0);
+        assert_eq!(alloc(&mut node, &who, disp, 0xca7a, &[0; 16]).0, 0);
 
-        // Blackwell DispSfUser (0xc971) maps BAR0 0x6f0000 (4 KiB).
-        let (st, sf_user) = alloc(&mut node, &who, subdevice, 0xc971, &[]);
+        // Blackwell CA DispSfUser (0xca71) maps BAR0 0x6f0000 (4 KiB).
+        let (st, sf_user) = alloc(&mut node, &who, subdevice, 0xca71, &[]);
         assert_eq!(st, 0);
         assert_eq!(
             node.classes.memory.find(client, sf_user).unwrap().backing,
             Backing::Register {
                 offset: 0x6f_0000,
+                bytes: 0x1000,
+                write_only: false,
+                bar1: false,
+            }
+        );
+        // Blackwell CA DispCapabilities (0xca73) maps BAR0 0x640000 (4 KiB).
+        let (st, disp_caps) = alloc(&mut node, &who, disp, 0xca73, &[]);
+        assert_eq!(st, 0);
+        assert_eq!(
+            node.classes.memory.find(client, disp_caps).unwrap().backing,
+            Backing::Register {
+                offset: 0x64_0000,
                 bytes: 0x1000,
                 write_only: false,
                 bar1: false,
@@ -9725,4 +9934,405 @@ fn gv11b_virtual_pstate_reports_dvfs_clocks_without_borrowed_mclk() {
     assert_eq!(read(0x0001_0000), (boost, 0)); // CUDA_MAX
     assert_eq!(read(0x0000_0800), (base, 0)); // FULL_DEFLECTION
     assert_eq!(read(0x0000_0400), (boost, 0)); // INFLECTION0
+}
+
+#[test]
+fn fb_geometry_decodes_gv100_v100_and_cmp100_210() {
+    // Full Tesla V100 (GV100, 8 FBPs, 16 HBM2 FBPAs, 16 LTCs, 4 slices/LTC, 96 KiB/slice).
+    let v100_words: [u32; 11] = [
+        8,              // 0x22438 NUM_FBPS
+        16,             // 0x2243c NUM_FBPAS
+        0,              // 0x21d38 OPT_FBP
+        0,              // 0x21c14 OPT_FBIO
+        0,              // 0x21c00 OPT_HALF_FBPA
+        16,             // 0x12006c ENUMERATE_RESULTS_L2
+        4 << 28,        // 0x17e480 CBC_PARAM
+        (4 << 16) | 96, // 0x14058c LTC0 TSTG_INFO_1
+        (4 << 16) | 96, // 0x17e58c LTCS TSTG_INFO_1
+        7,              // 0x9a0590 FBIO_BROADCAST (DDR_MODE = 7 HBM2)
+        0xbadf_0000,    // 0x10f590 (Maxwell only)
+    ];
+    let v100 = FbGeometry::from_registers(0x1400_00a1, &v100_words).unwrap();
+    assert_eq!(v100, FbGeometry::gv100_default());
+
+    // CMP 100-210 (GV100, 2 FBPs / 4 FBPAs floorswept; LTC0 unicast PRI error -> broadcast fallback).
+    let cmp_words: [u32; 11] = [
+        8,
+        16,
+        0x3, // 2 FBPs floorswept -> mask 0xfc, count 6
+        0xf, // 4 FBPAs floorswept -> 12 active FBPAs -> 3072-bit HBM2
+        0,
+        12, // 12 active LTCs
+        4 << 28,
+        0xbadf_3000,    // LTC0 floorswept
+        (4 << 16) | 96, // broadcast fallback
+        7,
+        0xbadf_0000,
+    ];
+    let cmp = FbGeometry::from_registers(0x1400_00a1, &cmp_words).unwrap();
+    assert_eq!(cmp.bus_width, 3072);
+    assert_eq!(cmp.ram_type, 0x0f);
+    assert_eq!(cmp.fbp_count, 6);
+    assert_eq!(cmp.fbp_mask, 0xfc);
+    assert_eq!(cmp.ltc_count, 12);
+    assert_eq!(cmp.lts_count, 48);
+    assert_eq!(cmp.l2_cache_bytes, 48 * 96 * 1024);
+}
+
+#[test]
+fn fb_geometry_decodes_pascal_p40_and_1080ti_half_fbpa() {
+    // Tesla P40 (GP102, 0x132, 6 FBPs, 6 GDDR5 FBPAs = 12 subpartitions = 384-bit, 12 LTCs, 3 MiB L2).
+    let p40_words: [u32; 11] = [
+        6,
+        6,
+        0,
+        0,
+        0,
+        12,
+        4 << 28,
+        (4 << 16) | 64,
+        (4 << 16) | 64,
+        4, // DDR_MODE = 4 (GDDR5 -> NV2080 RAM_TYPE 0x08)
+        0xbadf_0000,
+    ];
+    let p40 = FbGeometry::from_registers(0x1320_00a1, &p40_words).unwrap();
+    assert_eq!(p40.bus_width, 384);
+    assert_eq!(p40.ram_type, 0x08);
+    assert_eq!(p40.fbp_count, 6);
+    assert_eq!(p40.fbp_mask, 0x3f);
+    assert_eq!(p40.ltc_count, 12);
+    assert_eq!(p40.lts_count, 48);
+    assert_eq!(p40.l2_cache_bytes, 3_145_728);
+
+    // GTX 1080 Ti (GP102, 0x132, 1 half-FBPA fused -> 11 subpartitions = 352-bit GDDR5X, 11 LTCs, 2.75 MiB L2).
+    let ti_words: [u32; 11] = [
+        6,
+        6,
+        0,
+        0,
+        1 << 5, // FBPA 5 in half-FBPA mode
+        11,
+        4 << 28,
+        (4 << 16) | 64,
+        (4 << 16) | 64,
+        8, // DDR_MODE = 8 (GDDR5X -> NV2080 RAM_TYPE 0x10)
+        0xbadf_0000,
+    ];
+    let ti = FbGeometry::from_registers(0x1320_00a1, &ti_words).unwrap();
+    assert_eq!(ti.bus_width, 352);
+    assert_eq!(ti.ram_type, 0x10);
+    assert_eq!(ti.fbp_count, 6);
+    assert_eq!(ti.fbp_mask, 0x3f);
+    assert_eq!(ti.ltc_count, 11);
+    assert_eq!(ti.lts_count, 44);
+    assert_eq!(ti.l2_cache_bytes, 2_883_584);
+}
+
+#[test]
+fn fb_geometry_decodes_gp100_tesla_p100_as_hbm2() {
+    // Tesla P100 PCIe 16 GB (GP100, 0x130 impl 0): the words two cards read (2026-12-06,
+    // read-only, under 580.178.04). [0], [1], [5..7] and [9] are also the values 580.178.04
+    // reads itself at start; it never reads [4] and [8] on GP100. [2..4]: nothing fused off.
+    // [10] (0x10f590, the Maxwell FBIO broadcast) was not read on the cards.
+    let p100_words: [u32; 11] = [
+        8,           // 0x22438: 8 FBPs
+        0x10,        // 0x2243c: 16 FBPAs
+        0,           // 0x21d38
+        0,           // 0x21c14
+        0,           // 0x21c00
+        0x10,        // 0x12006c: 16 LTCs
+        0x221b_0118, // 0x17e480
+        0x0002_0080, // 0x14058c: 2 slices/LTC, 128 KiB/slice
+        0x0002_0080, // 0x17e58c
+        0xd0b,       // 0x9a0590: DDR_MODE 0xb (HBM1 in the table), HBM2 on every GP100
+        0xbadf_0000, // 0x10f590
+    ];
+    let p100 = FbGeometry::from_registers(0x1300_00a1, &p100_words).unwrap();
+    // FB_GET_INFO_V2 as 580.178.04 answers it on both cards.
+    assert_eq!(p100.bus_width, 0x1000);
+    assert_eq!(p100.ram_type, 0x0f);
+    assert_eq!(p100.fbp_count, 8);
+    assert_eq!(p100.fbp_mask, 0xff);
+    assert_eq!(p100.l2_cache_bytes, 0x40_0000);
+    assert_eq!(p100.ltc_count, 0x10);
+    assert_eq!(p100.lts_count, 0x20);
+    // The HBM2 case is GP100's alone: another Pascal chip with DDR_MODE 0xb stays HBM1.
+    let gp102 = FbGeometry::from_registers(0x1320_00a1, &p100_words).unwrap();
+    assert_eq!(gp102.ram_type, 0x0e);
+    // A zero FBIO broadcast (before cold POST) or an unknown DDR_MODE is still rejected on
+    // GP100: the HBM2 answer never stands in for a register that was not valid.
+    for fbio in [0u32, 0xd02] {
+        let mut words = p100_words;
+        words[9] = fbio;
+        assert_eq!(FbGeometry::from_registers(0x1300_00a1, &words), None);
+    }
+}
+
+#[test]
+fn fb_geometry_decodes_maxwell_gm107_m10_and_gm204() {
+    // Tesla M10 (GM107, 0x117, 2 FBPs, 2 GDDR5 FBPAs = 128-bit, 2 LTCs * 4 slices * 256 KiB = 2 MiB L2).
+    let m10_words: [u32; 11] = [
+        2,
+        2,
+        0,
+        0,
+        0,
+        2,
+        4 << 28,
+        0xbadf_0000,
+        0xbadf_0000,
+        0xbadf_0000, // 0x9a0590 (Pascal/Volta only)
+        4,           // 0x10f590 DDR_MODE = 4 (GDDR5)
+    ];
+    let m10 = FbGeometry::from_registers(0x1170_00a2, &m10_words).unwrap();
+    assert_eq!(m10.bus_width, 128);
+    assert_eq!(m10.ram_type, 0x08);
+    assert_eq!(m10.fbp_count, 2);
+    assert_eq!(m10.fbp_mask, 0x03);
+    assert_eq!(m10.ltc_count, 2);
+    assert_eq!(m10.lts_count, 8);
+    assert_eq!(m10.l2_cache_bytes, 2_097_152);
+
+    // GTX 980 (GM204, 0x124, 4 FBPs, 4 GDDR5 FBPAs = 256-bit, 4 LTCs * 4 slices * 128 KiB = 2 MiB L2).
+    let gm204_words: [u32; 11] = [
+        4,
+        4,
+        0,
+        0,
+        0,
+        4,
+        4 << 28,
+        0xbadf_0000,
+        0xbadf_0000,
+        0xbadf_0000,
+        4,
+    ];
+    let gm204 = FbGeometry::from_registers(0x1240_00a1, &gm204_words).unwrap();
+    assert_eq!(gm204.bus_width, 256);
+    assert_eq!(gm204.ram_type, 0x08);
+    assert_eq!(gm204.fbp_count, 4);
+    assert_eq!(gm204.fbp_mask, 0x0f);
+    assert_eq!(gm204.ltc_count, 4);
+    assert_eq!(gm204.lts_count, 16);
+    assert_eq!(gm204.l2_cache_bytes, 2_097_152);
+}
+
+#[test]
+fn fb_geometry_rejects_unposted_bad_pri_reads() {
+    let bad = [0xbadf_3000; 11];
+    assert!(FbGeometry::from_registers(0x1320_00a1, &bad).is_none());
+    let zero = [0u32; 11];
+    assert!(FbGeometry::from_registers(0x1320_00a1, &zero).is_none());
+    // GSP-RM arch (e.g. GA102 0x172) is excluded.
+    let valid_p40: [u32; 11] = [6, 6, 0, 0, 0, 12, 4 << 28, (4 << 16) | 64, 0, 4, 0];
+    assert!(FbGeometry::from_registers(0x1720_00a1, &valid_p40).is_none());
+    // PRI error on NV_FUSE_STATUS_OPT_HALF_FBPA (0x21c00) must return None rather than overstating bus width.
+    let mut bad_half_fbpa = valid_p40;
+    bad_half_fbpa[4] = 0xbadf_3000;
+    assert!(FbGeometry::from_registers(0x1320_00a1, &bad_half_fbpa).is_none());
+}
+
+#[test]
+fn fb_info_v2_uses_attached_fb_geometry_and_vpstate_mclk_ignores_idle_p8_drop() {
+    let mut node = Box::new(Node::new());
+    let mut g = v100(0);
+    g.card.pci_info.device_id = 0x1b06;
+    let mut facts = GpuFacts::new(0x1320_00a1, 0x1b06_10de, 0, 0xa1);
+    facts.bars = Some(PciBars {
+        bar0: 0,
+        bar0_size: 16 << 20,
+        bar1: 0,
+        bar1_size: 256 << 20,
+        bar2: 0,
+        bar2_size: 32 << 20,
+    });
+    facts.vram_total_bytes = 11u64 << 30;
+    facts.live_mclk_khz = 405_000; // idle P8 MCLK on GP102 GDDR5X (#631)
+    g.facts = Some(facts);
+    let gpu_id = g.card.gpu_id;
+    node.gpus.add(g).unwrap();
+    node.gpu_open(0).unwrap();
+
+    // Feed GTX 1080 Ti (GP102, 1 half-FBPA) geometry through ATTACH_REGISTERS[30..41].
+    let mut attach = [0xbadf_3000u32; super::node::ATTACH_REGISTERS.len()];
+    let ti_fb: [u32; 11] = [6, 6, 0, 0, 1 << 5, 11, 4 << 28, (4 << 16) | 64, 0, 8, 0];
+    attach[30..41].copy_from_slice(&ti_fb);
+    node.gpu_attach_registers(0, &attach).unwrap();
+    assert_eq!(
+        node.gpus
+            .facts_mut(gpu_id)
+            .unwrap()
+            .props
+            .l2_cache
+            .total_l2_bytes,
+        2_883_584
+    );
+
+    let who = caller(0, true, 1);
+    let client = root(&mut node, &who);
+    let block = device_block(client);
+    let (st, device) = alloc(&mut node, &who, client, CLASS_DEVICE, &block);
+    assert_eq!(st, 0);
+    let (st, subdevice) = alloc(&mut node, &who, device, CLASS_SUBDEVICE, &[0; 4]);
+    assert_eq!(st, 0);
+
+    let run_ctrl = |node: &mut Node, cmd: u32, params: &mut Vec<u8>| -> u32 {
+        let mut req = [0u8; 32];
+        req[0..4].copy_from_slice(&client.to_le_bytes());
+        req[4..8].copy_from_slice(&subdevice.to_le_bytes());
+        req[8..12].copy_from_slice(&cmd.to_le_bytes());
+        req[16..24].copy_from_slice(&0x2000u64.to_le_bytes());
+        req[24..28].copy_from_slice(&(params.len() as u32).to_le_bytes());
+        let call = Call {
+            caller: who,
+            escape: escape::RM_CONTROL,
+            control_node: true,
+        };
+        let (rc, top) = escape_call(node, &call, &req, params);
+        assert_eq!(rc, 0);
+        word(&top, 28)
+    };
+
+    // Query NV2080_CTRL_CMD_FB_GET_INFO_V2 (0x2080_1303) for all 7 geometry indices.
+    let mut fb = std::vec![0u8; 4 + 8 * 128];
+    fb[0..4].copy_from_slice(&7u32.to_le_bytes());
+    let indices: [u32; 7] = [0xb, 0xd, 0x19, 0x1a, 0x1b, 0x22, 0x23];
+    for (i, &idx) in indices.iter().enumerate() {
+        fb[4 + 8 * i..8 + 8 * i].copy_from_slice(&idx.to_le_bytes());
+    }
+    assert_eq!(run_ctrl(&mut node, CMD_FB_INFO_V2, &mut fb), status::OK.0);
+    let got: [u32; 7] =
+        core::array::from_fn(|i| u32::from_le_bytes(fb[8 + 8 * i..12 + 8 * i].try_into().unwrap()));
+    assert_eq!(got, [352, 0x10, 6, 0x3f, 2_883_584, 11, 44]);
+
+    // Virtual P-state CUDA_MAX must not drop below arch baseline (1251 MHz) when live_mclk_khz is P8 (405 MHz).
+    let mut vp = std::vec![0u8; 532];
+    vp[0..4].copy_from_slice(&0x0001_0000u32.to_le_bytes());
+    vp[16..20].copy_from_slice(&1u32.to_le_bytes());
+    vp[20..24].copy_from_slice(&0x0000_0010u32.to_le_bytes()); // MCLK
+    let mut vp_out = vp.clone();
+    assert_eq!(
+        run_ctrl(&mut node, CMD_PERF_GET_VIRTUAL_PSTATE_INFO, &mut vp_out),
+        status::OK.0
+    );
+    assert_eq!(
+        u32::from_le_bytes(vp_out[28..32].try_into().unwrap()),
+        1_251_000
+    );
+
+    // When live_mclk_khz is boosted above arch default (e.g. P0 5505 MHz), CUDA_MAX reflects it.
+    node.gpus.facts_mut(gpu_id).unwrap().live_mclk_khz = 5_505_000;
+    let mut vp_out2 = vp;
+    assert_eq!(
+        run_ctrl(&mut node, CMD_PERF_GET_VIRTUAL_PSTATE_INFO, &mut vp_out2),
+        status::OK.0
+    );
+    assert_eq!(
+        u32::from_le_bytes(vp_out2[28..32].try_into().unwrap()),
+        5_505_000
+    );
+
+    // Per-board VBIOS P0/Boost/CUDA_MAX clocks:
+    // - 0x10000 (CUDA_MAX) returns cuda_max_gpc_khz
+    // - 0x400 (BOOST) returns boost_gpc_khz
+    // - 0x800 (BASE) returns base_gpc_khz
+    // - Before a live MCLK sample arrives (`live_mclk_observed == false`), a higher GP10x seed
+    //   cannot override a lower VBIOS P0 MCLK rating; once `live_mclk_observed == true`, a higher
+    //   live overclock is reflected.
+    {
+        let f = node.gpus.facts_mut(gpu_id).unwrap();
+        f.live_mclk_khz = 1_251_000;
+        f.live_mclk_observed = false;
+        f.vbios_clocks = Some(super::nvml_ctrl::VbiosP0Clocks {
+            base_gpc_khz: 1_290_000,
+            boost_gpc_khz: 1_480_000,
+            cuda_max_gpc_khz: 1_607_000,
+            p0_mclk_khz: 877_000,
+        });
+    }
+    let query_vp = |node: &mut Node, vp_id: u32| -> (u32, u32) {
+        let mut buf = std::vec![0u8; 532];
+        buf[0..4].copy_from_slice(&vp_id.to_le_bytes());
+        buf[16..20].copy_from_slice(&2u32.to_le_bytes());
+        buf[20..24].copy_from_slice(&0x0000_0001u32.to_le_bytes()); // GPCCLK
+        buf[36..40].copy_from_slice(&0x0000_0010u32.to_le_bytes()); // MCLK
+        assert_eq!(
+            run_ctrl(node, CMD_PERF_GET_VIRTUAL_PSTATE_INFO, &mut buf),
+            status::OK.0
+        );
+        (
+            u32::from_le_bytes(buf[28..32].try_into().unwrap()),
+            u32::from_le_bytes(buf[44..48].try_into().unwrap()),
+        )
+    };
+    assert_eq!(query_vp(&mut node, 0x0001_0000), (1_607_000, 877_000));
+    assert_eq!(query_vp(&mut node, 0x0000_0400), (1_480_000, 877_000));
+    assert_eq!(query_vp(&mut node, 0x0000_0800), (1_290_000, 877_000));
+
+    {
+        let f = node.gpus.facts_mut(gpu_id).unwrap();
+        f.live_mclk_khz = 1_107_000;
+        f.live_mclk_observed = true;
+    }
+    assert_eq!(query_vp(&mut node, 0x0001_0000), (1_607_000, 1_107_000));
+}
+
+#[test]
+fn userspace_and_non_linux_controls_match_stock_580_not_supported() {
+    let mut node = Box::new(Node::new());
+    node.gpus.add(v100(0)).unwrap();
+    node.gpu_open(0).unwrap();
+    let who = caller(0, true, 1);
+    let client = root(&mut node, &who);
+    let block = device_block(client);
+    let (st, device) = alloc(&mut node, &who, client, CLASS_DEVICE, &block);
+    assert_eq!(st, 0);
+    let (st, subdev) = alloc(&mut node, &who, device, CLASS_SUBDEVICE, &[0; 4]);
+    assert_eq!(st, 0);
+
+    let run_ctrl = |node: &mut Node, object: u32, cmd: u32| -> u32 {
+        let mut req = [0u8; 32];
+        req[0..4].copy_from_slice(&client.to_le_bytes());
+        req[4..8].copy_from_slice(&object.to_le_bytes());
+        req[8..12].copy_from_slice(&cmd.to_le_bytes());
+        let call = Call {
+            caller: who,
+            escape: escape::RM_CONTROL,
+            control_node: true,
+        };
+        let mut empty = std::vec![];
+        let (rc, top) = escape_call(node, &call, &req, &mut empty);
+        assert_eq!(rc, 0);
+        word(&top, 28)
+    };
+
+    // Stock 580.178.04 Linux nv-kernel.o_binary does not export these 14
+    // Windows/SoC/debug/userspace-only controls and returns NOT_SUPPORTED (0x56).
+    let root_cmds = [
+        0x0000_0131u32,
+        0x0000_0149,
+        0x0000_0150,
+        0x0000_027a,
+        0x0000_0291,
+        0x0000_0480,
+        0x0000_0481,
+        0x0000_0485,
+        0x0000_0608,
+        0x0000_0b06,
+        0x0000_3d04,
+        0x0000_3d07,
+        0x0000_3d09,
+    ];
+    for cmd in root_cmds {
+        assert_eq!(
+            run_ctrl(&mut node, client, cmd),
+            status::NOT_SUPPORTED.0,
+            "root control {cmd:#010x} must return NOT_SUPPORTED like stock 580"
+        );
+    }
+    assert_eq!(
+        run_ctrl(&mut node, subdev, 0x2080_1321),
+        status::NOT_SUPPORTED.0,
+        "subdevice control 0x20801321 must return NOT_SUPPORTED like stock 580"
+    );
 }

@@ -367,7 +367,8 @@ pub const fn arch_uvm_classes_for_boot0(boot0: u32) -> (u32, u32, u32, u32) {
         0x110..=0x11f => ArchFamily::Maxwell1,
         0x120..=0x12f => ArchFamily::Maxwell2,
         0x130..=0x13f => ArchFamily::Pascal,
-        0x140..=0x14f => ArchFamily::Volta,
+        // GV100 (0x140) and the Tegra194 integrated GV11B (0x150, `boot42_arch` 0x15).
+        0x140..=0x15f => ArchFamily::Volta,
         0x160..=0x16f => ArchFamily::Turing,
         0x170..=0x17f => ArchFamily::Ampere,
         0x180..=0x18f => ArchFamily::Hopper,
@@ -430,6 +431,16 @@ mod tests {
         assert_eq!(
             arch_uvm_classes_for_boot0(0x1b20_00a1),
             (0xca6f, 0xcab5, 0xcec0, 2)
+        );
+        // Tegra194 GV11B (arch 0x150, impl 0xb) is a Volta chip: the T194 profile in
+        // `gpu::chip_arch` lists the same channel, copy and compute classes as GV100.
+        assert_eq!(
+            arch_uvm_classes_for_boot0(0x15b0_00a2),
+            arch_uvm_classes(ArchFamily::Volta)
+        );
+        assert_eq!(
+            arch_uvm_classes_for_chip(ArchFamily::Volta, 0x150, 0xb),
+            (0xc36f, 0xc3b5, 0xc3c0, 1)
         );
     }
 

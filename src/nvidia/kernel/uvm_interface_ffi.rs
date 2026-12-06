@@ -456,32 +456,44 @@ unsafe fn teardown_p2p_devices(iface: &UvmInterfaceRegistry, dev1: u64, dev2: u6
 #[inline(never)]
 pub unsafe extern "C" fn nv_rs_uvm_iface_session_destroy(session: u64) -> u32 {
     unsafe {
-        let _guard = LockGuard::acquire();
-        let iface = iface_mut();
-        while let Some(ch) = iface.next_channel_in_session(session) {
-            // `destroy_channel_hw` marks failed channels `teardown_failed` (excluding them from
-            // `next_channel_in_session` and future runlists) and taints their VAS unconfirmed so
-            // session teardown can proceed without leaking remaining devices/VAS/channels.
-            let _ = destroy_channel_hw(iface, ch);
-        }
-        while let Some((dev1, dev2)) = iface.take_p2p_object_for_session(session) {
-            teardown_p2p_devices(iface, dev1, dev2);
-        }
-        while let Some(vas) = iface.next_vas_in_session(session) {
-            if !iface.has_vas_queue_space() {
-                // Keep `vas` and its parent session intact so the bridge can drain queued
-                // notifications and retry without dropping any VAS cleanup record.
-                return 0x0c; /* NV_ERR_BUSY_RETRY */
+        let mut ab_bufs = [core::mem::MaybeUninit::<(u32, u32)>::uninit();
+            nv_rs_core::uvm::interface_dispatch::MAX_UVM_ACCESS_BITS_BUFS];
+        let (st, ab_count) = {
+            let _guard = LockGuard::acquire();
+            let iface = iface_mut();
+            while let Some(ch) = iface.next_channel_in_session(session) {
+                // `destroy_channel_hw` marks failed channels `teardown_failed` (excluding them from
+                // `next_channel_in_session` and future runlists) and taints their VAS unconfirmed so
+                // session teardown can proceed without leaking remaining devices/VAS/channels.
+                let _ = destroy_channel_hw(iface, ch);
             }
-            let reclaimed = teardown_vas_in_registry(iface, vas);
-            let _ = iface.address_space_destroy(vas);
-            if reclaimed {
-                let _ = iface.push_reclaimed_vas(vas);
-            } else {
-                let _ = iface.push_unconfirmed_vas(vas);
+            while let Some((dev1, dev2)) = iface.take_p2p_object_for_session(session) {
+                teardown_p2p_devices(iface, dev1, dev2);
+            }
+            while let Some(vas) = iface.next_vas_in_session(session) {
+                if !iface.has_vas_queue_space() {
+                    // Keep `vas` and its parent session intact so the bridge can drain queued
+                    // notifications and retry without dropping any VAS cleanup record.
+                    return 0x0c; /* NV_ERR_BUSY_RETRY */
+                }
+                let reclaimed = teardown_vas_in_registry(iface, vas);
+                let _ = iface.address_space_destroy(vas);
+                if reclaimed {
+                    let _ = iface.push_reclaimed_vas(vas);
+                } else {
+                    let _ = iface.push_unconfirmed_vas(vas);
+                }
+            }
+            let ab_count = iface.collect_access_bits_bufs_for_session(session, &mut ab_bufs);
+            (iface.session_destroy(session).0, ab_count)
+        };
+        for slot in &ab_bufs[..ab_count] {
+            let (gpu_id, handle) = slot.assume_init();
+            if crate::gsp_bringup::has_session_for(gpu_id) {
+                let _ = crate::gsp_bringup::access_bits_buf_free(gpu_id, handle);
             }
         }
-        iface.session_destroy(session).0
+        st
     }
 }
 
@@ -511,30 +523,42 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_device_create(
 #[inline(never)]
 pub unsafe extern "C" fn nv_rs_uvm_iface_device_destroy(device: u64) -> u32 {
     unsafe {
-        let _guard = LockGuard::acquire();
-        let iface = iface_mut();
-        while let Some(ch) = iface.next_channel_in_device(device) {
-            // `destroy_channel_hw` marks failed channels `teardown_failed` (excluding them from
-            // `next_channel_in_device` and future runlists) and taints their VAS unconfirmed so
-            // void-returning `nvUvmInterfaceDeviceDestroy` never leaks device/paging/VAS state.
-            let _ = destroy_channel_hw(iface, ch);
-        }
-        while let Some((dev1, dev2)) = iface.take_p2p_object_for_device(device) {
-            teardown_p2p_devices(iface, dev1, dev2);
-        }
-        while let Some(vas) = iface.next_vas_in_device(device) {
-            if !iface.has_vas_queue_space() {
-                return 0x0c; /* NV_ERR_BUSY_RETRY */
+        let mut ab_bufs = [core::mem::MaybeUninit::<(u32, u32)>::uninit();
+            nv_rs_core::uvm::interface_dispatch::MAX_UVM_ACCESS_BITS_BUFS];
+        let ab_count = {
+            let _guard = LockGuard::acquire();
+            let iface = iface_mut();
+            while let Some(ch) = iface.next_channel_in_device(device) {
+                // `destroy_channel_hw` marks failed channels `teardown_failed` (excluding them from
+                // `next_channel_in_device` and future runlists) and taints their VAS unconfirmed so
+                // void-returning `nvUvmInterfaceDeviceDestroy` never leaks device/paging/VAS state.
+                let _ = destroy_channel_hw(iface, ch);
             }
-            let reclaimed = teardown_vas_in_registry(iface, vas);
-            let _ = iface.address_space_destroy(vas);
-            if reclaimed {
-                let _ = iface.push_reclaimed_vas(vas);
-            } else {
-                let _ = iface.push_unconfirmed_vas(vas);
+            while let Some((dev1, dev2)) = iface.take_p2p_object_for_device(device) {
+                teardown_p2p_devices(iface, dev1, dev2);
+            }
+            while let Some(vas) = iface.next_vas_in_device(device) {
+                if !iface.has_vas_queue_space() {
+                    return 0x0c; /* NV_ERR_BUSY_RETRY */
+                }
+                let reclaimed = teardown_vas_in_registry(iface, vas);
+                let _ = iface.address_space_destroy(vas);
+                if reclaimed {
+                    let _ = iface.push_reclaimed_vas(vas);
+                } else {
+                    let _ = iface.push_unconfirmed_vas(vas);
+                }
+            }
+            let ab_count = iface.collect_access_bits_bufs_for_device(device, &mut ab_bufs);
+            iface.device_destroy(device);
+            ab_count
+        };
+        for slot in &ab_bufs[..ab_count] {
+            let (gpu_id, handle) = slot.assume_init();
+            if crate::gsp_bringup::has_session_for(gpu_id) {
+                let _ = crate::gsp_bringup::access_bits_buf_free(gpu_id, handle);
             }
         }
-        iface.device_destroy(device);
         NvStatus::OK.0
     }
 }
@@ -1057,6 +1081,7 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_channel_allocate(
     hw_runlist_out: *mut u32,
     hw_chid_out: *mut u32,
     bar0_vaddr_out: *mut u64,
+    host_class_out: *mut u32,
 ) -> u32 {
     unsafe {
         if params.is_null()
@@ -1064,12 +1089,14 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_channel_allocate(
             || hw_runlist_out.is_null()
             || hw_chid_out.is_null()
             || bar0_vaddr_out.is_null()
+            || host_class_out.is_null()
         {
             return NvStatus::INVALID_ARGUMENT.0;
         }
         let _guard = LockGuard::acquire();
         let iface = iface_mut();
         let p = *params;
+        let out_host_class = iface.tsg_host_class(tsg);
         match iface.channel_allocate(tsg, p) {
             Ok(h) => {
                 let mut out_runlist = 1u32;
@@ -1176,6 +1203,7 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_channel_allocate(
                 *hw_runlist_out = out_runlist;
                 *hw_chid_out = out_chid;
                 *bar0_vaddr_out = out_bar0;
+                *host_class_out = out_host_class;
                 NvStatus::OK.0
             }
             Err(st) => st.0,
@@ -3506,19 +3534,88 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_csl_sign(
 pub unsafe extern "C" fn nv_rs_uvm_iface_access_bits_buf_alloc(
     device: u64,
     handle_out: *mut u64,
+    dirty_out: *mut u8,
+    granularity_out: *mut u32,
+    enabled_mask_out: *mut u64,
 ) -> u32 {
     unsafe {
         if handle_out.is_null() {
             return NvStatus::INVALID_ARGUMENT.0;
         }
-        let _guard = LockGuard::acquire();
-        match iface_mut().access_bits_buf_alloc(device) {
-            Ok(h) => {
-                *handle_out = h;
-                NvStatus::OK.0
+        let (h, gpu_id_opt) = {
+            let _guard = LockGuard::acquire();
+            let iface = iface_mut();
+            let h = match iface.access_bits_buf_alloc(device) {
+                Ok(h) => h,
+                Err(st) => return st.0,
+            };
+            let gpu_id_opt = iface.device_hw_ids(device).map(|(id, _)| id);
+            *handle_out = h;
+            if !dirty_out.is_null() || !granularity_out.is_null() || !enabled_mask_out.is_null() {
+                let mut dirty = false;
+                let mut gran = 0u32;
+                if !enabled_mask_out.is_null() {
+                    let mask_ref = &mut *(enabled_mask_out
+                        as *mut [u64; nv_rs_core::uvm::interface_dispatch::UVM_ACCESS_BITS_WORDS]);
+                    let _ = iface.access_bits_buf_get_info(
+                        device,
+                        h,
+                        &mut dirty,
+                        &mut gran,
+                        mask_ref,
+                    );
+                }
+                if !dirty_out.is_null() {
+                    *dirty_out = u8::from(dirty);
+                }
+                if !granularity_out.is_null() {
+                    *granularity_out = gran;
+                }
             }
-            Err(st) => st.0,
+            (h, gpu_id_opt)
+        };
+        // LockGuard dropped before acquiring nv_rs_rmapi_node_lock inside gsp_bringup.
+        if let Some(gpu_id) = gpu_id_opt {
+            if crate::gsp_bringup::has_session_for(gpu_id) {
+                let mut dirty = false;
+                let mut gran = 0u32;
+                let mask_opt = if enabled_mask_out.is_null() {
+                    None
+                } else {
+                    Some(
+                        &mut *(enabled_mask_out
+                            as *mut [u64; nv_rs_core::uvm::interface_dispatch::UVM_ACCESS_BITS_WORDS]),
+                    )
+                };
+                match crate::gsp_bringup::access_bits_buf_alloc(
+                    gpu_id,
+                    h as u32,
+                    Some(&mut dirty),
+                    Some(&mut gran),
+                    mask_opt,
+                ) {
+                    Ok(()) => {
+                        {
+                            let _guard = LockGuard::acquire();
+                            iface_mut().access_bits_buf_set_gsp_backed(device, h, true);
+                        }
+                        if !dirty_out.is_null() {
+                            *dirty_out = u8::from(dirty);
+                        }
+                        if !granularity_out.is_null() {
+                            *granularity_out = gran;
+                        }
+                    }
+                    Err(st) => {
+                        let _guard = LockGuard::acquire();
+                        let _ = iface_mut().access_bits_buf_free(device, h);
+                        *handle_out = 0;
+                        return st.0;
+                    }
+                }
+            }
         }
+        NvStatus::OK.0
     }
 }
 
@@ -3526,6 +3623,30 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_access_bits_buf_alloc(
 #[inline(never)]
 pub unsafe extern "C" fn nv_rs_uvm_iface_access_bits_buf_free(device: u64, handle: u64) -> u32 {
     unsafe {
+        let (gpu_id_opt, gsp_backed) = {
+            let _guard = LockGuard::acquire();
+            let iface = iface_mut();
+            let chk = iface.access_bits_buf_has_slot(device, handle);
+            if chk != NvStatus::OK {
+                return chk.0;
+            }
+            (
+                iface.device_hw_ids(device).map(|(id, _)| id),
+                iface.access_bits_buf_is_gsp_backed(device, handle),
+            )
+        };
+        // Free hardware GSP-RM object BEFORE removing registry slot so a failed
+        // transport free preserves the slot for retry/cleanup.
+        if gsp_backed {
+            if let Some(gpu_id) = gpu_id_opt {
+                if crate::gsp_bringup::has_session_for(gpu_id) {
+                    let gsp_st = crate::gsp_bringup::access_bits_buf_free(gpu_id, handle as u32);
+                    if gsp_st != NvStatus::OK {
+                        return gsp_st.0;
+                    }
+                }
+            }
+        }
         let _guard = LockGuard::acquire();
         iface_mut().access_bits_buf_free(device, handle).0
     }
@@ -3536,19 +3657,84 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_access_bits_buf_free(device: u64, handl
 pub unsafe extern "C" fn nv_rs_uvm_iface_access_bits_buf_dump(
     device: u64,
     handle: u64,
+    mode: u32,
+    current_bits_out: *mut u64,
     count_out: *mut u32,
 ) -> u32 {
     unsafe {
-        let _guard = LockGuard::acquire();
-        match iface_mut().access_bits_buf_dump(device, handle) {
-            Ok(n) => {
-                if !count_out.is_null() {
-                    *count_out = n;
-                }
-                NvStatus::OK.0
+        let out_opt = if current_bits_out.is_null() {
+            None
+        } else {
+            Some(
+                &mut *(current_bits_out
+                    as *mut [u64; nv_rs_core::uvm::interface_dispatch::UVM_ACCESS_BITS_WORDS]),
+            )
+        };
+        let gpu_id_opt = {
+            let _guard = LockGuard::acquire();
+            let iface = iface_mut();
+            if handle == 0
+                || mode > nv_rs_core::uvm::interface_dispatch::UVM_ACCESS_BITS_DUMP_MODE_CURRENT
+            {
+                return NvStatus::INVALID_ARGUMENT.0;
             }
-            Err(st) => st.0,
+            let chk = iface.access_bits_buf_has_slot(device, handle);
+            if chk != NvStatus::OK {
+                return chk.0;
+            }
+            let gsp_backed = iface.access_bits_buf_is_gsp_backed(device, handle);
+            let gpu_id_opt = iface.device_hw_ids(device).map(|(id, _)| id);
+            if gsp_backed {
+                if let Some(gpu_id) = gpu_id_opt {
+                    if crate::gsp_bringup::has_session_for(gpu_id) {
+                        Some(gpu_id)
+                    } else {
+                        return NvStatus::NOT_SUPPORTED.0;
+                    }
+                } else {
+                    return NvStatus::NOT_SUPPORTED.0;
+                }
+            } else {
+                match iface.access_bits_buf_dump(device, handle, mode, out_opt) {
+                    Ok(n) => {
+                        if !count_out.is_null() {
+                            *count_out = n;
+                        }
+                        return NvStatus::OK.0;
+                    }
+                    Err(st) => return st.0,
+                }
+            }
+        };
+        if let Some(gpu_id) = gpu_id_opt {
+            match crate::gsp_bringup::access_bits_buf_dump(gpu_id, handle as u32, mode, out_opt) {
+                Ok(n) => {
+                    if !count_out.is_null() {
+                        *count_out = n;
+                    }
+                    NvStatus::OK.0
+                }
+                Err(st) => st.0,
+            }
+        } else {
+            NvStatus::NOT_SUPPORTED.0
         }
+    }
+}
+
+#[unsafe(no_mangle)]
+#[inline(never)]
+pub unsafe extern "C" fn nv_rs_uvm_iface_access_bits_buf_push_hw_word(
+    device: u64,
+    handle: u64,
+    word_idx: u32,
+    bits: u64,
+) -> u32 {
+    unsafe {
+        let _guard = LockGuard::acquire();
+        iface_mut()
+            .access_bits_buf_set_live_word(device, handle, word_idx as usize, bits)
+            .0
     }
 }
 

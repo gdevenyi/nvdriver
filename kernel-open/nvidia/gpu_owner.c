@@ -21,9 +21,6 @@
 #include <linux/version.h>
 #include <linux/firmware.h>
 #include "pci_adapter.h"
-#ifndef NV_RS_PCI_TEST_EDU
-#include "pci_driver.h"
-#endif
 #include "gpu_owner.h"
 struct nv_rs_gpu_owner {
     struct nv_rs_pci *pci;
@@ -63,6 +60,10 @@ static bool hardware_inventory;
 module_param(hardware_inventory, bool, 0400);
 MODULE_PARM_DESC(hardware_inventory, "Log a read-only register inventory at first open");
 bool nv_rs_hardware_inventory(void) { return hardware_inventory; }
+static bool open_trace;
+module_param(open_trace, bool, 0644);
+MODULE_PARM_DESC(open_trace, "Print first-open/remove path trace lines for bring-up diagnostics (default: 0)");
+int nv_rs_open_trace_enabled(void) { return READ_ONCE(open_trace); }
 static unsigned int bringup;
 module_param(bringup, uint, 0400);
 MODULE_PARM_DESC(bringup, "Faithful first-open stage bring-up bound (stage::pre_init -> stage::init -> stage::load): 0 software-only gate (no register writes), 1 MC engine enable, 2 adds timer init, 3 pre-stage engine reset first, 4 adds BAR2 setup, 5 adds NVDEC HS Falcon run + reset, 6 adds PFIFO host load + unload, 7 adds Graphics InitLocked/StateLoad/StateUnload with BAR2 bound, 8 adds OBJACR Load/Unload on SEC2/PMU, 9 adds LS PMU/SEC2/FECS/GPCCS + golden GR context + reverse-order unload");
@@ -1004,6 +1005,12 @@ void nv_rs_bringup_note(struct nv_rs_pci *pci, u32 code, u32 value)
         return;
     dev_info(nv_rs_pci_device(pci), "bringup note %08x %08x\n", code, value);
 }
+void nv_rs_open_trace(const char *where)
+{
+    if (!READ_ONCE(open_trace))
+        return;
+    pr_info("nvidia_rs: open-trace: %s\n", where);
+}
 void nv_rs_hardware_inventory_log(struct nv_rs_pci *pci, u32 offset, u32 value)
 {
     if (!pci)
@@ -1171,10 +1178,6 @@ static int open_gpu(struct inode *inode, struct file *file)
     struct miscdevice *device = file->private_data;
     struct nv_rs_gpu_owner *owner;
 
-#ifndef NV_RS_PCI_TEST_EDU
-    if (nv_rs_module_is_draining())
-        return -EBUSY;
-#endif
     if (!device)
         return -ENODEV;
     owner = container_of(device, struct nv_rs_gpu_owner, open_device);
@@ -1200,6 +1203,7 @@ static int open_gpu(struct inode *inode, struct file *file)
 
     /* misc_open holds its registration lock through this callback.
      * Remove joins the callback before retiring and freeing the owner. */
+    nv_rs_open_trace("glue-enter");
     return nv_rs_gpu_first_open(&owner->key);
 }
 
@@ -1238,12 +1242,12 @@ int nv_rs_gpu_owner_register_open(struct nv_rs_gpu_owner *owner)
     return error;
 }
 
-bool nv_rs_gpu_owner_remove_quiesce(struct nv_rs_gpu_owner *owner, bool check_pci_dma)
+int nv_rs_gpu_owner_remove_quiesce(struct nv_rs_gpu_owner *owner, bool check_pci_dma)
 {
-    bool pci_dma_safe = false;
+    int pci_quiesce = 0;
 
     if (!owner)
-        return false;
+        return 0;
     nv_rs_gpu_mark_removed(owner->gpu);
     if (owner->open_registered) {
         misc_deregister(&owner->open_device);
@@ -1255,7 +1259,7 @@ bool nv_rs_gpu_owner_remove_quiesce(struct nv_rs_gpu_owner *owner, bool check_pc
             /* A live slot may still reference this storage. Preserve its
              * driver base rather than releasing an inconsistent registration. */
             pr_err("nvidia_rs: retaining GPU after registry retirement error %d\n",error);
-            return false;
+            return 0;
         }
         owner->registered=false;
     }
@@ -1271,13 +1275,15 @@ bool nv_rs_gpu_owner_remove_quiesce(struct nv_rs_gpu_owner *owner, bool check_pc
                    hbm_rc);
     }
     if (check_pci_dma && owner->pci) {
-        pci_dma_safe = nv_rs_pci_is_disconnected(owner->pci) ||
-                       nv_rs_pci_quiesce_dma(owner->pci) == 0;
+        if (nv_rs_pci_is_disconnected(owner->pci))
+            pci_quiesce = 2;
+        else if (nv_rs_pci_quiesce_dma(owner->pci) == 0)
+            pci_quiesce = 1;
     }
     nv_rs_pci_mark_removed(owner->pci);
     unlock_operation(owner);
     nv_rs_gpu_release_driver(owner->gpu);
-    return pci_dma_safe;
+    return pci_quiesce;
 }
 
 void nv_rs_gpu_owner_remove(struct nv_rs_gpu_owner *owner)

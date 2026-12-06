@@ -44,13 +44,13 @@ const MAX_IMEM_WORDS: u32 = 0x4000;
 const TIMEOUT_POLLS: u64 = 1_000_000;
 const PCI_COMMAND: u32 = 0x8_8004;
 
-struct HeapBuf {
+pub(crate) struct HeapBuf {
     ptr: NonNull<u8>,
     len: usize,
 }
 
 impl HeapBuf {
-    fn alloc(len: usize) -> Option<Self> {
+    pub(crate) fn alloc(len: usize) -> Option<Self> {
         let p = unsafe { nv_rs_clock_store_alloc(len) } as *mut u8;
         let ptr = NonNull::new(p)?;
         let mut buf = Self { ptr, len };
@@ -59,10 +59,10 @@ impl HeapBuf {
         }
         Some(buf)
     }
-    fn as_mut_slice(&mut self) -> &mut [u8] {
+    pub(crate) fn as_mut_slice(&mut self) -> &mut [u8] {
         unsafe { slice::from_raw_parts_mut(self.ptr.as_ptr(), self.len) }
     }
-    fn as_slice(&self) -> &[u8] {
+    pub(crate) fn as_slice(&self) -> &[u8] {
         unsafe { slice::from_raw_parts(self.ptr.as_ptr(), self.len) }
     }
 }

@@ -34,6 +34,10 @@ pub const METHOD_SET_REMAP_CONST_A: u32 = 0x0700;
 pub const METHOD_SET_REMAP_CONST_B: u32 = 0x0704;
 pub const METHOD_SET_REMAP_COMPONENTS: u32 = 0x0708;
 
+/// `SET_REMAP_COMPONENTS` for 16-byte memset (`clc7b5.h:181-228`):
+/// `DST_X=CONST_A(4) | DST_Y=CONST_B(5<<4) | DST_Z=CONST_A(4<<8) | DST_W=CONST_B(5<<12) | COMPONENT_SIZE=FOUR(3<<16) | NUM_DST_COMPONENTS=FOUR(3<<24)`.
+pub const REMAP_COMPONENTS_16B: u32 = 4 | (5 << 4) | (4 << 8) | (5 << 12) | (3 << 16) | (3 << 24);
+
 /// `SET_REMAP_COMPONENTS` for 8-byte memset (`uvm_volta_ce.c:294-297`):
 /// `DST_X=CONST_A (4) | DST_Y=CONST_B (5<<4) | COMPONENT_SIZE=FOUR (3<<16) | NUM_DST_COMPONENTS=TWO (1<<24)`.
 pub const REMAP_COMPONENTS_8B: u32 = 4 | (5 << 4) | (3 << 16) | (1 << 24);
@@ -55,6 +59,9 @@ pub const LAUNCH_DMA_SRC_PHYSICAL: u32 = 1 << 12;
 pub const LAUNCH_DMA_DST_PHYSICAL: u32 = 1 << 13;
 /// `NVC3B5_LAUNCH_DMA_FLUSH_TYPE_SYS` (`0 << 25`): full L2 + sysmem visibility.
 pub const LAUNCH_DMA_FLUSH_TYPE_SYS: u32 = 0;
+/// `NVC5B5`/`NVC7B5_LAUNCH_DMA_DISABLE_PLC_TRUE` (`1 << 26`): Turing+ CBC-clearing memset
+/// (`channel_utils.c:1162` `DRF_DEF(C5B5, _LAUNCH_DMA, _DISABLE_PLC, _TRUE)`).
+pub const LAUNCH_DMA_DISABLE_PLC: u32 = 1 << 26;
 
 /// Physical `LOCAL_FB` memset flags (no flush / with SYS flush).
 pub const LAUNCH_DMA_PHYS_MEMSET: u32 = LAUNCH_DMA_TRANSFER_NON_PIPELINED
@@ -64,6 +71,15 @@ pub const LAUNCH_DMA_PHYS_MEMSET: u32 = LAUNCH_DMA_TRANSFER_NON_PIPELINED
     | LAUNCH_DMA_DST_PHYSICAL;
 pub const LAUNCH_DMA_PHYS_MEMSET_FLUSH: u32 =
     LAUNCH_DMA_PHYS_MEMSET | LAUNCH_DMA_FLUSH_ENABLE | LAUNCH_DMA_FLUSH_TYPE_SYS;
+
+/// Virtual-addressed memset flags (`DST_TYPE_VIRTUAL = 0`, matching OpenRM `bUseVasForCeCopy`
+/// through `KIND_GENERIC_MEMORY_COMPRESSIBLE_DISABLE_PLC` PTEs).
+pub const LAUNCH_DMA_VIRT_MEMSET: u32 = LAUNCH_DMA_TRANSFER_NON_PIPELINED
+    | LAUNCH_DMA_SRC_PITCH
+    | LAUNCH_DMA_DST_PITCH
+    | LAUNCH_DMA_REMAP_ENABLE;
+pub const LAUNCH_DMA_VIRT_MEMSET_FLUSH: u32 =
+    LAUNCH_DMA_VIRT_MEMSET | LAUNCH_DMA_FLUSH_ENABLE | LAUNCH_DMA_FLUSH_TYPE_SYS;
 
 /// Physical `LOCAL_FB -> LOCAL_FB` memcopy flags (no flush / with SYS flush).
 pub const LAUNCH_DMA_PHYS_MEMCOPY: u32 = LAUNCH_DMA_TRANSFER_NON_PIPELINED
@@ -108,6 +124,15 @@ pub const fn encode_gpfifo_entry(pb_gpu_va: u64, dwords: u32) -> [u32; 2] {
     [gp0, gp1]
 }
 
+/// Encodes one 64-bit `NVC56F_GP_ENTRY` (`clc56f.h:267-279`, `channel_utils.c:487-492`) with
+/// `LEVEL_MAIN = 0` and `PRIV = 0` (for GSP-RM Turing+ CE scrubber channels).
+#[inline]
+pub const fn encode_gpfifo_entry_user(pb_gpu_va: u64, dwords: u32) -> [u32; 2] {
+    let gp0 = (pb_gpu_va as u32) & !3;
+    let gp1 = (((pb_gpu_va >> 32) as u32) & 0xff) | ((dwords & 0x1f_ffff) << 10);
+    [gp0, gp1]
+}
+
 #[inline]
 fn push_word(out: &mut [u32], len: &mut usize, word: u32) -> bool {
     if *len >= out.len() {
@@ -128,16 +153,146 @@ fn push_semaphore_release(out: &mut [u32], len: &mut usize, sem_va: u64, seq: u3
         && push_word(out, len, LAUNCH_DMA_SEMAPHORE_RELEASE_SYS)
 }
 
-/// Encodes channel initialization: `SET_OBJECT(0xC3B5)` on CE subchannel 4 + 1-word semaphore release.
-pub fn encode_init_push(sem_va: u64, seq: u32, out: &mut [u32]) -> Option<usize> {
+/// Encodes channel initialization: `SET_OBJECT(copy_class)` on CE subchannel 4 + 1-word semaphore release.
+pub fn encode_init_push_class(
+    copy_class: u32,
+    sem_va: u64,
+    seq: u32,
+    out: &mut [u32],
+) -> Option<usize> {
     let mut len = 0usize;
     if !push_word(out, &mut len, method_inc(SUBCH_CE, METHOD_SET_OBJECT, 1))
-        || !push_word(out, &mut len, CLASS_VOLTA_DMA_COPY_A)
+        || !push_word(out, &mut len, copy_class)
         || !push_semaphore_release(out, &mut len, sem_va, seq)
     {
         return None;
     }
     Some(len)
+}
+
+/// Encodes channel initialization: `SET_OBJECT(0xC3B5)` on CE subchannel 4 + 1-word semaphore release.
+pub fn encode_init_push(sem_va: u64, seq: u32, out: &mut [u32]) -> Option<usize> {
+    encode_init_push_class(CLASS_VOLTA_DMA_COPY_A, sem_va, seq, out)
+}
+
+/// Encodes a virtual-addressed zero-fill (`DST_TYPE_VIRTUAL = 0`) using 8-byte `REMAP`
+/// (with 1-byte tail if needed), optional Turing+ `DISABLE_PLC` (bit 26), and a SYS-flushed
+/// 1-word semaphore release.
+///
+/// Matches OpenRM `channelFillCePb` (`channel_utils.c:801-1180`) when `bUseVasForCeCopy` maps
+/// FB with `KIND_GENERIC_MEMORY_COMPRESSIBLE_DISABLE_PLC` (`0x09`) so one 360 GB/s CE pass
+/// clears both DRAM and CBC compression metadata.
+pub fn encode_virtual_memset_zero_push(
+    dst_va: u64,
+    bytes: u64,
+    sem_va: u64,
+    seq: u32,
+    disable_plc: bool,
+    out: &mut [u32],
+) -> Option<(usize, u64)> {
+    if bytes == 0 {
+        return Some((0, 0));
+    }
+    let total = bytes.min(MAX_PUSH_BYTES);
+    let end = dst_va.checked_add(total)?;
+    if end > (1u64 << 49) {
+        return None;
+    }
+    let aligned_bytes = if (dst_va & 15) == 0 { total & !15 } else { 0 };
+    let tail_bytes = total - aligned_bytes;
+    let plc_bit = if disable_plc {
+        LAUNCH_DMA_DISABLE_PLC
+    } else {
+        0
+    };
+    let launch_mid = LAUNCH_DMA_VIRT_MEMSET | plc_bit;
+    let launch_last = LAUNCH_DMA_VIRT_MEMSET_FLUSH | plc_bit;
+
+    let mut len = 0usize;
+    let mut cur = dst_va;
+    let mut rem = aligned_bytes;
+    if rem > 0 {
+        if !push_word(
+            out,
+            &mut len,
+            method_inc(SUBCH_CE, METHOD_SET_REMAP_CONST_A, 3),
+        ) || !push_word(out, &mut len, 0)
+            || !push_word(out, &mut len, 0)
+            || !push_word(out, &mut len, REMAP_COMPONENTS_16B)
+        {
+            return None;
+        }
+        // With 16-byte remap elements, a single `LAUNCH_DMA` covers up to 512 MiB
+        // (`0x0200_0000 * 16`), matching full 128-bit memory sector beats.
+        const MAX_CHUNK_16B: u64 = 0x2000_0000;
+        while rem > 0 {
+            let chunk = rem.min(MAX_CHUNK_16B);
+            let is_last = chunk == rem && tail_bytes == 0;
+            let elems = (chunk / 16) as u32;
+            let launch = if is_last { launch_last } else { launch_mid };
+            if !push_word(
+                out,
+                &mut len,
+                method_inc(SUBCH_CE, METHOD_OFFSET_OUT_UPPER, 2),
+            ) || !push_word(out, &mut len, ((cur >> 32) as u32) & 0x1_ffff)
+                || !push_word(out, &mut len, cur as u32)
+                || !push_word(
+                    out,
+                    &mut len,
+                    method_inc(SUBCH_CE, METHOD_LINE_LENGTH_IN, 1),
+                )
+                || !push_word(out, &mut len, elems)
+                || !push_word(out, &mut len, method_inc(SUBCH_CE, METHOD_LAUNCH_DMA, 1))
+                || !push_word(out, &mut len, launch)
+            {
+                return None;
+            }
+            cur = cur.wrapping_add(chunk);
+            rem -= chunk;
+        }
+    }
+
+    let mut rem_tail = tail_bytes;
+    if rem_tail > 0 {
+        if !push_word(
+            out,
+            &mut len,
+            method_inc(SUBCH_CE, METHOD_SET_REMAP_CONST_B, 2),
+        ) || !push_word(out, &mut len, 0)
+            || !push_word(out, &mut len, REMAP_COMPONENTS_1B)
+        {
+            return None;
+        }
+        while rem_tail > 0 {
+            let chunk = rem_tail.min(MAX_CHUNK_BYTES);
+            let is_last = chunk == rem_tail;
+            let launch = if is_last { launch_last } else { launch_mid };
+            if !push_word(
+                out,
+                &mut len,
+                method_inc(SUBCH_CE, METHOD_OFFSET_OUT_UPPER, 2),
+            ) || !push_word(out, &mut len, ((cur >> 32) as u32) & 0x1_ffff)
+                || !push_word(out, &mut len, cur as u32)
+                || !push_word(
+                    out,
+                    &mut len,
+                    method_inc(SUBCH_CE, METHOD_LINE_LENGTH_IN, 1),
+                )
+                || !push_word(out, &mut len, chunk as u32)
+                || !push_word(out, &mut len, method_inc(SUBCH_CE, METHOD_LAUNCH_DMA, 1))
+                || !push_word(out, &mut len, launch)
+            {
+                return None;
+            }
+            cur = cur.wrapping_add(chunk);
+            rem_tail -= chunk;
+        }
+    }
+
+    if !push_semaphore_release(out, &mut len, sem_va, seq) {
+        return None;
+    }
+    Some((len, total))
 }
 
 /// Encodes a physical `LOCAL_FB` zero-fill (`uvm_hal_volta_ce_memset_8`, with 1-byte tail if needed)
@@ -327,6 +482,349 @@ pub fn encode_memcopy_push(
     Some((len, total))
 }
 
+/// Maximum number of tracked asynchronously-scrubbed VRAM extents.
+pub const ASYNC_SCRUB_CAPACITY: usize = 64;
+
+/// Wrap-safe monotonic sequence check: returns `true` iff hardware semaphore `done`
+/// has reached or passed `target` (valid for up to `2^31 - 1` in-flight submissions).
+#[inline]
+pub const fn scrub_seq_reached(done: u32, target: u32) -> bool {
+    (done.wrapping_sub(target) as i32) >= 0
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct AsyncScrubExtent {
+    pub base: u64,
+    pub len: u64,
+    /// Hardware 32-bit CE semaphore fence when `pending` is `true`; ignored when `false`.
+    pub seq: u32,
+    /// `true` while the CE scrub fence `seq` is still in flight; `false` once confirmed scrubbed.
+    pub pending: bool,
+}
+
+impl AsyncScrubExtent {
+    #[inline]
+    pub const fn pending_seq(&self) -> Option<u32> {
+        if self.pending {
+            Some(self.seq)
+        } else {
+            None
+        }
+    }
+}
+
+/// Outcome of [`AsyncScrubTracker::take_covering`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ScrubCoverage {
+    /// All bytes in the requested range are already confirmed scrubbed by hardware.
+    Completed,
+    /// Covered by one or more in-flight scrubs; caller must wait for this 32-bit fence.
+    Pending(u32),
+}
+
+/// Bounded, sorted, non-overlapping tracker of freed VRAM ranges queued for (or already
+/// completed by) the background Copy Engine scrubber.
+///
+/// Every entry `(base, len, seq, pending)` guarantees that `[base, base + len)` contains
+/// zeroed DRAM and cleared CBC metadata once `!pending` (confirmed completed) or once the
+/// CE semaphore reaches `seq`. Completed extents are retired out of pending fence
+/// comparisons via `retire_completed(done_seq)` so they can never outlive the 32-bit
+/// wrapping half-range window. All-zero storage (`vzalloc`/`kzalloc`) is a valid empty
+/// tracker, and [`Self::init_in_place`] resets an existing slot without stack temporaries.
+pub struct AsyncScrubTracker {
+    entries: [AsyncScrubExtent; ASYNC_SCRUB_CAPACITY],
+    len: usize,
+}
+
+impl AsyncScrubTracker {
+    const EMPTY_EXTENT: AsyncScrubExtent = AsyncScrubExtent {
+        base: 0,
+        len: 0,
+        seq: 0,
+        pending: false,
+    };
+
+    pub const fn new() -> Self {
+        Self {
+            entries: [Self::EMPTY_EXTENT; ASYNC_SCRUB_CAPACITY],
+            len: 0,
+        }
+    }
+
+    /// Initializes or resets an `AsyncScrubTracker` in place without materializing a large
+    /// stack temporary or calling `memset`.
+    #[inline(never)]
+    pub fn init_in_place(&mut self) {
+        let mut i = 0usize;
+        while i < ASYNC_SCRUB_CAPACITY {
+            self.entries[i] = core::hint::black_box(Self::EMPTY_EXTENT);
+            i += 1;
+        }
+        self.len = 0;
+    }
+
+    #[inline]
+    pub fn clear(&mut self) {
+        self.len = 0;
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    fn delete_at(&mut self, idx: usize) {
+        if idx >= self.len {
+            return;
+        }
+        let mut i = idx;
+        while i + 1 < self.len {
+            self.entries[i] = self.entries[i + 1];
+            i += 1;
+        }
+        self.len -= 1;
+    }
+
+    fn insert_at(&mut self, idx: usize, entry: AsyncScrubExtent) {
+        if self.len >= ASYNC_SCRUB_CAPACITY || idx > self.len {
+            return;
+        }
+        let mut i = self.len;
+        while i > idx {
+            self.entries[i] = self.entries[i - 1];
+            i -= 1;
+        }
+        self.entries[idx] = entry;
+        self.len += 1;
+    }
+
+    /// Marks every pending extent whose fence has been reached by `done_seq` as confirmed
+    /// completed (`pending = false`) and coalesces adjacent completed extents.
+    ///
+    /// Callers must invoke this (directly or via `insert` / `take_covering`) before more
+    /// than `2^31 - 1` fences elapse so completed extents never remain in wrapping comparisons.
+    #[inline(never)]
+    pub fn retire_completed(&mut self, done_seq: u32) {
+        let mut i = 0usize;
+        while i < self.len {
+            if self.entries[i].pending && scrub_seq_reached(done_seq, self.entries[i].seq) {
+                self.entries[i].pending = false;
+                self.entries[i].seq = 0;
+            }
+            if i > 0
+                && !self.entries[i - 1].pending
+                && !self.entries[i].pending
+                && self.entries[i - 1]
+                    .base
+                    .saturating_add(self.entries[i - 1].len)
+                    == self.entries[i].base
+            {
+                let add_len = self.entries[i].len;
+                self.entries[i - 1].len = self.entries[i - 1].len.saturating_add(add_len);
+                self.delete_at(i);
+            } else {
+                i += 1;
+            }
+        }
+    }
+
+    /// Removes `[base, base + len)` from all tracked intervals, splitting or trimming
+    /// partially overlapping entries.
+    #[inline(never)]
+    pub fn remove_range(&mut self, base: u64, len: u64) {
+        if len == 0 {
+            return;
+        }
+        let Some(end) = base.checked_add(len) else {
+            self.clear();
+            return;
+        };
+        let mut i = 0usize;
+        while i < self.len {
+            let e = self.entries[i];
+            let e_end = e.base.saturating_add(e.len);
+            if e_end <= base {
+                i += 1;
+                continue;
+            }
+            if e.base >= end {
+                break;
+            }
+            if e.base >= base && e_end <= end {
+                self.delete_at(i);
+            } else if e.base < base && e_end > end {
+                let left = AsyncScrubExtent {
+                    base: e.base,
+                    len: base - e.base,
+                    seq: e.seq,
+                    pending: e.pending,
+                };
+                let right = AsyncScrubExtent {
+                    base: end,
+                    len: e_end - end,
+                    seq: e.seq,
+                    pending: e.pending,
+                };
+                if self.len < ASYNC_SCRUB_CAPACITY {
+                    self.entries[i] = left;
+                    self.insert_at(i + 1, right);
+                    i += 2;
+                } else {
+                    // Preserve the larger leftover fragment when at capacity.
+                    self.entries[i] = if left.len >= right.len { left } else { right };
+                    i += 1;
+                }
+            } else if e.base < base {
+                self.entries[i].len = base - e.base;
+                i += 1;
+            } else {
+                self.entries[i].base = end;
+                self.entries[i].len = e_end - end;
+                i += 1;
+            }
+        }
+    }
+
+    /// Records that `[base, base + len)` is scrubbed once the CE semaphore reaches `seq`,
+    /// given the latest observed hardware semaphore value `done_seq`.
+    #[inline(never)]
+    pub fn insert(&mut self, base: u64, len: u64, seq: u32, done_seq: u32) {
+        self.retire_completed(done_seq);
+        if len == 0 || base.checked_add(len).is_none() {
+            return;
+        }
+        let pending = !scrub_seq_reached(done_seq, seq);
+        let stored_seq = if pending { seq } else { 0 };
+        self.remove_range(base, len);
+        let end = base + len;
+        let mut pos = 0usize;
+        while pos < self.len && self.entries[pos].base < base {
+            pos += 1;
+        }
+        let merge_left = pos > 0
+            && self.entries[pos - 1]
+                .base
+                .saturating_add(self.entries[pos - 1].len)
+                == base
+            && self.entries[pos - 1].pending == pending
+            && self.entries[pos - 1].seq == stored_seq;
+        let merge_right = pos < self.len
+            && end == self.entries[pos].base
+            && self.entries[pos].pending == pending
+            && self.entries[pos].seq == stored_seq;
+        if merge_left && merge_right {
+            let right_len = self.entries[pos].len;
+            self.entries[pos - 1].len = self.entries[pos - 1]
+                .len
+                .saturating_add(len)
+                .saturating_add(right_len);
+            self.delete_at(pos);
+            return;
+        }
+        if merge_left {
+            self.entries[pos - 1].len = self.entries[pos - 1].len.saturating_add(len);
+            return;
+        }
+        if merge_right {
+            self.entries[pos].base = base;
+            self.entries[pos].len = self.entries[pos].len.saturating_add(len);
+            return;
+        }
+        if self.len == ASYNC_SCRUB_CAPACITY {
+            let mut victim = 0usize;
+            let mut min_len = self.entries[0].len;
+            let mut i = 1usize;
+            while i < self.len {
+                if self.entries[i].len < min_len {
+                    min_len = self.entries[i].len;
+                    victim = i;
+                }
+                i += 1;
+            }
+            if len < min_len {
+                return;
+            }
+            self.delete_at(victim);
+            if victim < pos {
+                pos -= 1;
+            }
+        }
+        self.insert_at(
+            pos,
+            AsyncScrubExtent {
+                base,
+                len,
+                seq: stored_seq,
+                pending,
+            },
+        );
+    }
+
+    /// If `[base, base + len)` is completely covered by tracked scrubbed intervals,
+    /// retires any completed fences against `done_seq`, consumes `[base, base + len)`,
+    /// and returns either [`ScrubCoverage::Completed`] or the farthest-ahead pending fence.
+    #[inline(never)]
+    pub fn take_covering(&mut self, base: u64, len: u64, done_seq: u32) -> Option<ScrubCoverage> {
+        self.retire_completed(done_seq);
+        if len == 0 {
+            return None;
+        }
+        let end = base.checked_add(len)?;
+        let mut cur = base;
+        let mut max_pending: Option<u32> = None;
+        let mut i = 0usize;
+        while i < self.len {
+            let e = self.entries[i];
+            let e_end = e.base.saturating_add(e.len);
+            if e_end <= cur {
+                i += 1;
+                continue;
+            }
+            if e.base > cur {
+                return None;
+            }
+            if let Some(seq) = e.pending_seq() {
+                // Every remaining pending fence is strictly ahead of `done_seq`, so
+                // modular distance `seq.wrapping_sub(done_seq)` defines a total order.
+                max_pending = Some(match max_pending {
+                    None => seq,
+                    Some(m) => {
+                        if seq.wrapping_sub(done_seq) > m.wrapping_sub(done_seq) {
+                            seq
+                        } else {
+                            m
+                        }
+                    }
+                });
+            }
+            cur = e_end.min(end);
+            if cur == end {
+                break;
+            }
+            i += 1;
+        }
+        if cur != end {
+            return None;
+        }
+        self.remove_range(base, len);
+        Some(match max_pending {
+            None => ScrubCoverage::Completed,
+            Some(seq) => ScrubCoverage::Pending(seq),
+        })
+    }
+}
+
+impl Default for AsyncScrubTracker {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -440,5 +938,140 @@ mod tests {
         assert_eq!(buf[11], LAUNCH_DMA_PHYS_MEMCOPY_FLUSH);
         assert_eq!(buf[15], 42);
         assert_eq!(buf[17], LAUNCH_DMA_SEMAPHORE_RELEASE_SYS);
+    }
+
+    #[test]
+    fn ampere_virtual_memset_sets_disable_plc_and_virtual_dst() {
+        let mut buf = [0u32; MAX_PUSH_DWORDS];
+        let n_init = encode_init_push_class(0xc7b5, 0x0010_6000, 1, &mut buf).unwrap();
+        assert_eq!(n_init, 8);
+        assert_eq!(buf[1], 0xc7b5);
+        assert_eq!(
+            encode_gpfifo_entry_user(0x0010_2000, n_init as u32),
+            [0x0010_2000, 0x0000_2000]
+        );
+
+        let (n, covered) = encode_virtual_memset_zero_push(
+            0x2_0000_0000,
+            0x4000_0000, // 1 GiB -> 2 chunks of 512 MiB (16B remap)
+            0x0010_6000,
+            9,
+            true,
+            &mut buf,
+        )
+        .unwrap();
+        assert_eq!(covered, 0x4000_0000);
+        assert_eq!(n, 24);
+        // No SET_DST_PHYS_MODE; starts directly with SET_REMAP_CONST_A/B/COMPONENTS:
+        assert_eq!(buf[0], method_inc(SUBCH_CE, METHOD_SET_REMAP_CONST_A, 3));
+        assert_eq!(buf[3], REMAP_COMPONENTS_16B);
+        // First chunk (512 MiB): DST_TYPE_VIRTUAL (bit 13 = 0) + DISABLE_PLC (bit 26 = 1), no flush
+        assert_eq!(buf[10], LAUNCH_DMA_VIRT_MEMSET | LAUNCH_DMA_DISABLE_PLC);
+        assert_eq!(buf[10] & LAUNCH_DMA_DST_PHYSICAL, 0);
+        assert_ne!(buf[10] & LAUNCH_DMA_DISABLE_PLC, 0);
+        // Second chunk (512 MiB): DST_TYPE_VIRTUAL + DISABLE_PLC + SYS flush
+        assert_eq!(
+            buf[17],
+            LAUNCH_DMA_VIRT_MEMSET_FLUSH | LAUNCH_DMA_DISABLE_PLC
+        );
+        // Trailing semaphore release payload == 9
+        assert_eq!(buf[21], 9);
+        assert_eq!(buf[23], LAUNCH_DMA_SEMAPHORE_RELEASE_SYS);
+
+        // Exact 49-bit boundary end is valid.
+        let exact_va = (1u64 << 49) - 0x2000_0000;
+        assert!(encode_virtual_memset_zero_push(
+            exact_va,
+            0x2000_0000,
+            0x10_6000,
+            10,
+            true,
+            &mut buf
+        )
+        .is_some());
+        // Crossing 2^49 or overflowing u64 must return None before writing any words.
+        let mut untouched = [0xdead_beefu32; MAX_PUSH_DWORDS];
+        assert_eq!(
+            encode_virtual_memset_zero_push(
+                exact_va,
+                0x2000_0010,
+                0x10_6000,
+                11,
+                true,
+                &mut untouched,
+            ),
+            None
+        );
+        assert!(untouched.iter().all(|&w| w == 0xdead_beef));
+        assert_eq!(
+            encode_virtual_memset_zero_push(u64::MAX - 8, 16, 0x10_6000, 12, true, &mut untouched),
+            None
+        );
+        assert!(untouched.iter().all(|&w| w == 0xdead_beef));
+    }
+
+    #[test]
+    fn async_scrub_tracker_covers_splits_coalesces_and_wraps() {
+        let mut t = AsyncScrubTracker::new();
+        t.insert(0x0010_0000, 0x1000, 1, 0);
+        t.init_in_place();
+        assert!(t.is_empty());
+
+        t.insert(0x1000_0000, 0x0ac0_0000, 10, 0);
+        t.insert(0x1ac0_0000, 0x0540_0000, 11, 0);
+        // Combined range covered across two entries -> returns max pending seq (11).
+        assert_eq!(
+            t.take_covering(0x1000_0000, 0x1000_0000, 0),
+            Some(ScrubCoverage::Pending(11))
+        );
+        assert!(t.is_empty());
+
+        // Partial sub-range consumes middle and preserves both sides.
+        t.insert(0x2000_0000, 0x0040_0000, 20, 0);
+        assert_eq!(
+            t.take_covering(0x2010_0000, 0x0010_0000, 0),
+            Some(ScrubCoverage::Pending(20))
+        );
+        assert_eq!(t.len(), 2);
+        // Gap in the middle must fail coverage.
+        assert_eq!(t.take_covering(0x2000_0000, 0x0040_0000, 0), None);
+        assert_eq!(
+            t.take_covering(0x2000_0000, 0x0010_0000, 20),
+            Some(ScrubCoverage::Completed)
+        );
+        assert_eq!(
+            t.take_covering(0x2020_0000, 0x0020_0000, 20),
+            Some(ScrubCoverage::Completed)
+        );
+        assert!(t.is_empty());
+
+        // Same-seq adjacent ranges coalesce.
+        t.insert(0x3000_0000, 0x10_0000, 30, 0);
+        t.insert(0x3010_0000, 0x10_0000, 30, 0);
+        assert_eq!(t.len(), 1);
+        assert_eq!(
+            t.take_covering(0x3000_0000, 0x20_0000, 0),
+            Some(ScrubCoverage::Pending(30))
+        );
+
+        // Completed extent from seq=0 must be retired and never beat a live pending
+        // fence at 0x8000_0000 when done=0x7fff_ffff.
+        t.insert(0x4000_0000, 0x10_0000, 0, u32::MAX);
+        t.insert(0x4010_0000, 0x10_0000, 0x8000_0000, 0x7fff_ffff);
+        assert_eq!(
+            t.take_covering(0x4000_0000, 0x20_0000, 0x7fff_ffff),
+            Some(ScrubCoverage::Pending(0x8000_0000))
+        );
+        t.insert(0x5000_0000, 0x10_0000, 0, u32::MAX);
+        t.insert(0x5010_0000, 0x10_0000, 0x8000_0000, 0x7fff_ffff);
+        assert_eq!(
+            t.take_covering(0x5000_0000, 0x20_0000, 0x8000_0000),
+            Some(ScrubCoverage::Completed)
+        );
+
+        // Wrap-safe sequence comparison across u32::MAX -> 0.
+        assert!(scrub_seq_reached(0, u32::MAX));
+        assert!(scrub_seq_reached(5, u32::MAX - 2));
+        assert!(!scrub_seq_reached(u32::MAX - 2, 5));
     }
 }
