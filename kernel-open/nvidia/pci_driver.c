@@ -171,22 +171,29 @@ static int nv_rs_pm_do_suspend(struct device *dev, u32 action)
         return 0;
     }
 
-    /* Notify modeset first (nv.c:4527), then quiesce runtime engines/channels. */
-    nv_rs_modeset_notify_suspend(gpu_id);
-    lost = nv_rs_gpu_pm_verify_alive(gpu) != 0;
-    nv_rs_rmapi_revoke_runtime_userd(gpu_id, lost);
-    if (!lost)
-        /* Wait for worker retirement before disabling PCI / entering D3hot:
-         * modeset suspend and USERD VMA revocation have already occurred, so
-         * entering D3hot with a live worker is unsafe and mid-teardown cannot
-         * be rolled back without first retiring the worker. */
-        nv_rs_gpu_owner_runtime_stop(owner);
-    else
-        dev_warn(dev, "GPU appears lost during PM suspend; skipping engine teardown\n");
+    if (pci_is_enabled(pdev)) {
+        /* Notify modeset first (nv.c:4527), then quiesce runtime engines/channels. */
+        nv_rs_modeset_notify_suspend(gpu_id);
+        lost = nv_rs_gpu_pm_verify_alive(gpu) != 0;
+        nv_rs_rmapi_revoke_runtime_userd(gpu_id, lost);
+        if (!lost)
+            /* Wait for worker retirement before disabling PCI / entering D3hot:
+             * modeset suspend and USERD VMA revocation have already occurred, so
+             * entering D3hot with a live worker is unsafe and mid-teardown cannot
+             * be rolled back without first retiring the worker. */
+            nv_rs_gpu_owner_runtime_stop(owner);
+        else
+            dev_warn(dev, "GPU appears lost during PM suspend; skipping engine teardown\n");
 
-    pci_save_state(pdev);
-    pci_disable_device(pdev);
-    pci_set_power_state(pdev, PCI_D3hot);
+        pci_save_state(pdev);
+        pci_disable_device(pdev);
+        pci_set_power_state(pdev, PCI_D3hot);
+    } else {
+        /* Device is already disabled (e.g., suspend arriving after a failed resume);
+         * preserve the previously saved PCI config space and avoid double-disabling. */
+        pci_clear_master(pdev);
+        pci_set_power_state(pdev, PCI_D3hot);
+    }
     return 0;
 }
 
@@ -208,14 +215,16 @@ static int nv_rs_pm_do_resume(struct device *dev)
     if (decision == 0)
         return 0;
 
-    pci_set_power_state(pdev, PCI_D0);
-    pci_restore_state(pdev);
-    error = pci_enable_device_mem(pdev);
-    if (error) {
-        dev_err(dev, "pci_enable_device_mem failed on PM resume (%d)\n", error);
-        pci_clear_master(pdev);
-        /* Retain suspended PM state so a subsequent resume retry reruns PCI restore. */
-        return -EIO;
+    if (!pci_is_enabled(pdev)) {
+        pci_set_power_state(pdev, PCI_D0);
+        pci_restore_state(pdev);
+        error = pci_enable_device_mem(pdev);
+        if (error) {
+            dev_err(dev, "pci_enable_device_mem failed on PM resume (%d)\n", error);
+            pci_clear_master(pdev);
+            /* Retain pending-resume PM state so a subsequent resume retry reruns PCI restore. */
+            return -EIO;
+        }
     }
     /* Keep Bus Master disabled before liveness verification (and permanently
      * for read-only telemetry-only Fermi owners). */
@@ -225,7 +234,8 @@ static int nv_rs_pm_do_resume(struct device *dev)
     if (error) {
         dev_err(dev, "GPU BAR0 PMC_BOOT_0 verification failed on PM resume (%d)\n", error);
         pci_clear_master(pdev);
-        pci_disable_device(pdev);
+        if (pci_is_enabled(pdev) && !nv_rs_gpu_owner_runtime_active(owner))
+            pci_disable_device(pdev);
         return -EIO;
     }
     if (!nv_rs_gpu_is_telemetry_only(gpu))
@@ -251,7 +261,11 @@ static int nv_rs_pm_do_resume(struct device *dev)
             dev_err(dev, "runtime engine bring-up failed on PM resume (%d)\n", error);
             nv_rs_rmapi_revoke_runtime_userd(gpu_id, false);
             pci_clear_master(pdev);
-            pci_disable_device(pdev);
+            /* Keep Bus Master cleared for DMA containment, but do not disable the PCI
+             * device while an unretired runtime worker may still need BAR0 access during
+             * teardown (e.g., Pascal memory-controller baseline restore). */
+            if (pci_is_enabled(pdev) && !nv_rs_gpu_owner_runtime_active(owner))
+                pci_disable_device(pdev);
             return -EIO;
         }
     }
@@ -346,17 +360,20 @@ static int nv_rs_pmops_runtime_resume(struct device *dev)
     if (decision < 0)
         return -EIO;
     if (decision == 1) {
-        pci_set_power_state(pdev, PCI_D0);
-        pci_restore_state(pdev);
-        error = pci_enable_device_mem(pdev);
-        if (error) {
-            pci_clear_master(pdev);
-            return -EIO;
+        if (!pci_is_enabled(pdev)) {
+            pci_set_power_state(pdev, PCI_D0);
+            pci_restore_state(pdev);
+            error = pci_enable_device_mem(pdev);
+            if (error) {
+                pci_clear_master(pdev);
+                return -EIO;
+            }
         }
         pci_clear_master(pdev);
         if (nv_rs_gpu_pm_verify_alive(gpu)) {
             pci_clear_master(pdev);
-            pci_disable_device(pdev);
+            if (pci_is_enabled(pdev) && !nv_rs_gpu_owner_runtime_active(owner))
+                pci_disable_device(pdev);
             return -EIO;
         }
         if (!nv_rs_gpu_is_telemetry_only(gpu))
@@ -377,7 +394,8 @@ static int nv_rs_pmops_runtime_resume(struct device *dev)
             }
             if (error) {
                 pci_clear_master(pdev);
-                pci_disable_device(pdev);
+                if (pci_is_enabled(pdev) && !nv_rs_gpu_owner_runtime_active(owner))
+                    pci_disable_device(pdev);
                 return -EIO;
             }
         }

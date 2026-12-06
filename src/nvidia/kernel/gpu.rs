@@ -120,6 +120,10 @@ pub const PM_FLAG_SUSPENDED: u32 = 1 << 0;
 pub const PM_FLAG_HIBERNATED: u32 = 1 << 1;
 pub const PM_FLAG_RUNTIME_SUSPENDED: u32 = 1 << 2;
 pub const PM_FLAG_RUNTIME_ENGINES_SAVED: u32 = 1 << 3;
+/// System resume started (and may have failed before `finish_resume()`): direct
+/// resume retries still restore hardware, while a subsequent suspend does not
+/// treat this state as an active nested suspension or increment `suspend_count`.
+pub const PM_FLAG_RESUME_PENDING: u32 = 1 << 4;
 
 /// Resume output flag bits returned to the Linux PCI PM adapter.
 pub const PM_RESUME_FLAG_FROM_HIBERNATE: u32 = 1 << 0;
@@ -200,7 +204,7 @@ impl PmState {
     }
 
     pub fn is_suspended(&self) -> bool {
-        self.flags() & PM_FLAG_SUSPENDED != 0
+        self.flags() & (PM_FLAG_SUSPENDED | PM_FLAG_RESUME_PENDING) != 0
     }
 
     pub fn is_runtime_suspended(&self) -> bool {
@@ -254,16 +258,22 @@ impl PmState {
     /// Mirrors 580.178.04 `nvidia_resume` (`nv.c:4575-4594`) and `_nv000816rm`.
     pub fn begin_resume(&self) -> ResumeDecision {
         let cur = self.flags.load(Ordering::Acquire);
-        if cur & PM_FLAG_SUSPENDED == 0 {
+        if cur & (PM_FLAG_SUSPENDED | PM_FLAG_RESUME_PENDING) == 0 {
             return ResumeDecision::AlreadyRunning;
         }
-        if self
-            .suspend_count
-            .try_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1))
-            .is_ok()
+        if cur & PM_FLAG_SUSPENDED != 0
+            && self
+                .suspend_count
+                .try_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1))
+                .is_ok()
         {
             return ResumeDecision::NestedRemaining;
         }
+        // Clear PM_FLAG_SUSPENDED and record PM_FLAG_RESUME_PENDING until `finish_resume()`:
+        // direct resume retries still rerun restore, while a later suspend is not counted as
+        // an active nested suspension.
+        let next = (cur & !PM_FLAG_SUSPENDED) | PM_FLAG_RESUME_PENDING;
+        self.flags.store(next, Ordering::Release);
         ResumeDecision::Perform {
             from_hibernate: cur & PM_FLAG_HIBERNATED != 0,
             restart_runtime: cur & PM_FLAG_RUNTIME_ENGINES_SAVED != 0,
@@ -283,7 +293,7 @@ impl PmState {
         runtime_was_active: bool,
     ) -> Result<RuntimeSuspendDecision, i32> {
         let cur = self.flags.load(Ordering::Acquire);
-        if cur & (PM_FLAG_SUSPENDED | PM_FLAG_RUNTIME_SUSPENDED) != 0 {
+        if cur & (PM_FLAG_SUSPENDED | PM_FLAG_RUNTIME_SUSPENDED | PM_FLAG_RESUME_PENDING) != 0 {
             return Ok(RuntimeSuspendDecision::Noop);
         }
         if active_refs > 1 {
@@ -302,7 +312,9 @@ impl PmState {
     /// resume attempt remains retryable instead of stranding the PCI device.
     pub fn begin_runtime_resume(&self) -> RuntimeResumeDecision {
         let cur = self.flags.load(Ordering::Acquire);
-        if cur & PM_FLAG_SUSPENDED != 0 || cur & PM_FLAG_RUNTIME_SUSPENDED == 0 {
+        if cur & (PM_FLAG_SUSPENDED | PM_FLAG_RESUME_PENDING) != 0
+            || cur & PM_FLAG_RUNTIME_SUSPENDED == 0
+        {
             return RuntimeResumeDecision::Noop;
         }
         let restart_runtime = cur & PM_FLAG_RUNTIME_ENGINES_SAVED != 0;
@@ -1896,6 +1908,56 @@ mod pm_tests {
             assert!(!pm.is_suspended());
             assert_eq!(pm.transitions(), cycle);
         }
+    }
+
+    #[test]
+    fn failed_resume_retries_directly_and_does_not_nest_next_suspend() {
+        let pm = PmState::new();
+        assert_eq!(
+            pm.begin_suspend(PmAction::Standby, true),
+            Ok(SuspendDecision::Perform)
+        );
+        // First resume begins but fails before `finish_resume()`.
+        assert_eq!(
+            pm.begin_resume(),
+            ResumeDecision::Perform {
+                from_hibernate: false,
+                restart_runtime: true,
+            }
+        );
+        assert!(pm.is_suspended());
+        assert_eq!(pm.suspend_count(), 0);
+        // Direct resume retry still performs full hardware restore.
+        assert_eq!(
+            pm.begin_resume(),
+            ResumeDecision::Perform {
+                from_hibernate: false,
+                restart_runtime: true,
+            }
+        );
+        // Runtime PM stays blocked while system resume is pending.
+        assert_eq!(
+            pm.runtime_suspend(1, false),
+            Ok(RuntimeSuspendDecision::Noop)
+        );
+        assert_eq!(pm.begin_runtime_resume(), RuntimeResumeDecision::Noop);
+        // A later system suspend does NOT treat the failed resume as nested suspension.
+        assert_eq!(
+            pm.begin_suspend(PmAction::Standby, false),
+            Ok(SuspendDecision::Perform)
+        );
+        assert_eq!(pm.suspend_count(), 0);
+        // The matching resume restores hardware rather than returning NestedRemaining.
+        assert_eq!(
+            pm.begin_resume(),
+            ResumeDecision::Perform {
+                from_hibernate: false,
+                restart_runtime: true,
+            }
+        );
+        pm.finish_resume();
+        assert!(!pm.is_suspended());
+        assert_eq!(pm.transitions(), 1);
     }
 
     #[test]
