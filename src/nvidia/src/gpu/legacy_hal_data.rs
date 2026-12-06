@@ -239,7 +239,7 @@ pub const MAXWELL_PASCAL_PROFILES: [chip::ChipProfile; 11] = [
         gr_class: 0xb097,
         compute_class: 0xb0c0,
         copy_class: 0xb0b5,
-        gpfifo_class: 0xb06f,
+        gpfifo_class: 0xa16f,
     },
     // GM108 (Maxwell 1): HAL index 0x19 (25)
     chip::ChipProfile {
@@ -260,7 +260,7 @@ pub const MAXWELL_PASCAL_PROFILES: [chip::ChipProfile; 11] = [
         gr_class: 0xb097,
         compute_class: 0xb0c0,
         copy_class: 0xb0b5,
-        gpfifo_class: 0xb06f,
+        gpfifo_class: 0xa16f,
     },
     // GM200 (Maxwell 2): HAL index 0x1a (26)
     chip::ChipProfile {

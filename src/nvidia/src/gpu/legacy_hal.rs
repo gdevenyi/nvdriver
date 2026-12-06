@@ -731,6 +731,87 @@ pub mod mmu_v1 {
             },
         ]
     }
+
+    /// One 2 MiB Maxwell MMU v1 BAR1 page-table span backed by owned VRAM.
+    ///
+    /// Layout at `table`:
+    /// - `+0x0000` (4 KiB): root PDE table; PDE 0 points to `+0x1000` with `PdeSize::Eighth`.
+    /// - `+0x1000` (32 KiB): small 4 KiB PTE table (4096 slots; covers `[0, 16 MiB)` at 128 KiB
+    ///   big-page mode and `[0, 8 MiB)` at 64 KiB big-page mode).
+    ///
+    /// Because `VA = 0x20_0000` (2 MiB) and `bytes <= 0x20_0000` (4 MiB end < 8 MiB),
+    /// `PDE` index is always `0` and small PTE indices `[512..512 + pages)` stay in bounds for
+    /// both 64 KiB and 128 KiB hardware big-page settings.
+    pub struct Bar1VramSpan {
+        table: u64,
+        data: u64,
+        pages: u16,
+    }
+
+    impl Bar1VramSpan {
+        pub const PAGE: u64 = 0x1000;
+        pub const VA: u64 = 0x20_0000;
+        /// 1 page root PDE + 8 pages (32 KiB) `PdeSize::Eighth` small PT.
+        pub const TABLE_BYTES: u64 = 9 * Self::PAGE;
+
+        pub fn new(table: u64, data: u64, bytes: u64) -> Option<Self> {
+            if table == 0
+                || data == 0
+                || bytes == 0
+                || bytes > Self::VA
+                || (table | data | bytes) & (Self::PAGE - 1) != 0
+            {
+                return None;
+            }
+            let table_end = table.checked_add(Self::TABLE_BYTES)?;
+            let data_end = data.checked_add(bytes)?;
+            if table_end > 1 << 37 || data_end > 1 << 37 || (table < data_end && data < table_end) {
+                return None;
+            }
+            Some(Self {
+                table,
+                data,
+                pages: (bytes / Self::PAGE) as u16,
+            })
+        }
+
+        pub fn pde0(&self) -> (u64, u64) {
+            let pde = encode_pde_multi(PdeMultiParams {
+                aperture_big: PdeAperture::Invalid,
+                size: PdeSize::Eighth,
+                addr_big: 0,
+                vol_big: false,
+                aperture_small: PdeAperture::VideoMemory,
+                vol_small: false,
+                addr_small: self.table + Self::PAGE,
+            });
+            (0, pde)
+        }
+
+        pub fn pte(&self, index: u16) -> Option<(u64, u64)> {
+            if index >= self.pages {
+                return None;
+            }
+            let page = u64::from(index);
+            let small_slot = (Self::VA / Self::PAGE) + page;
+            let word = encode_pte(PteParams {
+                valid: true,
+                privilege: false,
+                read_only: false,
+                encrypted: false,
+                phys_addr: self.data + page * Self::PAGE,
+                peer_id: 0,
+                volatile: false,
+                aperture: PteAperture::VideoMemory,
+                lock: false,
+                kind: NV_MMU_PTE_KIND_PITCH,
+                comptagline: 0,
+                read_disable: false,
+                write_disable: false,
+            });
+            Some((Self::PAGE + small_slot * 8, word))
+        }
+    }
 }
 
 /// Pascal MMU v2 (`GP100`–`GP108`) 5-level 49-bit VA page table formats, walker,
@@ -1684,7 +1765,8 @@ pub mod fifo {
     pub const NV_PCCSR_CHANNEL_BASE: u32 = 0x0080_0004;
     pub const NV_PCCSR_CHANNEL_STRIDE: u32 = 8;
     pub const NV_PCCSR_CHANNEL_INST_BIND: u32 = 0x8000_0000;
-    pub const NV_PCCSR_CHANNEL_ENABLE_SET: u32 = 0x0000_0100;
+    /// Exact `_nv040207rm` (`fifoChannelEnable_GM107`): bit 10 (`0x400`) sets `ENABLE_SET`.
+    pub const NV_PCCSR_CHANNEL_ENABLE_SET: u32 = 0x0000_0400;
     pub const NV_PCCSR_CHANNEL_ENABLE_CLR: u32 = 0x0000_0800;
 
     pub const NV_PPBDMA_BASE: u32 = 0x0004_0000;
@@ -1752,27 +1834,32 @@ pub mod fifo {
         (fields == 0).then_some(copy)
     }
 
-    /// Encode an 8-byte Maxwell/Pascal channel runlist entry (`NV_RAMRL_ENTRY` type=CHID).
-    pub const fn encode_runlist_channel_v1(chid: u32) -> [u32; 2] {
-        [chid & 0x0fff, 0]
+    /// Exact `_nv055350rm` (`fifoRunlistWriteChannel_GM107`): 8-byte Maxwell channel runlist entry.
+    /// - word0: bits `11:0` = `chid`
+    /// - word1: bits `27:0` = `inst_phys >> 12`, bits `29:28` = `target` (`0=VID`, `2=SYS_COH`, `3=SYS_NCOH`)
+    pub const fn encode_runlist_channel_v1(chid: u32, inst_phys: u64, target: u32) -> [u32; 2] {
+        let w0 = chid & 0x0fff;
+        let w1 = (((inst_phys >> 12) as u32) & 0x0fff_ffff) | ((target & 0x3) << 28);
+        [w0, w1]
     }
 
-    /// Encode an 8-byte Maxwell/Pascal TSG header runlist entry (`NV_RAMRL_ENTRY` type=TSG).
-    /// - word0: bit 0 = 1 (`TYPE_TSG`), bits `15:8` = timeslice (`scale << 4 | timeout`),
-    ///   bits `23:16` = `tsg_length`
-    /// - word1: bits `11:0` = `tsg_id`
+    /// Exact `_nv055353rm` (`fifoRunlistWriteChannelGroup_GK110`): 8-byte Maxwell/Pascal TSG header.
+    /// - word0: bits `11:0` = `tsg_id`, bit `13` = `1` (`TYPE_TSG`),
+    ///   bits `17:14` = `timeslice_scale`, bits `25:18` = `timeslice_timeout`,
+    ///   bits `31:26` = `tsg_length`
+    /// - word1: `0`
     pub const fn encode_runlist_tsg_v1(
         tsg_id: u32,
         tsg_length: u8,
         timeslice_scale: u8,
         timeslice_timeout: u8,
     ) -> [u32; 2] {
-        let w0 = 1u32
-            | (((timeslice_timeout as u32) & 0xf) << 8)
-            | (((timeslice_scale as u32) & 0xf) << 12)
-            | ((tsg_length as u32) << 16);
-        let w1 = tsg_id & 0x0fff;
-        [w0, w1]
+        let w0 = (tsg_id & 0x0fff)
+            | (1u32 << 13)
+            | (((timeslice_scale as u32) & 0xf) << 14)
+            | (((timeslice_timeout as u32) & 0xff) << 18)
+            | (((tsg_length as u32) & 0x3f) << 26);
+        [w0, 0]
     }
 
     /// Pascal TSG identifier, timeslice and member count share word zero.
@@ -2458,8 +2545,15 @@ mod tests {
         assert_eq!(fifo::runlist_entry_size(chip::ChipId::Gm107), 8);
         assert_eq!(fifo::runlist_entry_size(chip::ChipId::Gp100), 8);
         assert_eq!(fifo::runlist_entry_size(chip::ChipId::Gp108), 8);
-        assert_eq!(fifo::encode_runlist_channel_v1(0x42), [0x42, 0]);
-        assert_eq!(fifo::encode_runlist_tsg_v1(7, 4, 3, 8), [0x0004_3801, 7]);
+        assert_eq!(
+            fifo::encode_runlist_channel_v1(0x42, 0x0000_0000_3fc0_0000, 0),
+            [0x42, 0x0003_fc00]
+        );
+        assert_eq!(
+            fifo::encode_runlist_channel_v1(0x7, 0x0000_0003_3fc0_0000, 2),
+            [0x7, 0x2033_fc00]
+        );
+        assert_eq!(fifo::encode_runlist_tsg_v1(7, 8, 4, 0x80), [0x2201_2007, 0]);
         assert_eq!(
             fifo::encode_pascal_runlist_tsg(7, 8, 4, 0x80),
             Some([0x2201_2007, 0])
@@ -2496,7 +2590,7 @@ mod tests {
             fifo::ccsr_enable_mmio(5, 0),
             MmioOp::Write32 {
                 reg: 0x80002c,
-                val: 0x100
+                val: 0x400
             }
         );
         assert_eq!(
@@ -2646,5 +2740,40 @@ mod tests {
         assert_eq!(VideoEngine::Nvdec0.class_id_for_arch(0x130), 0xc1b0);
         assert_eq!(VideoEngine::Nvdec0.class_id_for_arch(0x132), 0xc2b0);
         assert_eq!(VideoEngine::Nvdec0.base_for_arch(0x172), 0x0084_8000);
+    }
+
+    #[test]
+    fn maxwell_mmu_v1_bar1_vram_span_encodes_pde0_and_4k_ptes() {
+        use mmu_v1::Bar1VramSpan as Span;
+
+        // Rejects misaligned, zero, oversized, and overlapping spans.
+        assert!(Span::new(0, 0x10_0000, 0x1000).is_none());
+        assert!(Span::new(0x10_0000, 0, 0x1000).is_none());
+        assert!(Span::new(0x10_0000, 0x20_0000, 0).is_none());
+        assert!(Span::new(0x10_0000, 0x20_0000, Span::VA + Span::PAGE).is_none());
+        assert!(Span::new(0x10_0001, 0x20_0000, 0x1000).is_none());
+        assert!(Span::new(0x10_0000, 0x10_8000, 0x1000).is_none());
+
+        let span = Span::new(0x3f00_0000, 0x3f10_0000, 0x10_0000).unwrap();
+        let (pde_off, pde_raw) = span.pde0();
+        assert_eq!(pde_off, 0);
+        let pde = mmu_v1::decode_pde_multi(pde_raw);
+        assert_eq!(pde.aperture_big, mmu_v1::PdeAperture::Invalid);
+        assert_eq!(pde.size, mmu_v1::PdeSize::Eighth);
+        assert_eq!(pde.aperture_small, mmu_v1::PdeAperture::VideoMemory);
+        assert_eq!(pde.addr_small, 0x3f00_1000);
+
+        // First page at VA 0x20_0000 -> small PT slot 512, byte offset 0x1000 + 512 * 8 = 0x2000.
+        let (pte0_off, pte0_raw) = span.pte(0).unwrap();
+        assert_eq!(pte0_off, 0x2000);
+        let pte0 = mmu_v1::decode_pte(pte0_raw);
+        assert!(pte0.valid);
+        assert_eq!(pte0.aperture, mmu_v1::PteAperture::VideoMemory);
+        assert_eq!(pte0.phys_addr, 0x3f10_0000);
+
+        let (pte_last_off, pte_last_raw) = span.pte(255).unwrap();
+        assert_eq!(pte_last_off, 0x2000 + 255 * 8);
+        assert_eq!(mmu_v1::decode_pte(pte_last_raw).phys_addr, 0x3f1f_f000);
+        assert!(span.pte(256).is_none());
     }
 }

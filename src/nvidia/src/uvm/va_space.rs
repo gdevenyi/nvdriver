@@ -139,22 +139,27 @@ impl GpuProperties {
         }
     }
 
-    /// Returns the streaming DMA address limit in bits (`40` for `GV11B`, `47` otherwise).
+    /// Returns the streaming DMA address limit in bits (`40` for Maxwell MMU v1 and `GV11B`,
+    /// `47` otherwise).
     pub const fn dma_bits_for_arch(arch: u32) -> u8 {
         match arch {
-            0x150 => 40,
+            0x110 | 0x120 | 0x150 => 40,
             _ => 47,
         }
     }
 
     /// Architecture-aware UVM parent-GPU properties (`uvm_maxwell.c`, `uvm_pascal.c`,
     /// `uvm_volta.c`): Pascal (`0x130`) supports replayable faults without scoped atomics,
-    /// Maxwell (`0x110`/`0x120`) supports neither, and Volta+ (`0x140` GV100, `0x150`
-    /// GV11B Xavier, or unknown `0`) supports both.
+    /// Maxwell (`0x110`/`0x120`) uses 40-bit MMU v1 page tables without replayable faults or
+    /// scoped atomics, and Volta+ (`0x140` GV100, `0x150` GV11B Xavier, or unknown `0`)
+    /// supports both.
     pub const fn for_arch(id: u8, uuid: [u8; 16], arch: u32) -> Self {
         let mut props = Self::volta(id, uuid);
         match arch {
             0x110 | 0x120 => {
+                props.va_bits = 40;
+                props.max_channel_va = 1 << 40;
+                props.page_sizes = 0x1000 | 0x1_0000 | 0x2_0000;
                 props.scoped_atomics_supported = false;
                 props.replayable_faults_supported = false;
             }

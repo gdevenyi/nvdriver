@@ -378,6 +378,15 @@ pub(crate) fn pascal_userd_bar1_active(gpu_id: u32) -> bool {
 }
 
 #[cfg(not(nv_rs_edu_guest))]
+pub(crate) fn maxwell_mmu_v1_big_page_shift(gpu_id: u32) -> u8 {
+    unsafe {
+        (&*ptr::addr_of!(LIVE_ENGINES))
+            .by_gpu(gpu_id)
+            .map_or(0, |engine| engine.maxwell_big_page_shift)
+    }
+}
+
+#[cfg(not(nv_rs_edu_guest))]
 pub(crate) fn pascal_userd_offset(
     gpu_id: u32,
     address: u64,
@@ -4095,7 +4104,8 @@ pub unsafe extern "C" fn nv_rs_rmapi_execute(
                     }
                 } else if matches!(
                     class,
-                    0xb06f
+                    0xa16f
+                        | 0xb06f
                         | 0xc06f
                         | 0xc36f
                         | 0xc46f

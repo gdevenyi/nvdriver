@@ -5693,6 +5693,95 @@ fn gv11b_sysmem_userd_orphan_retained_while_retire_pending_and_released_on_recov
     assert_eq!(world.os.freed.iter().filter(|&&t| t == 1).count(), 1);
 }
 
+#[test]
+fn maxwell_pdb_v1_and_ramfc_words_match_580_rea() {
+    use crate::fifo::RamfcParameters;
+    use crate::rmapi::channel::PageDir;
+    use crate::rmapi::channel_image::{ramfc_words_maxwell, Op, PdbWords, RAMFC_IMAGE_BYTES};
+
+    // `_nv040835rm`: MMU v1 PDB leaves bit 10/11 clear (unlike v2 NEW_FORMAT), sets sysmem
+    // coherent aperture (2) and VOL (bit 2) when in system memory.
+    let vid_dir = PageDir {
+        address: 0x0000_0000_3f80_0000,
+        entries: 0,
+        sysmem: false,
+    };
+    let vid_pdb = PdbWords::new_v1(&vid_dir, false);
+    assert_eq!(vid_pdb.lo, 0x3f80_0000);
+    assert_eq!(vid_pdb.hi, 0);
+
+    let sys_dir = PageDir {
+        address: 0x0000_0001_2345_6000,
+        entries: 0,
+        sysmem: true,
+    };
+    let sys_pdb = PdbWords::new_v1(&sys_dir, true);
+    assert_eq!(sys_pdb.lo, 0x2345_6006 | (1 << 11));
+    assert_eq!(sys_pdb.hi, 1);
+
+    // `_nv028300rm`: writes 12 RAMFC words including `0x9c = 0x100` (FEATURE_ENABLE),
+    // and never writes Volta/Pascal-only `0xac`, `0xf4`, `0xfc`, `0x218`, `0x220`.
+    let mut mem = [0u8; RAMFC_IMAGE_BYTES];
+    for &(off, val) in &[
+        (0x48usize, 0x1111_0000u32),
+        (0x4c, 0x0004_0001),
+        (0x10, 0x0000_face),
+        (0x84, 0x2040_0000),
+        (0x94, 0x3000_0001),
+        (0x30, 0x7fff_f902),
+        (0xf8, 0x1000_3080),
+        (0xe8, 5),
+        (0xe4, 0),
+    ] {
+        mem[off..off + 4].copy_from_slice(&val.to_le_bytes());
+    }
+    let params = RamfcParameters {
+        gpfifo_va: 0x1_1111_0000,
+        gpfifo_entries: 16,
+        channel_id: 5,
+        veid: 0,
+        device_mask: 0,
+        default_device: 0,
+        acquire_timeout_ms: 0,
+        acquire_timeout_enabled: false,
+        privileged: false,
+        flag_3f9: false,
+        engine_mode_84c: None,
+        method_buffer: None,
+    };
+    let mut writes = Vec::new();
+    let rc = ramfc_words_maxwell(&mem, &params, &mut |op| {
+        if let Op::Write(slice) = op {
+            writes.extend_from_slice(slice);
+        }
+        status::OK
+    });
+    assert_eq!(rc, status::OK);
+    assert!(writes.contains(&(0x9c, 0x100)));
+    assert!(writes.contains(&(0x10, 0x0000_face)));
+    assert!(writes.contains(&(0x48, 0x1111_0000)));
+    for forbidden in [0xac, 0xf4, 0xfc, 0x218, 0x220, 0x224] {
+        assert!(!writes.iter().any(|&(off, _)| off == forbidden));
+    }
+
+    assert!(channel::is_maxwell_channel_class(
+        channel::CLASS_CHANNEL_KEPLER_B
+    ));
+    assert!(channel::is_maxwell_channel_class(
+        channel::CLASS_CHANNEL_MAXWELL
+    ));
+    assert!(!channel::is_maxwell_channel_class(
+        channel::CLASS_CHANNEL_PASCAL
+    ));
+    assert!(channel::is_legacy_8b_channel_class(
+        channel::CLASS_CHANNEL_KEPLER_B
+    ));
+    assert!(channel::is_legacy_8b_channel_class(
+        channel::CLASS_CHANNEL_PASCAL
+    ));
+    assert!(!channel::is_legacy_8b_channel_class(channel::CLASS_CHANNEL));
+}
+
 /// The record of the original (`tools/check_rmapi_channel_binary.py`). Until that record
 /// exists this only checks that the path is given.
 #[test]

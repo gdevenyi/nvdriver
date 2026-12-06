@@ -4128,6 +4128,19 @@ fn gv11b_dma_bits_and_volta_properties() {
     assert!(props.replayable_faults_supported);
 }
 
+#[test]
+fn maxwell_dma_bits_and_mmu_v1_properties() {
+    for arch in [0x110u32, 0x120] {
+        assert_eq!(GpuProperties::dma_bits_for_arch(arch), 40);
+        let props = GpuProperties::for_arch(0, UUID_A, arch);
+        assert_eq!(props.va_bits, 40);
+        assert_eq!(props.max_channel_va, 1 << 40);
+        assert_eq!(props.page_sizes, 0x1000 | 0x1_0000 | 0x2_0000);
+        assert!(!props.scoped_atomics_supported);
+        assert!(!props.replayable_faults_supported);
+    }
+}
+
 /// nvidia_rs dma-buf export by GPU address: an external mapping remembers the RM memory object behind it.
 #[test]
 fn external_object_finds_the_rm_memory_of_a_mapped_range() {

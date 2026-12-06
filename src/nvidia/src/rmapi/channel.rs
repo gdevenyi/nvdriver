@@ -40,8 +40,22 @@ use nv_rs_abi::NvStatus;
 pub const CLASS_GROUP: u32 = 0xa06c;
 pub const CLASS_SHARE: u32 = 0x9067;
 pub const CLASS_CHANNEL: u32 = 0xc36f;
+pub const CLASS_CHANNEL_KEPLER_B: u32 = 0xa16f;
 pub const CLASS_CHANNEL_MAXWELL: u32 = 0xb06f;
 pub const CLASS_CHANNEL_PASCAL: u32 = 0xc06f;
+
+#[inline]
+pub const fn is_maxwell_channel_class(class: u32) -> bool {
+    matches!(class, CLASS_CHANNEL_KEPLER_B | CLASS_CHANNEL_MAXWELL)
+}
+
+#[inline]
+pub const fn is_legacy_8b_channel_class(class: u32) -> bool {
+    matches!(
+        class,
+        CLASS_CHANNEL_KEPLER_B | CLASS_CHANNEL_MAXWELL | CLASS_CHANNEL_PASCAL
+    )
+}
 pub const CLASS_COMPUTE: u32 = 0xc3c0;
 pub const CLASS_COMPUTE_MAXWELL_A: u32 = 0xb0c0;
 pub const CLASS_COMPUTE_MAXWELL_B: u32 = 0xb1c0;
@@ -1650,9 +1664,9 @@ impl<A: RmAlloc> Table<A> {
         };
         // A group that has channels keeps its subcontext mode.
         let members = self.member_count(request.client, group_handle);
-        // Pascal's six-bit TSG length is checked before allocating a CHID
+        // Maxwell/Pascal's six-bit TSG length is checked before allocating a CHID
         // or modifying any channel/runlist state.
-        let max_members = if request.class == CLASS_CHANNEL_PASCAL {
+        let max_members = if is_legacy_8b_channel_class(request.class) {
             63
         } else {
             MAX_GROUP_CHANNELS
@@ -1791,22 +1805,18 @@ impl<A: RmAlloc> Table<A> {
         let (base, userd, userd_aperture, userd_memory, userd_pages, userd_sysmem) = if userd_memory
             == 0
         {
-            if matches!(request.class, CLASS_CHANNEL_MAXWELL | CLASS_CHANNEL_PASCAL) {
+            if is_legacy_8b_channel_class(request.class) {
                 let slot_off = u64::from(id) * (fifo::USERD_BYTES as u64);
-                let (base, userd) = if request.class == CLASS_CHANNEL_PASCAL {
-                    match engine.pascal_userd_slot(request.gpu, id) {
-                        Ok(Some(slot)) => {
-                            pascal_bar1_userd = true;
-                            slot
-                        }
-                        Ok(None) => (slot_off, slot_off),
-                        Err(error) => {
-                            cleanup_rm_group(self, engine);
-                            return error;
-                        }
+                let (base, userd) = match engine.pascal_userd_slot(request.gpu, id) {
+                    Ok(Some(slot)) => {
+                        pascal_bar1_userd = true;
+                        slot
                     }
-                } else {
-                    (slot_off, slot_off)
+                    Ok(None) => (slot_off, slot_off),
+                    Err(error) => {
+                        cleanup_rm_group(self, engine);
+                        return error;
+                    }
                 };
                 (base, userd, Aperture::Video, 0, 0, None)
             } else {
@@ -1938,6 +1948,7 @@ impl<A: RmAlloc> Table<A> {
                 client: request.client,
                 group: &group,
                 gpu: request.gpu,
+                class: request.class,
                 id,
                 veid,
                 runqueue,
@@ -2066,8 +2077,18 @@ impl<A: RmAlloc> Table<A> {
     ) -> NvStatus {
         let gpu = physical.gpu;
         let instance = physical.instance;
-        let base = PdbWords::new(&physical.directory, physical.space.space.fault_capable);
-        // `_nv019335rm` -> `_nv040832rm`.
+        let maxwell_v1 = is_maxwell_channel_class(physical.class);
+        let base = if maxwell_v1 {
+            PdbWords::new_v1(&physical.directory, false)
+        } else {
+            PdbWords::new(&physical.directory, physical.space.space.fault_capable)
+        };
+        let va_limit = if maxwell_v1 {
+            physical.space.space.limit.min((1u64 << 40) - 1) & 0x00ff_ffff_f000
+        } else {
+            physical.space.space.limit
+        };
+        // `_nv019335rm` -> `_nv040832rm` (or `_nv040835rm` + `_nv040839rm` on Maxwell).
         let result = engine.instance_begin(gpu, instance, Phase::Directory);
         if result != status::OK {
             return result;
@@ -2095,10 +2116,9 @@ impl<A: RmAlloc> Table<A> {
             let space = resolver.space(physical.client, share.space).ok()?;
             Some(PdbWords::new(&space.directory?, space.space.fault_capable))
         };
-        let mut result = image::directory_words(base, physical.space.space.limit, &mut |op| {
-            apply(engine, gpu, instance, op)
-        });
-        if result == status::OK {
+        let mut result =
+            image::directory_words(base, va_limit, &mut |op| apply(engine, gpu, instance, op));
+        if result == status::OK && !maxwell_v1 {
             result = image::subcontext_words(&space_of, &mut |op| apply(engine, gpu, instance, op));
         }
         engine.instance_end(gpu, instance, Phase::Directory);
@@ -2119,7 +2139,11 @@ impl<A: RmAlloc> Table<A> {
             privileged: physical.privileged,
             flag_3f9: policy.flag_3f9 || physical.privileged,
             engine_mode_84c: policy.engine_mode_84c,
-            method_buffer: Some(group.method_buffers[usize::from(physical.runqueue)]),
+            method_buffer: if maxwell_v1 {
+                None
+            } else {
+                Some(group.method_buffers[usize::from(physical.runqueue)])
+            },
         };
         let result = engine.instance_begin(gpu, instance, Phase::Ramfc);
         if result != status::OK {
@@ -2127,7 +2151,9 @@ impl<A: RmAlloc> Table<A> {
         }
         let mut result = engine.instance_zero(gpu, instance, 0, image::RAMFC_BYTES);
         if result == status::OK {
-            result = ramfc(&parameters, &mut |op| apply(engine, gpu, instance, op));
+            result = ramfc(&parameters, maxwell_v1, &mut |op| {
+                apply(engine, gpu, instance, op)
+            });
         }
         engine.instance_end(gpu, instance, Phase::Ramfc);
         if result != status::OK {
@@ -4422,6 +4448,7 @@ struct Physical<'a> {
     client: u32,
     group: &'a Group,
     gpu: u32,
+    class: u32,
     id: u32,
     veid: u32,
     runqueue: u8,
@@ -4444,12 +4471,20 @@ struct Physical<'a> {
 /// The RAMFC of a new channel as the write sequence of `_nv028300rm`; the values are
 /// those of `fifo::initialize_ramfc`.
 #[inline(never)]
-fn ramfc(parameters: &RamfcParameters, sink: &mut dyn FnMut(Op) -> NvStatus) -> NvStatus {
+fn ramfc(
+    parameters: &RamfcParameters,
+    maxwell_v1: bool,
+    sink: &mut dyn FnMut(Op) -> NvStatus,
+) -> NvStatus {
     let mut memory = [0u8; image::RAMFC_IMAGE_BYTES];
     if fifo::initialize_ramfc(&mut memory, *parameters, &mut ImageOnly).is_err() {
         return status::INVALID_ARGUMENT;
     }
-    image::ramfc_words(&memory, parameters, sink)
+    if maxwell_v1 {
+        image::ramfc_words_maxwell(&memory, parameters, sink)
+    } else {
+        image::ramfc_words(&memory, parameters, sink)
+    }
 }
 
 impl<A: RmAlloc> RunlistOwner for Table<A> {

@@ -1064,12 +1064,11 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 } else {
                     if channel.userd_aperture != Aperture::Video
                         || (!channel.internal_userd && channel.userd == 0)
-                        || self
-                            .gpus
-                            .facts(channel.gpu)
-                            .is_some_and(|gpu| matches!(gpu.arch(), [0x130, 0 | 4, _]))
+                        || self.gpus.facts(channel.gpu).is_some_and(|gpu| {
+                            matches!(gpu.arch(), [0x110 | 0x120, _, _] | [0x130, 0 | 4, _])
+                        })
                     {
-                        // Only the driver-owned Pascal pool has an established BAR1 route.
+                        // Only the driver-owned Maxwell/Pascal pool has an established BAR1 route.
                         return status::NOT_SUPPORTED;
                     }
                     if channel.internal_userd {
