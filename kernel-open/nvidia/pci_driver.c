@@ -18,6 +18,7 @@ extern bool nv_rs_pci_admitted(u8 class, u32 subclass, u16 vendor, u16 device,
 extern int nv_rs_gpu_pm_suspend_begin(void *storage, u32 action,
                                       bool runtime_was_active, u32 *out_gpu_id);
 extern void nv_rs_gpu_pm_suspend_rollback(void *storage);
+extern void nv_rs_gpu_pm_suspend_defer_retry(void *storage);
 extern int nv_rs_gpu_pm_resume_begin(void *storage, u32 *out_flags,
                                      u32 *out_gpu_id);
 extern void nv_rs_gpu_pm_resume_finish(void *storage);
@@ -176,14 +177,24 @@ static int nv_rs_pm_do_suspend(struct device *dev, u32 action)
         nv_rs_modeset_notify_suspend(gpu_id);
         lost = nv_rs_gpu_pm_verify_alive(gpu) != 0;
         nv_rs_rmapi_revoke_runtime_userd(gpu_id, lost);
-        if (!lost)
+        if (!lost) {
             /* Wait for worker retirement before disabling PCI / entering D3hot:
              * modeset suspend and USERD VMA revocation have already occurred, so
              * entering D3hot with a live worker is unsafe and mid-teardown cannot
              * be rolled back without first retiring the worker. */
             nv_rs_gpu_owner_runtime_stop(owner);
-        else
-            dev_warn(dev, "GPU appears lost during PM suspend; skipping engine teardown\n");
+        } else {
+            dev_warn(dev, "GPU appears lost during PM suspend; retiring runtime worker before PCI disable\n");
+            pci_clear_master(pdev);
+            if (nv_rs_gpu_owner_runtime_active(owner) &&
+                !nv_rs_gpu_owner_runtime_stop_bounded(owner, 5000)) {
+                /* Retain PCI/BAR0 access for the unretired worker with Bus Master
+                 * cleared and keep PM state retryable for a later suspend or resume. */
+                nv_rs_gpu_pm_suspend_defer_retry(gpu);
+                pci_clear_master(pdev);
+                return -EBUSY;
+            }
+        }
 
         pci_save_state(pdev);
         pci_disable_device(pdev);
@@ -192,6 +203,11 @@ static int nv_rs_pm_do_suspend(struct device *dev, u32 action)
         /* Device is already disabled (e.g., suspend arriving after a failed resume);
          * preserve the previously saved PCI config space and avoid double-disabling. */
         pci_clear_master(pdev);
+        if (nv_rs_gpu_owner_runtime_active(owner) &&
+            !nv_rs_gpu_owner_runtime_stop_bounded(owner, 5000)) {
+            nv_rs_gpu_pm_suspend_defer_retry(gpu);
+            return -EBUSY;
+        }
         pci_set_power_state(pdev, PCI_D3hot);
     }
     return 0;
@@ -226,8 +242,8 @@ static int nv_rs_pm_do_resume(struct device *dev)
             return -EIO;
         }
     }
-    /* Keep Bus Master disabled before liveness verification (and permanently
-     * for read-only telemetry-only Fermi owners). */
+    /* Keep Bus Master disabled before liveness verification, while retiring any
+     * retained runtime worker, and permanently for read-only telemetry-only Fermi owners. */
     pci_clear_master(pdev);
 
     error = nv_rs_gpu_pm_verify_alive(gpu);
@@ -238,6 +254,24 @@ static int nv_rs_pm_do_resume(struct device *dev)
             pci_disable_device(pdev);
         return -EIO;
     }
+    /* Retire any retained runtime worker BEFORE re-enabling Bus Master so DMA
+     * containment holds until teardown is confirmed while BAR0 remains available. */
+    if (nv_rs_gpu_owner_runtime_active(owner)) {
+        struct nv_rs_pci *lease = nv_rs_gpu_owner_pci_get(owner);
+        bool retired;
+        if (lease)
+            nv_rs_pci_pm_resume_enter(lease);
+        retired = nv_rs_gpu_owner_runtime_stop_bounded(owner, 5000);
+        if (lease) {
+            nv_rs_pci_pm_resume_leave(lease);
+            nv_rs_pci_put(lease);
+        }
+        if (!retired) {
+            dev_err(dev, "retained runtime worker did not retire on PM resume\n");
+            pci_clear_master(pdev);
+            return -EIO;
+        }
+    }
     if (!nv_rs_gpu_is_telemetry_only(gpu))
         pci_set_master(pdev);
     nv_rs_rmapi_runtime_userd_ready(gpu_id, true);
@@ -245,14 +279,7 @@ static int nv_rs_pm_do_resume(struct device *dev)
         struct nv_rs_pci *lease = nv_rs_gpu_owner_pci_get(owner);
         if (lease)
             nv_rs_pci_pm_resume_enter(lease);
-        /* A lost-device suspend leaves the old worker parked/running; retire it
-         * before starting a fresh runtime worker so PCI/GPU state is reinitialized. */
-        if (nv_rs_gpu_owner_runtime_active(owner) &&
-            !nv_rs_gpu_owner_runtime_stop_bounded(owner, 5000)) {
-            error = -EBUSY;
-        } else {
-            error = nv_rs_gpu_owner_runtime_start(owner);
-        }
+        error = nv_rs_gpu_owner_runtime_start(owner);
         if (lease) {
             nv_rs_pci_pm_resume_leave(lease);
             nv_rs_pci_put(lease);
@@ -279,7 +306,7 @@ static int nv_rs_pm_do_resume(struct device *dev)
 static int nv_rs_pmops_suspend(struct device *dev)
 {
     int error = nv_rs_pm_do_suspend(dev, NV_RS_PM_ACTION_STANDBY);
-    if (error) {
+    if (error && error != -EBUSY) {
         struct nv_rs_gpu_owner *owner = pci_get_drvdata(to_pci_dev(dev));
         if (owner)
             nv_rs_gpu_pm_suspend_rollback(nv_rs_gpu_owner_state(owner));
@@ -296,7 +323,7 @@ static int nv_rs_pmops_resume(struct device *dev)
 static int nv_rs_pmops_freeze(struct device *dev)
 {
     int error = nv_rs_pm_do_suspend(dev, NV_RS_PM_ACTION_HIBERNATE);
-    if (error) {
+    if (error && error != -EBUSY) {
         struct nv_rs_gpu_owner *owner = pci_get_drvdata(to_pci_dev(dev));
         if (owner)
             nv_rs_gpu_pm_suspend_rollback(nv_rs_gpu_owner_state(owner));
@@ -376,18 +403,30 @@ static int nv_rs_pmops_runtime_resume(struct device *dev)
                 pci_disable_device(pdev);
             return -EIO;
         }
+        /* Retire any retained runtime worker BEFORE re-enabling Bus Master so DMA
+         * containment holds until teardown is confirmed. */
+        if (nv_rs_gpu_owner_runtime_active(owner)) {
+            struct nv_rs_pci *lease = nv_rs_gpu_owner_pci_get(owner);
+            bool retired;
+            if (lease)
+                nv_rs_pci_pm_resume_enter(lease);
+            retired = nv_rs_gpu_owner_runtime_stop_bounded(owner, 5000);
+            if (lease) {
+                nv_rs_pci_pm_resume_leave(lease);
+                nv_rs_pci_put(lease);
+            }
+            if (!retired) {
+                pci_clear_master(pdev);
+                return -EIO;
+            }
+        }
         if (!nv_rs_gpu_is_telemetry_only(gpu))
             pci_set_master(pdev);
         if ((flags & NV_RS_PM_RESUME_RESTART_RUNTIME) && nv_rs_runtime_engines()) {
             struct nv_rs_pci *lease = nv_rs_gpu_owner_pci_get(owner);
             if (lease)
                 nv_rs_pci_pm_resume_enter(lease);
-            if (nv_rs_gpu_owner_runtime_active(owner) &&
-                !nv_rs_gpu_owner_runtime_stop_bounded(owner, 5000)) {
-                error = -EBUSY;
-            } else {
-                error = nv_rs_gpu_owner_runtime_start(owner);
-            }
+            error = nv_rs_gpu_owner_runtime_start(owner);
             if (lease) {
                 nv_rs_pci_pm_resume_leave(lease);
                 nv_rs_pci_put(lease);

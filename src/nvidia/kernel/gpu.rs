@@ -255,6 +255,17 @@ impl PmState {
         self.suspend_count.store(0, Ordering::Release);
     }
 
+    /// Transitions a failed suspend (e.g., bounded runtime-worker retirement timed out before
+    /// PCI disable) into retryable `PM_FLAG_RESUME_PENDING` state while preserving
+    /// `PM_FLAG_HIBERNATED` and `PM_FLAG_RUNTIME_ENGINES_SAVED`, so either a subsequent
+    /// suspend retry or a subsequent resume runs full teardown/recovery without nesting.
+    pub fn defer_suspend_retry(&self) {
+        let cur = self.flags.load(Ordering::Acquire);
+        let next = (cur & !PM_FLAG_SUSPENDED) | PM_FLAG_RESUME_PENDING;
+        self.flags.store(next, Ordering::Release);
+        self.suspend_count.store(0, Ordering::Release);
+    }
+
     /// Mirrors 580.178.04 `nvidia_resume` (`nv.c:4575-4594`) and `_nv000816rm`.
     pub fn begin_resume(&self) -> ResumeDecision {
         let cur = self.flags.load(Ordering::Acquire);
@@ -923,7 +934,7 @@ pub(crate) fn classify_probe_admission(
         {
             return Err(-95);
         }
-        let (architecture, implementation) = if info.boot42 != 0 {
+        let (architecture, implementation) = if boot_id.architecture != 0 {
             ((info.boot42 >> 24) & 63, (info.boot42 >> 20) & 15)
         } else {
             (boot_id.boot0_arch >> 4, boot_id.boot0_impl)
@@ -1553,6 +1564,20 @@ pub unsafe extern "C" fn nv_rs_gpu_pm_suspend_rollback(storage: *mut KernelGpu) 
     }
 }
 
+/// Defer a failed suspend transition (such as a bounded worker-retirement timeout) into
+/// retryable `PM_FLAG_RESUME_PENDING` state while retaining `PM_FLAG_RUNTIME_ENGINES_SAVED`.
+/// # Safety
+/// `storage` is a live `KernelGpu` owned by the PCI driver.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_gpu_pm_suspend_defer_retry(storage: *mut KernelGpu) {
+    unsafe {
+        if !valid(storage) {
+            return;
+        }
+        (&*ptr::addr_of!((*storage).pm)).defer_suspend_retry();
+    }
+}
+
 /// Returns `true` when `storage` is an admitted telemetry-only legacy Fermi GPU whose
 /// PCI Bus Master Enable must remain cleared across PM resume and AER recovery.
 /// # Safety
@@ -1961,6 +1986,35 @@ mod pm_tests {
     }
 
     #[test]
+    fn failed_suspend_defer_retry_allows_subsequent_suspend_or_resume() {
+        let pm = PmState::new();
+        assert_eq!(
+            pm.begin_suspend(PmAction::Standby, true),
+            Ok(SuspendDecision::Perform)
+        );
+        pm.defer_suspend_retry();
+        assert!(pm.is_suspended());
+        assert_eq!(pm.suspend_count(), 0);
+        // A retried suspend performs full teardown instead of nesting.
+        assert_eq!(
+            pm.begin_suspend(PmAction::Standby, false),
+            Ok(SuspendDecision::Perform)
+        );
+        assert_eq!(pm.suspend_count(), 0);
+        pm.defer_suspend_retry();
+        // A subsequent resume still restarts saved runtime engines.
+        assert_eq!(
+            pm.begin_resume(),
+            ResumeDecision::Perform {
+                from_hibernate: false,
+                restart_runtime: true,
+            }
+        );
+        pm.finish_resume();
+        assert!(!pm.is_suspended());
+    }
+
+    #[test]
     fn fermi_probe_admission_enforces_identity_and_rejects_all_ones_boot42() {
         let gf106_valid = ProbeInfo {
             vendor: 0x10de,
@@ -1989,6 +2043,20 @@ mod pm_tests {
         };
         assert_eq!(
             classify_probe_admission(gf106_zero_b42, true),
+            Ok(ProbeAdmission {
+                architecture: 0x0c,
+                implementation: 0x3,
+                fermi_telemetry_admitted: true,
+            })
+        );
+        // Nonzero boot42 with zero architecture bits must also fall back to BOOT0 identity,
+        // matching `BootId::arch_family()` and `BootId::profile()`.
+        let gf106_zero_arch_nonzero_b42 = ProbeInfo {
+            boot42: 0x0000_1004,
+            ..gf106_valid
+        };
+        assert_eq!(
+            classify_probe_admission(gf106_zero_arch_nonzero_b42, true),
             Ok(ProbeAdmission {
                 architecture: 0x0c,
                 implementation: 0x3,
