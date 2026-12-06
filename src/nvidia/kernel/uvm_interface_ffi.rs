@@ -167,18 +167,12 @@ pub(crate) unsafe fn reclaim_quarantined_allocs_for_gpu(gpu_id: u32) {
 /// for `gpu_id` once hardware quiescence has been confirmed.
 ///
 /// # Safety
+/// Resolves the 16-byte GPU UUID registered for `gpu_id` in the UVM registry.
 /// Caller must hold `nv_rs_rm_api_lock`.
 #[inline(never)]
 #[allow(dead_code)]
-pub(crate) unsafe fn release_retained_uvm_backing_for_gpu(gpu_id: u32) {
-    #[cfg(not(nv_rs_edu_guest))]
-    unsafe {
-        if let Some(uuid) = iface_mut().gpu_uuid_by_id(gpu_id) {
-            nv_rs_uvm_release_retained_backing_uuid(uuid.as_ptr());
-        }
-    }
-    #[cfg(nv_rs_edu_guest)]
-    let _ = gpu_id;
+pub(crate) unsafe fn gpu_uuid_for_id(gpu_id: u32) -> Option<[u8; 16]> {
+    unsafe { iface_mut().gpu_uuid_by_id(gpu_id) }
 }
 
 /// Returns `true` ONLY when `uuid` maps to a known GPU whose latest `deactivate_runtime`
@@ -196,8 +190,8 @@ pub unsafe extern "C" fn nv_rs_uvm_bridge_gpu_is_quiesced(uuid: *const [u8; 16])
             iface_mut().gpu_id_for_uuid(&*uuid)
         };
         match gpu_id {
-            Some(gid) if gid != 0 => crate::rmapi_node::is_gpu_confirmed_quiesced(gid),
-            _ => false,
+            Some(gid) => crate::rmapi_node::is_gpu_confirmed_quiesced(gid),
+            None => false,
         }
     }
 }
@@ -272,18 +266,18 @@ unsafe fn unmap_and_free_alloc(
             match unsafe {
                 crate::rmapi_node::uvm_hw_unmap_range(gpu_id, pde3, pde0, gpu_va, length)
             } {
-                crate::rmapi_engine::UvmMapOutcome::Ok => {
+                crate::rmapi_node::UvmMapOutcome::Ok => {
                     iface.memory_free(va_space, gpu_va);
                     iface.release_internal_gpu_va(gpu_va, length);
                     return NvStatus::OK.0;
                 }
-                crate::rmapi_engine::UvmMapOutcome::FailedRolledBack => {
+                crate::rmapi_node::UvmMapOutcome::FailedRolledBack => {
                     if !iface.quarantine_memory_alloc(va_space, gpu_va, gpu_id, false) {
                         iface.mark_vas_quarantine_overflow(va_space);
                     }
                     return NvStatus(0x65).0;
                 }
-                crate::rmapi_engine::UvmMapOutcome::FailedUnconfirmedRollback { ptes_cleared } => {
+                crate::rmapi_node::UvmMapOutcome::FailedUnconfirmedRollback { ptes_cleared } => {
                     if !iface.quarantine_memory_alloc(va_space, gpu_va, gpu_id, ptes_cleared) {
                         iface.mark_vas_quarantine_overflow(va_space);
                     }
@@ -405,12 +399,17 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_session_destroy(session: u64) -> u32 {
             teardown_p2p_devices(iface, dev1, dev2);
         }
         while let Some(vas) = iface.next_vas_in_session(session) {
+            if !iface.has_vas_queue_space() {
+                // Keep `vas` and its parent session intact so the bridge can drain queued
+                // notifications and retry without dropping any VAS cleanup record.
+                return 0x0c; /* NV_ERR_BUSY_RETRY */
+            }
             let reclaimed = teardown_vas_in_registry(iface, vas);
             let _ = iface.address_space_destroy(vas);
             if reclaimed {
-                iface.push_reclaimed_vas(vas);
+                let _ = iface.push_reclaimed_vas(vas);
             } else {
-                iface.push_unconfirmed_vas(vas);
+                let _ = iface.push_unconfirmed_vas(vas);
             }
         }
         iface.session_destroy(session).0
@@ -441,28 +440,33 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_device_create(
 
 #[unsafe(no_mangle)]
 #[inline(never)]
-pub unsafe extern "C" fn nv_rs_uvm_iface_device_destroy(device: u64) {
+pub unsafe extern "C" fn nv_rs_uvm_iface_device_destroy(device: u64) -> u32 {
     unsafe {
         let _guard = LockGuard::acquire();
         let iface = iface_mut();
         while let Some(ch) = iface.next_channel_in_device(device) {
-            if destroy_channel_hw(iface, ch) != NvStatus::OK.0 {
-                return;
+            let st = destroy_channel_hw(iface, ch);
+            if st != NvStatus::OK.0 {
+                return st;
             }
         }
         while let Some((dev1, dev2)) = iface.take_p2p_object_for_device(device) {
             teardown_p2p_devices(iface, dev1, dev2);
         }
         while let Some(vas) = iface.next_vas_in_device(device) {
+            if !iface.has_vas_queue_space() {
+                return 0x0c; /* NV_ERR_BUSY_RETRY */
+            }
             let reclaimed = teardown_vas_in_registry(iface, vas);
             let _ = iface.address_space_destroy(vas);
             if reclaimed {
-                iface.push_reclaimed_vas(vas);
+                let _ = iface.push_reclaimed_vas(vas);
             } else {
-                iface.push_unconfirmed_vas(vas);
+                let _ = iface.push_unconfirmed_vas(vas);
             }
         }
         iface.device_destroy(device);
+        NvStatus::OK.0
     }
 }
 
@@ -649,15 +653,15 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_memory_alloc_sys(
                             let pages =
                                 core::slice::from_raw_parts(page_phys_list, page_count_usize);
                             match crate::rmapi_node::uvm_hw_map_pages(gpu_id, pde3, pde0, va, pages) {
-                                crate::rmapi_engine::UvmMapOutcome::Ok => {
+                                crate::rmapi_node::UvmMapOutcome::Ok => {
                                     iface.mark_alloc_hw_mapped(va_space, va);
                                 }
-                                crate::rmapi_engine::UvmMapOutcome::FailedRolledBack => {
+                                crate::rmapi_node::UvmMapOutcome::FailedRolledBack => {
                                     iface.memory_free(va_space, va);
                                     iface.release_internal_gpu_va(va, length);
                                     return NvStatus(0x33).0;
                                 }
-                                crate::rmapi_engine::UvmMapOutcome::FailedUnconfirmedRollback {
+                                crate::rmapi_node::UvmMapOutcome::FailedUnconfirmedRollback {
                                     ptes_cleared,
                                 } => {
                                     // Move the failed mapping into `quarantined_allocs`, or keep it
@@ -811,17 +815,17 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_set_page_directory(
                         vidmem_aperture,
                         &scratch[..n],
                     ) {
-                        crate::rmapi_engine::SetPageDirOutcome::Ok => {}
-                        crate::rmapi_engine::SetPageDirOutcome::InvalidArg => {
+                        crate::rmapi_node::SetPageDirOutcome::Ok => {}
+                        crate::rmapi_node::SetPageDirOutcome::InvalidArg => {
                             return NvStatus::INVALID_ARGUMENT.0;
                         }
-                        crate::rmapi_engine::SetPageDirOutcome::Unsupported => {
+                        crate::rmapi_node::SetPageDirOutcome::Unsupported => {
                             return NV_ERR_NOT_SUPPORTED.0;
                         }
-                        crate::rmapi_engine::SetPageDirOutcome::FailedRolledBack => {
+                        crate::rmapi_node::SetPageDirOutcome::FailedRolledBack => {
                             return NvStatus(0x33).0;
                         }
-                        crate::rmapi_engine::SetPageDirOutcome::FailedUnconfirmed => {
+                        crate::rmapi_node::SetPageDirOutcome::FailedUnconfirmed => {
                             return NvStatus(0x65).0;
                         }
                     }
@@ -1016,13 +1020,13 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_channel_allocate(
                                     gpfifo_bytes,
                                     false,
                                 ) {
-                                    crate::rmapi_engine::UvmMapOutcome::Ok => {}
-                                    crate::rmapi_engine::UvmMapOutcome::FailedRolledBack => {
+                                    crate::rmapi_node::UvmMapOutcome::Ok => {}
+                                    crate::rmapi_node::UvmMapOutcome::FailedRolledBack => {
                                         iface.release_internal_gpu_va(gpfifo_va, gpfifo_bytes);
                                         let _ = iface.channel_destroy(h);
                                         return NvStatus(0x33).0;
                                     }
-                                    crate::rmapi_engine::UvmMapOutcome::FailedUnconfirmedRollback {
+                                    crate::rmapi_node::UvmMapOutcome::FailedUnconfirmedRollback {
                                         ..
                                     } => {
                                         // Release the unpublished, unbound channel slot while

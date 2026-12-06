@@ -459,9 +459,13 @@ impl UvmInterfaceRegistry {
     }
 
     /// Returns the registered RM `gpu_id` for `uuid`, if known.
+    /// Resolves the RM `gpu_id` for a registered GPU UUID, treating live GPUs (including valid
+    /// PCI ID `0` at domain 0 bus 0 dev 0 when `bar0_vaddr != 0`) as present while ignoring
+    /// unprobed synthetic descriptors (`gpu_id == 0 && bar0_vaddr == 0`).
     pub fn gpu_id_for_uuid(&self, uuid: &[u8; 16]) -> Option<u32> {
         self.find_gpu_index(uuid)
             .and_then(|i| self.gpus[i].as_ref())
+            .filter(|g| g.desc.bar0_vaddr != 0 || g.desc.gpu_id != 0)
             .map(|g| g.desc.gpu_id)
     }
 
@@ -1999,18 +2003,26 @@ impl UvmInterfaceRegistry {
         None
     }
 
+    /// Returns `true` when both parent-teardown VAS notification queues have at least one free
+    /// slot so tearing down another VA space is guaranteed not to drop a notification.
+    pub fn has_vas_queue_space(&self) -> bool {
+        self.reclaimed_vas_queue.contains(&0) && self.unconfirmed_vas_queue.contains(&0)
+    }
+
     /// Queues a VA space handle whose cleanup/TLB invalidation was confirmed so the C bridge
     /// can drain its quarantined and live host backing after parent device/session destroy.
-    pub fn push_reclaimed_vas(&mut self, va_space: u64) {
+    /// Returns `false` if the queue is full.
+    pub fn push_reclaimed_vas(&mut self, va_space: u64) -> bool {
         if va_space == 0 || self.reclaimed_vas_queue.contains(&va_space) {
-            return;
+            return true;
         }
         for slot in self.reclaimed_vas_queue.iter_mut() {
             if *slot == 0 {
                 *slot = va_space;
-                return;
+                return true;
             }
         }
+        false
     }
 
     pub fn pop_reclaimed_vas(&mut self) -> u64 {
@@ -2026,16 +2038,18 @@ impl UvmInterfaceRegistry {
 
     /// Queues a VA space handle whose cleanup was unconfirmed during parent destroy so the
     /// C bridge moves its `g_bridge_mems` entries to quarantine without freeing live pages.
-    pub fn push_unconfirmed_vas(&mut self, va_space: u64) {
+    /// Returns `false` if the queue is full.
+    pub fn push_unconfirmed_vas(&mut self, va_space: u64) -> bool {
         if va_space == 0 || self.unconfirmed_vas_queue.contains(&va_space) {
-            return;
+            return true;
         }
         for slot in self.unconfirmed_vas_queue.iter_mut() {
             if *slot == 0 {
                 *slot = va_space;
-                return;
+                return true;
             }
         }
+        false
     }
 
     pub fn pop_unconfirmed_vas(&mut self) -> u64 {
@@ -2158,18 +2172,31 @@ impl UvmInterfaceRegistry {
         None
     }
 
-    /// Allocates an aligned internal GPU VA inside `[0x1_0000_0000, 0x1_2000_0000)` for GPFIFO,
-    /// reusing any previously released reservations from confirmed rollbacks first.
+    /// Allocates an aligned internal GPU VA strictly inside the single 512 MiB PDE0 window
+    /// `[0x1_0000_0000, 0x1_2000_0000)`, reusing previously released reservations from confirmed
+    /// rollbacks first and refusing any allocation that would cross `0x1_2000_0000` (which would
+    /// alias PDE0 slot 0).
     pub fn alloc_internal_gpu_va(&mut self, bytes: u64, align: u64) -> Option<u64> {
+        const INTERNAL_GPU_VA_BASE: u64 = 0x1_0000_0000;
+        const INTERNAL_GPU_VA_END: u64 = 0x1_2000_0000;
         let align = align.max(0x1000);
         if !align.is_power_of_two() {
             return None;
         }
         let aligned_bytes = bytes.checked_add(0xfff)? & !0xfff;
+        if aligned_bytes > INTERNAL_GPU_VA_END - INTERNAL_GPU_VA_BASE {
+            return None;
+        }
         if aligned_bytes > 0 {
             for slot in self.free_internal_vas.iter_mut() {
                 if let Some((free_va, free_len)) = *slot {
-                    if (free_va & (align - 1)) == 0 && free_len >= aligned_bytes {
+                    if (free_va & (align - 1)) == 0
+                        && free_len >= aligned_bytes
+                        && free_va >= INTERNAL_GPU_VA_BASE
+                        && free_va
+                            .checked_add(aligned_bytes)
+                            .is_some_and(|end| end <= INTERNAL_GPU_VA_END)
+                    {
                         let rem = free_len - aligned_bytes;
                         *slot = if rem > 0 {
                             Some((free_va + aligned_bytes, rem))
@@ -2183,6 +2210,9 @@ impl UvmInterfaceRegistry {
         }
         let va = self.next_gpu_va.checked_add(align - 1)? & !(align - 1);
         let next = va.checked_add(aligned_bytes)?;
+        if va < INTERNAL_GPU_VA_BASE || next > INTERNAL_GPU_VA_END {
+            return None;
+        }
         self.next_gpu_va = next;
         Some(va)
     }
@@ -3676,5 +3706,40 @@ mod tests {
         assert_eq!(reg.memory_free(vas, reused_after_gpu_reclaim), NvStatus::OK);
         reg.reclaim_all_quarantined_allocs();
         assert_eq!(reg.quarantined_allocs.iter().flatten().count(), 0);
+    }
+
+    #[test]
+    fn internal_gpu_va_stays_within_single_512mib_pde0_window_and_gpu_id_zero_supported() {
+        let mut reg = UvmInterfaceRegistry::new(false, false);
+        // Oversized allocation exceeding the 512 MiB PDE0 window must be rejected before bump.
+        assert_eq!(reg.alloc_internal_gpu_va(0x2000_1000, 0x1000), None);
+        // Exact 512 MiB allocation fits cleanly, and any further allocation must be rejected
+        // rather than crossing 0x1_2000_0000 and aliasing PDE0 slot 0.
+        assert_eq!(
+            reg.alloc_internal_gpu_va(0x2000_0000, 0x1000),
+            Some(0x1_0000_0000)
+        );
+        assert_eq!(reg.alloc_internal_gpu_va(0x1000, 0x1000), None);
+        reg.release_internal_gpu_va(0x1_0000_0000, 0x2000_0000);
+        assert_eq!(
+            reg.alloc_internal_gpu_va(0x1000, 0x1000),
+            Some(0x1_0000_0000)
+        );
+
+        // Live GPU with PCI ID 0 (domain 0 bus 0 dev 0) and non-zero BAR0 resolves to Some(0),
+        // while unprobed synthetic descriptors (gpu_id == 0, bar0_vaddr == 0) resolve to None.
+        let synthetic_uuid = [0x11u8; 16];
+        let mut synth = UvmGpuDescriptor::tesla_v100_32gb(synthetic_uuid);
+        synth.gpu_id = 0;
+        synth.bar0_vaddr = 0;
+        reg.add_probed_gpu(synth).unwrap();
+        assert_eq!(reg.gpu_id_for_uuid(&synthetic_uuid), None);
+
+        let live_zero_uuid = [0x22u8; 16];
+        let mut live0 = UvmGpuDescriptor::tesla_v100_32gb(live_zero_uuid);
+        live0.gpu_id = 0;
+        live0.bar0_vaddr = 0xffff_8880_1000_0000;
+        reg.add_probed_gpu(live0).unwrap();
+        assert_eq!(reg.gpu_id_for_uuid(&live_zero_uuid), Some(0));
     }
 }

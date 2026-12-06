@@ -5295,8 +5295,12 @@ fn dma_map_second_quarantine_pin_alloc_fault_restores_and_returns_slot() {
         ),
         status::OK.0
     );
-    let virt_base = match node.classes.memory.find(cl, virt_h).unwrap().backing {
-        memory::Backing::Virtual { range: Some(r), .. } => r.base,
+    let (virt_base, virt_space) = match node.classes.memory.find(cl, virt_h).unwrap().backing {
+        memory::Backing::Virtual {
+            space,
+            range: Some(r),
+            ..
+        } => (r.base, space),
         other => panic!("expected Virtual range, got {other:?}"),
     };
     for h in [prev_h, repl_h] {
@@ -5364,8 +5368,15 @@ fn dma_map_second_quarantine_pin_alloc_fault_restores_and_returns_slot() {
         "pin reservation failure must not invoke engine map"
     );
 
-    // Confirm `prev_h` was restored (conflicting overlap at `fixed_va + 0x1000` is STILL IN_USE
-    // and `pin_needed` at `fixed_va` is still 2).
+    // Confirm `prev_h` (NOT `repl_h`) is still the recorded owner at `fixed_va`, and
+    // conflicting overlap at `fixed_va + 0x1000` is STILL rejected with IN_USE.
+    assert_eq!(
+        node.classes
+            .memory
+            .recorded_dma_memory_at(cl, virt_space, fixed_va),
+        Some(prev_h),
+        "failed replacement rollback must restore prev_h as owner at fixed_va"
+    );
     let mut still_overlap = map_req;
     still_overlap[0x0c..0x10].copy_from_slice(&repl_h.to_le_bytes());
     still_overlap[0x18..0x20].copy_from_slice(&0x1000u64.to_le_bytes());
@@ -5389,6 +5400,13 @@ fn dma_map_second_quarantine_pin_alloc_fault_restores_and_returns_slot() {
     );
     assert_eq!(word(&repl_req_ok, 0x38), status::OK.0);
     assert_eq!(eng.calls.len(), 1);
+    assert_eq!(
+        node.classes
+            .memory
+            .recorded_dma_memory_at(cl, virt_space, fixed_va),
+        Some(repl_h),
+        "successful replacement must record repl_h at fixed_va"
+    );
     SLOT_GROW_BUDGET.with(|b| b.set(None));
 }
 

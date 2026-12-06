@@ -1772,19 +1772,11 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                         handle,
                         va & !0xfff,
                         map_len_for_va,
-                        map_len_for_va,
+                        0,
                         dma_range.is_none(),
                     )
                     .is_none()
                 {
-                    if self.classes.memory.has_quarantined_dma_va(
-                        fallback_gpu,
-                        0,
-                        va & !0xfff,
-                        map_len_for_va,
-                    ) {
-                        return NvStatus(0x65);
-                    }
                     return status::NO_MEMORY;
                 }
                 va
@@ -1797,7 +1789,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                     dma,
                     handle,
                     map_len_for_va,
-                    map_len_for_va,
+                    0,
                 ) else {
                     return status::NO_MEMORY;
                 };

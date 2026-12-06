@@ -26,6 +26,7 @@ extern void nv_rs_uvm_iface_deregister_uvm_ops(void);
 extern u32 nv_rs_uvm_iface_register_gpu(const u8 *uuid, void *out_info);
 extern void nv_rs_uvm_iface_unregister_gpu(const u8 *uuid);
 extern bool nv_rs_uvm_bridge_gpu_is_quiesced(const u8 *uuid);
+extern void nv_rs_uvm_bridge_register_quiesce_cb(void (*cb)(const u8 *uuid));
 extern u64 nv_rs_uvm_bridge_pop_reclaimed_vas(void);
 extern u64 nv_rs_uvm_bridge_pop_unconfirmed_vas(void);
 extern bool nv_rs_uvm_bridge_vas_gpu_uuid(u64 va_space, u8 *uuid_out);
@@ -37,7 +38,7 @@ extern void nv_rs_uvm_retain_commit(void *handle, const u8 *uuid, void *cpu_ptr,
 extern u32 nv_rs_uvm_iface_session_create(u64 *session_out, void *platform_out);
 extern u32 nv_rs_uvm_iface_session_destroy(u64 session);
 extern u32 nv_rs_uvm_iface_device_create(u64 session, const u8 *uuid, u64 *device_out);
-extern void nv_rs_uvm_iface_device_destroy(u64 device);
+extern u32 nv_rs_uvm_iface_device_destroy(u64 device);
 extern u32 nv_rs_uvm_iface_get_gpu_info(const u8 *uuid, const void *client_info, void *out_info);
 extern u32 nv_rs_uvm_iface_get_fb_info(u64 device, void *out_info);
 extern u32 nv_rs_uvm_iface_get_ecc_info(u64 device, void *out_info);
@@ -147,8 +148,10 @@ struct nv_rs_bridge_handle_gpu {
 struct nv_rs_bridge_mem {
 	bool used;
 	bool reserved;
+	bool freeing;
 	bool quarantined;
 	bool pages_exact;
+	u64 gen;
 	int gpu_idx;
 	u64 gpu_gen;
 	NvProcessorUuid gpu_uuid;
@@ -199,6 +202,7 @@ struct nv_rs_bridge_quarantine {
 
 static DEFINE_MUTEX(g_bridge_lock);
 static u64 g_bridge_gpu_gen;
+static u64 g_bridge_mem_gen;
 static struct nv_rs_bridge_gpu g_bridge_gpus[MAX_BRIDGE_GPUS];
 static struct nv_rs_bridge_handle_gpu g_bridge_devs[NV_RS_BRIDGE_MAX_DEVS];
 static struct nv_rs_bridge_handle_gpu g_bridge_vas[NV_RS_BRIDGE_MAX_VAS];
@@ -414,14 +418,14 @@ static void bridge_handle_map_del_session_cascade(u64 session)
 	mutex_unlock(&g_bridge_lock);
 }
 
-static void bridge_gpu_set_bar0(int gpu_idx, u64 bar0_vaddr)
+static void bridge_gpu_set_bar0(int gpu_idx, u64 gpu_gen, u64 bar0_vaddr)
 {
 	bool start_poll = false;
 
-	if (bar0_vaddr == 0 || gpu_idx < 0 || gpu_idx >= MAX_BRIDGE_GPUS)
+	if (bar0_vaddr == 0 || gpu_idx < 0 || gpu_idx >= MAX_BRIDGE_GPUS || gpu_gen == 0)
 		return;
 	mutex_lock(&g_bridge_lock);
-	if (g_bridge_gpus[gpu_idx].registered) {
+	if (g_bridge_gpus[gpu_idx].registered && g_bridge_gpus[gpu_idx].gen == gpu_gen) {
 		g_bridge_gpus[gpu_idx].bar0_vaddr = bar0_vaddr;
 		start_poll = true;
 	}
@@ -592,6 +596,21 @@ static void bridge_quarantine_commit(struct nv_rs_bridge_quarantine *q, int gpu_
 		return;
 	}
 	mutex_lock(&g_bridge_lock);
+	if (uuid && nv_rs_uvm_bridge_gpu_is_quiesced(uuid->uuid)) {
+		if (q->from_static_pool) {
+			q->reserved = false;
+			q->used = false;
+		}
+		mutex_unlock(&g_bridge_lock);
+		nv_rs_uvm_retain_free(retain_rec);
+		if (pages_exact)
+			free_pages_exact(cpu_ptr, alloc_size);
+		else
+			kvfree(cpu_ptr);
+		if (!q->from_static_pool)
+			kfree(q);
+		return;
+	}
 	bridge_quarantine_commit_locked(q, gpu_idx, gpu_gen, uuid, va_space, cpu_ptr, alloc_size,
 					pages_exact, retain_rec);
 	mutex_unlock(&g_bridge_lock);
@@ -639,8 +658,10 @@ static void bridge_mem_commit(int slot, u64 va_space, u64 gpu_va, int gpu_idx, u
 	mutex_lock(&g_bridge_lock);
 	g_bridge_mems[slot].used = true;
 	g_bridge_mems[slot].reserved = false;
+	g_bridge_mems[slot].freeing = false;
 	g_bridge_mems[slot].quarantined = false;
 	g_bridge_mems[slot].pages_exact = pages_exact;
+	g_bridge_mems[slot].gen = ++g_bridge_mem_gen;
 	g_bridge_mems[slot].gpu_idx = gpu_idx;
 	g_bridge_mems[slot].gpu_gen = gpu_gen;
 	if (uuid) {
@@ -662,45 +683,73 @@ static void *bridge_mem_find(u64 va_space, u64 gpu_va)
 {
 	int i;
 	void *ptr = NULL;
+	u64 best_gen = 0;
 
 	mutex_lock(&g_bridge_lock);
 	for (i = 0; i < NV_RS_BRIDGE_MAX_MEM_ALLOCS; i++) {
 		if (g_bridge_mems[i].used &&
 		    !g_bridge_mems[i].reserved &&
+		    !g_bridge_mems[i].freeing &&
 		    !g_bridge_mems[i].quarantined &&
 		    g_bridge_mems[i].va_space == va_space &&
-		    g_bridge_mems[i].gpu_va == gpu_va) {
+		    g_bridge_mems[i].gpu_va == gpu_va &&
+		    g_bridge_mems[i].gen >= best_gen) {
+			best_gen = g_bridge_mems[i].gen;
 			ptr = g_bridge_mems[i].cpu_ptr;
-			break;
 		}
 	}
 	mutex_unlock(&g_bridge_lock);
 	return ptr;
 }
 
-static void bridge_mem_remove(u64 va_space, u64 gpu_va)
+/* Claims the exact live backing slot + generation for an in-flight MemoryFree BEFORE
+ * releasing the VA in Rust so a concurrent replacement allocation reusing (va_space, gpu_va)
+ * can never be matched or removed by this free. */
+static int bridge_mem_begin_free(u64 va_space, u64 gpu_va, u64 *gen_out)
 {
-	int i;
-	void *ptr = NULL;
-	void *retain_rec = NULL;
-	size_t sz = 0;
-	bool exact = false;
+	int i, slot = -1;
+	u64 gen = 0;
 
 	mutex_lock(&g_bridge_lock);
 	for (i = 0; i < NV_RS_BRIDGE_MAX_MEM_ALLOCS; i++) {
 		if (g_bridge_mems[i].used &&
 		    !g_bridge_mems[i].reserved &&
+		    !g_bridge_mems[i].freeing &&
 		    !g_bridge_mems[i].quarantined &&
 		    g_bridge_mems[i].va_space == va_space &&
 		    g_bridge_mems[i].gpu_va == gpu_va) {
-			ptr = g_bridge_mems[i].cpu_ptr;
-			retain_rec = g_bridge_mems[i].retain_rec;
-			sz = g_bridge_mems[i].alloc_size;
-			exact = g_bridge_mems[i].pages_exact;
-			memset(&g_bridge_mems[i], 0, sizeof(g_bridge_mems[i]));
-			g_bridge_mems[i].gpu_idx = -1;
+			g_bridge_mems[i].freeing = true;
+			slot = i;
+			gen = g_bridge_mems[i].gen;
 			break;
 		}
+	}
+	mutex_unlock(&g_bridge_lock);
+	if (gen_out)
+		*gen_out = gen;
+	return slot;
+}
+
+static void bridge_mem_remove_gen(int slot, u64 gen)
+{
+	void *ptr = NULL;
+	void *retain_rec = NULL;
+	size_t sz = 0;
+	bool exact = false;
+
+	if (slot < 0 || slot >= NV_RS_BRIDGE_MAX_MEM_ALLOCS || gen == 0)
+		return;
+	mutex_lock(&g_bridge_lock);
+	if (g_bridge_mems[slot].used &&
+	    !g_bridge_mems[slot].reserved &&
+	    !g_bridge_mems[slot].quarantined &&
+	    g_bridge_mems[slot].gen == gen) {
+		ptr = g_bridge_mems[slot].cpu_ptr;
+		retain_rec = g_bridge_mems[slot].retain_rec;
+		sz = g_bridge_mems[slot].alloc_size;
+		exact = g_bridge_mems[slot].pages_exact;
+		memset(&g_bridge_mems[slot], 0, sizeof(g_bridge_mems[slot]));
+		g_bridge_mems[slot].gpu_idx = -1;
 	}
 	mutex_unlock(&g_bridge_lock);
 	nv_rs_uvm_retain_free(retain_rec);
@@ -753,40 +802,39 @@ static void bridge_mem_drain_vas(u64 va_space)
 	}
 }
 
-static void bridge_mem_quarantine_one(u64 va_space, u64 gpu_va)
+static void bridge_mem_quarantine_gen(int slot, u64 gen)
 {
-	struct nv_rs_bridge_quarantine *q = bridge_quarantine_reserve();
+	struct nv_rs_bridge_quarantine *q;
 	bool consumed = false;
 	void *unused_retain = NULL;
-	int i;
 
+	if (slot < 0 || slot >= NV_RS_BRIDGE_MAX_MEM_ALLOCS || gen == 0)
+		return;
+	q = bridge_quarantine_reserve();
 	mutex_lock(&g_bridge_lock);
-	for (i = 0; i < NV_RS_BRIDGE_MAX_MEM_ALLOCS; i++) {
-		if (g_bridge_mems[i].used &&
-		    !g_bridge_mems[i].reserved &&
-		    !g_bridge_mems[i].quarantined &&
-		    g_bridge_mems[i].va_space == va_space &&
-		    g_bridge_mems[i].gpu_va == gpu_va) {
-			if (!g_bridge_mems[i].cpu_ptr) {
-				unused_retain = g_bridge_mems[i].retain_rec;
-				memset(&g_bridge_mems[i], 0, sizeof(g_bridge_mems[i]));
-				g_bridge_mems[i].gpu_idx = -1;
-			} else if (q) {
-				bridge_quarantine_commit_locked(
-					q, g_bridge_mems[i].gpu_idx, g_bridge_mems[i].gpu_gen,
-					g_bridge_mems[i].has_uuid ? &g_bridge_mems[i].gpu_uuid : NULL,
-					va_space, g_bridge_mems[i].cpu_ptr,
-					g_bridge_mems[i].alloc_size, g_bridge_mems[i].pages_exact,
-					g_bridge_mems[i].retain_rec);
-				consumed = true;
-				memset(&g_bridge_mems[i], 0, sizeof(g_bridge_mems[i]));
-				g_bridge_mems[i].gpu_idx = -1;
-			} else {
-				/* Retain backing + retain_rec in-place so drain/unload never loses it. */
-				g_bridge_mems[i].quarantined = true;
-				g_bridge_mems[i].gpu_va = 0;
-			}
-			break;
+	if (g_bridge_mems[slot].used &&
+	    !g_bridge_mems[slot].reserved &&
+	    !g_bridge_mems[slot].quarantined &&
+	    g_bridge_mems[slot].gen == gen) {
+		if (!g_bridge_mems[slot].cpu_ptr) {
+			unused_retain = g_bridge_mems[slot].retain_rec;
+			memset(&g_bridge_mems[slot], 0, sizeof(g_bridge_mems[slot]));
+			g_bridge_mems[slot].gpu_idx = -1;
+		} else if (q) {
+			bridge_quarantine_commit_locked(
+				q, g_bridge_mems[slot].gpu_idx, g_bridge_mems[slot].gpu_gen,
+				g_bridge_mems[slot].has_uuid ? &g_bridge_mems[slot].gpu_uuid : NULL,
+				g_bridge_mems[slot].va_space, g_bridge_mems[slot].cpu_ptr,
+				g_bridge_mems[slot].alloc_size, g_bridge_mems[slot].pages_exact,
+				g_bridge_mems[slot].retain_rec);
+			consumed = true;
+			memset(&g_bridge_mems[slot], 0, sizeof(g_bridge_mems[slot]));
+			g_bridge_mems[slot].gpu_idx = -1;
+		} else {
+			/* Retain backing + retain_rec in-place so drain/unload never loses it. */
+			g_bridge_mems[slot].freeing = false;
+			g_bridge_mems[slot].quarantined = true;
+			g_bridge_mems[slot].gpu_va = 0;
 		}
 	}
 	mutex_unlock(&g_bridge_lock);
@@ -883,60 +931,56 @@ static void bridge_quarantine_free_list(struct list_head *to_free)
 	}
 }
 
-static bool bridge_gpu_matches(int entry_idx, u64 entry_gen, bool entry_has_uuid,
-			       const NvProcessorUuid *entry_uuid, int gpu_idx, u64 gpu_gen,
-			       const NvProcessorUuid *uuid)
+static bool bridge_gpu_matches_quiesced_gen(int entry_idx, u64 entry_gen, bool entry_has_uuid,
+					    const NvProcessorUuid *entry_uuid, int gpu_idx,
+					    u64 max_gen, const NvProcessorUuid *uuid)
 {
+	if (max_gen == 0 || entry_gen == 0 || entry_gen > max_gen)
+		return false;
 	if (entry_has_uuid && uuid &&
 	    memcmp(entry_uuid->uuid, uuid->uuid, sizeof(uuid->uuid)) == 0)
 		return true;
-	if (gpu_idx >= 0 && gpu_gen != 0 && entry_idx == gpu_idx && entry_gen == gpu_gen)
+	if (gpu_idx >= 0 && entry_idx == gpu_idx && entry_gen == max_gen)
 		return true;
 	return false;
 }
 
-static void bridge_quarantine_drain(int gpu_idx, u64 gpu_gen, const NvProcessorUuid *uuid)
+/* Drains all quarantined backing for a GPU up to `max_gen`. Caller MUST hold `g_bridge_lock`
+ * and MUST have confirmed hardware quiescence via `nv_rs_uvm_bridge_gpu_is_quiesced()` while
+ * holding `g_bridge_lock`. */
+static void bridge_quarantine_drain_locked(int gpu_idx, u64 max_gen, const NvProcessorUuid *uuid)
 {
-	LIST_HEAD(to_free);
 	struct nv_rs_bridge_quarantine *q, *tmp;
+	int i;
 
-	mutex_lock(&g_bridge_lock);
 	list_for_each_entry_safe(q, tmp, &g_bridge_quarantine, node) {
-		if (bridge_gpu_matches(q->gpu_idx, q->gpu_gen, q->has_uuid, &q->gpu_uuid,
-				       gpu_idx, gpu_gen, uuid))
-			list_move_tail(&q->node, &to_free);
-	}
-	mutex_unlock(&g_bridge_lock);
-	bridge_quarantine_free_list(&to_free);
+		void *ptr;
+		void *retain_rec;
+		size_t sz;
+		bool exact;
 
-	/* Also drain any in-place quarantined mem/channel records for this quiesced GPU. */
-	for (;;) {
-		int i;
-		bool found = false;
-		void *ptr = NULL;
-		void *retain_rec = NULL;
-		size_t sz = 0;
-		bool exact = false;
-
-		mutex_lock(&g_bridge_lock);
-		for (i = 0; i < NV_RS_BRIDGE_MAX_MEM_ALLOCS; i++) {
-			if (g_bridge_mems[i].used && g_bridge_mems[i].quarantined &&
-			    bridge_gpu_matches(g_bridge_mems[i].gpu_idx, g_bridge_mems[i].gpu_gen,
-					       g_bridge_mems[i].has_uuid, &g_bridge_mems[i].gpu_uuid,
-					       gpu_idx, gpu_gen, uuid)) {
-				ptr = g_bridge_mems[i].cpu_ptr;
-				retain_rec = g_bridge_mems[i].retain_rec;
-				sz = g_bridge_mems[i].alloc_size;
-				exact = g_bridge_mems[i].pages_exact;
-				memset(&g_bridge_mems[i], 0, sizeof(g_bridge_mems[i]));
-				g_bridge_mems[i].gpu_idx = -1;
-				found = true;
-				break;
-			}
+		if (!bridge_gpu_matches_quiesced_gen(q->gpu_idx, q->gpu_gen, q->has_uuid,
+						     &q->gpu_uuid, gpu_idx, max_gen, uuid))
+			continue;
+		list_del(&q->node);
+		ptr = q->cpu_ptr;
+		retain_rec = q->retain_rec;
+		sz = q->alloc_size;
+		exact = q->pages_exact;
+		if (q->from_static_pool) {
+			q->cpu_ptr = NULL;
+			q->retain_rec = NULL;
+			q->alloc_size = 0;
+			q->gpu_idx = -1;
+			q->gpu_gen = 0;
+			memset(&q->gpu_uuid, 0, sizeof(q->gpu_uuid));
+			q->has_uuid = false;
+			q->va_space = 0;
+			q->reserved = false;
+			q->used = false;
+		} else {
+			kfree(q);
 		}
-		mutex_unlock(&g_bridge_lock);
-		if (!found)
-			break;
 		nv_rs_uvm_retain_free(retain_rec);
 		if (ptr) {
 			if (exact)
@@ -946,42 +990,69 @@ static void bridge_quarantine_drain(int gpu_idx, u64 gpu_gen, const NvProcessorU
 		}
 	}
 
-	for (;;) {
-		int i;
-		bool found = false;
-		void *userd = NULL, *gpfifo = NULL;
-		void *userd_retain = NULL, *gpfifo_retain = NULL;
-		size_t userd_sz = 0, gpfifo_sz = 0;
+	for (i = 0; i < NV_RS_BRIDGE_MAX_MEM_ALLOCS; i++) {
+		if (g_bridge_mems[i].used && g_bridge_mems[i].quarantined &&
+		    bridge_gpu_matches_quiesced_gen(g_bridge_mems[i].gpu_idx,
+						    g_bridge_mems[i].gpu_gen,
+						    g_bridge_mems[i].has_uuid,
+						    &g_bridge_mems[i].gpu_uuid,
+						    gpu_idx, max_gen, uuid)) {
+			void *ptr = g_bridge_mems[i].cpu_ptr;
+			void *retain_rec = g_bridge_mems[i].retain_rec;
+			size_t sz = g_bridge_mems[i].alloc_size;
+			bool exact = g_bridge_mems[i].pages_exact;
 
-		mutex_lock(&g_bridge_lock);
-		for (i = 0; i < NV_RS_BRIDGE_MAX_CHANNELS; i++) {
-			if (g_bridge_chans[i].used && g_bridge_chans[i].quarantined &&
-			    bridge_gpu_matches(g_bridge_chans[i].gpu_idx, g_bridge_chans[i].gpu_gen,
-					       g_bridge_chans[i].has_uuid,
-					       &g_bridge_chans[i].gpu_uuid,
-					       gpu_idx, gpu_gen, uuid)) {
-				userd = g_bridge_chans[i].userd_cpu;
-				userd_sz = g_bridge_chans[i].userd_size;
-				userd_retain = g_bridge_chans[i].userd_retain;
-				gpfifo = g_bridge_chans[i].gpfifo_cpu;
-				gpfifo_sz = g_bridge_chans[i].gpfifo_size;
-				gpfifo_retain = g_bridge_chans[i].gpfifo_retain;
-				memset(&g_bridge_chans[i], 0, sizeof(g_bridge_chans[i]));
-				g_bridge_chans[i].gpu_idx = -1;
-				found = true;
-				break;
+			memset(&g_bridge_mems[i], 0, sizeof(g_bridge_mems[i]));
+			g_bridge_mems[i].gpu_idx = -1;
+			nv_rs_uvm_retain_free(retain_rec);
+			if (ptr) {
+				if (exact)
+					free_pages_exact(ptr, sz);
+				else
+					kvfree(ptr);
 			}
 		}
-		mutex_unlock(&g_bridge_lock);
-		if (!found)
-			break;
-		nv_rs_uvm_retain_free(userd_retain);
-		nv_rs_uvm_retain_free(gpfifo_retain);
-		if (userd)
-			free_pages_exact(userd, userd_sz);
-		if (gpfifo)
-			free_pages_exact(gpfifo, gpfifo_sz);
 	}
+
+	for (i = 0; i < NV_RS_BRIDGE_MAX_CHANNELS; i++) {
+		if (g_bridge_chans[i].used && g_bridge_chans[i].quarantined &&
+		    bridge_gpu_matches_quiesced_gen(g_bridge_chans[i].gpu_idx,
+						    g_bridge_chans[i].gpu_gen,
+						    g_bridge_chans[i].has_uuid,
+						    &g_bridge_chans[i].gpu_uuid,
+						    gpu_idx, max_gen, uuid)) {
+			void *userd = g_bridge_chans[i].userd_cpu;
+			size_t userd_sz = g_bridge_chans[i].userd_size;
+			void *userd_retain = g_bridge_chans[i].userd_retain;
+			void *gpfifo = g_bridge_chans[i].gpfifo_cpu;
+			size_t gpfifo_sz = g_bridge_chans[i].gpfifo_size;
+			void *gpfifo_retain = g_bridge_chans[i].gpfifo_retain;
+
+			memset(&g_bridge_chans[i], 0, sizeof(g_bridge_chans[i]));
+			g_bridge_chans[i].gpu_idx = -1;
+			nv_rs_uvm_retain_free(userd_retain);
+			nv_rs_uvm_retain_free(gpfifo_retain);
+			if (userd)
+				free_pages_exact(userd, userd_sz);
+			if (gpfifo)
+				free_pages_exact(gpfifo, gpfifo_sz);
+		}
+	}
+}
+
+/* Callback registered into nvidia_rs.ko so a later confirmed deactivate_runtime()
+ * releases GPU-scoped quarantine records still owned by the bridge after unregister. */
+static void bridge_on_gpu_quiesced(const u8 *uuid)
+{
+	NvProcessorUuid u;
+
+	if (!uuid)
+		return;
+	memcpy(u.uuid, uuid, sizeof(u.uuid));
+	mutex_lock(&g_bridge_lock);
+	if (nv_rs_uvm_bridge_gpu_is_quiesced(u.uuid))
+		bridge_quarantine_drain_locked(-1, g_bridge_gpu_gen, &u);
+	mutex_unlock(&g_bridge_lock);
 }
 
 static void bridge_quarantine_drain_vas(u64 va_space)
@@ -1302,8 +1373,12 @@ void nvUvmInterfaceUnregisterGpu(const NvProcessorUuid *gpuUuid)
 		}
 	}
 	nv_rs_uvm_iface_unregister_gpu(gpuUuid->uuid);
-	if (became_inactive && nv_rs_uvm_bridge_gpu_is_quiesced(gpuUuid->uuid))
-		bridge_quarantine_drain(idx, gpu_gen, gpuUuid);
+	if (became_inactive && idx >= 0 && gpu_gen != 0) {
+		mutex_lock(&g_bridge_lock);
+		if (nv_rs_uvm_bridge_gpu_is_quiesced(gpuUuid->uuid))
+			bridge_quarantine_drain_locked(idx, gpu_gen, gpuUuid);
+		mutex_unlock(&g_bridge_lock);
+	}
 }
 EXPORT_SYMBOL(nvUvmInterfaceUnregisterGpu);
 
@@ -1323,11 +1398,14 @@ EXPORT_SYMBOL(nvUvmInterfaceSessionCreate);
 
 NV_STATUS nvUvmInterfaceSessionDestroy(uvmGpuSessionHandle session)
 {
-	NV_STATUS st = nv_rs_uvm_iface_session_destroy(h2u(session));
+	NV_STATUS st;
 
+	do {
+		st = nv_rs_uvm_iface_session_destroy(h2u(session));
+		bridge_drain_parent_vas_queues();
+	} while (st == 0x0cU); /* NV_ERR_BUSY_RETRY */
 	if (st == NV_OK)
 		bridge_handle_map_del_session_cascade(h2u(session));
-	bridge_drain_parent_vas_queues();
 	return st;
 }
 EXPORT_SYMBOL(nvUvmInterfaceSessionDestroy);
@@ -1365,9 +1443,14 @@ EXPORT_SYMBOL(nvUvmInterfaceDeviceCreate);
 
 void nvUvmInterfaceDeviceDestroy(uvmGpuDeviceHandle device)
 {
-	nv_rs_uvm_iface_device_destroy(h2u(device));
-	bridge_handle_map_del_device_cascade(h2u(device));
-	bridge_drain_parent_vas_queues();
+	NV_STATUS st;
+
+	do {
+		st = nv_rs_uvm_iface_device_destroy(h2u(device));
+		bridge_drain_parent_vas_queues();
+	} while (st == 0x0cU); /* NV_ERR_BUSY_RETRY */
+	if (st == NV_OK)
+		bridge_handle_map_del_device_cascade(h2u(device));
 }
 EXPORT_SYMBOL(nvUvmInterfaceDeviceDestroy);
 
@@ -1464,6 +1547,13 @@ NV_STATUS nvUvmInterfaceMemoryAllocFB(uvmGpuAddressSpaceHandle vaSpace,
 	if (length > 0) {
 		if (!nv_rs_uvm_bridge_vas_gpu_uuid(h2u(vaSpace), gpu_uuid.uuid))
 			return 0x33U; /* NV_ERR_INVALID_OBJECT_HANDLE */
+		mutex_lock(&g_bridge_lock);
+		gpu_idx = bridge_gpu_find_locked(&gpu_uuid);
+		if (gpu_idx >= 0)
+			gpu_gen = g_bridge_gpus[gpu_idx].gen;
+		mutex_unlock(&g_bridge_lock);
+		if (gpu_idx < 0 || gpu_gen == 0)
+			return 0x33U; /* NV_ERR_INVALID_OBJECT_PARENT */
 		mem_slot = bridge_mem_reserve();
 		if (mem_slot < 0)
 			return 0x51U; /* NV_ERR_NO_MEMORY */
@@ -1478,8 +1568,6 @@ NV_STATUS nvUvmInterfaceMemoryAllocFB(uvmGpuAddressSpaceHandle vaSpace,
 			bridge_mem_release_reserved(mem_slot);
 			return 0x51U; /* NV_ERR_NO_MEMORY */
 		}
-		gpu_idx = bridge_handle_map_get(g_bridge_vas, NV_RS_BRIDGE_MAX_VAS, h2u(vaSpace),
-						&gpu_gen);
 	}
 	st = nv_rs_uvm_iface_memory_alloc_fb(h2u(vaSpace), length, gpuPointer, allocInfo);
 	if (st == NV_OK) {
@@ -1527,6 +1615,13 @@ NV_STATUS nvUvmInterfaceMemoryAllocSys(uvmGpuAddressSpaceHandle vaSpace,
 		num_pages = (u64)(alloc_sz >> PAGE_SHIFT);
 		if (!nv_rs_uvm_bridge_vas_gpu_uuid(h2u(vaSpace), gpu_uuid.uuid))
 			return 0x33U; /* NV_ERR_INVALID_OBJECT_HANDLE */
+		mutex_lock(&g_bridge_lock);
+		gpu_idx = bridge_gpu_find_locked(&gpu_uuid);
+		if (gpu_idx >= 0)
+			gpu_gen = g_bridge_gpus[gpu_idx].gen;
+		mutex_unlock(&g_bridge_lock);
+		if (gpu_idx < 0 || gpu_gen == 0)
+			return 0x33U; /* NV_ERR_INVALID_OBJECT_PARENT */
 		mem_slot = bridge_mem_reserve();
 		if (mem_slot < 0)
 			return 0x51U; /* NV_ERR_NO_MEMORY */
@@ -1562,8 +1657,6 @@ NV_STATUS nvUvmInterfaceMemoryAllocSys(uvmGpuAddressSpaceHandle vaSpace,
 				? (u64)PFN_PHYS(vmalloc_to_pfn(p))
 				: (u64)virt_to_phys(p);
 		}
-		gpu_idx = bridge_handle_map_get(g_bridge_vas, NV_RS_BRIDGE_MAX_VAS, h2u(vaSpace),
-						&gpu_gen);
 	}
 
 	st = nv_rs_uvm_iface_memory_alloc_sys(h2u(vaSpace), length, phys_arr, num_pages, gpuPointer, allocInfo);
@@ -1666,12 +1759,14 @@ EXPORT_SYMBOL(nvUvmInterfacePmaPinPages);
 
 void nvUvmInterfaceMemoryFree(uvmGpuAddressSpaceHandle vaSpace, UvmGpuPointer gpuPointer)
 {
+	u64 mem_gen = 0;
+	int slot = bridge_mem_begin_free(h2u(vaSpace), gpuPointer, &mem_gen);
 	NV_STATUS st = nv_rs_uvm_iface_memory_free(h2u(vaSpace), gpuPointer);
 
 	if (st == NV_OK)
-		bridge_mem_remove(h2u(vaSpace), gpuPointer);
+		bridge_mem_remove_gen(slot, mem_gen);
 	else
-		bridge_mem_quarantine_one(h2u(vaSpace), gpuPointer);
+		bridge_mem_quarantine_gen(slot, mem_gen);
 }
 EXPORT_SYMBOL(nvUvmInterfaceMemoryFree);
 
@@ -1778,6 +1873,13 @@ NV_STATUS nvUvmInterfaceChannelAllocate(const uvmGpuTsgHandle tsg,
 		return NV_ERR_INVALID_ARGUMENT;
 	if (!nv_rs_uvm_bridge_tsg_gpu_uuid(h2u(tsg), gpu_uuid.uuid))
 		return 0x33U; /* NV_ERR_INVALID_OBJECT_HANDLE */
+	mutex_lock(&g_bridge_lock);
+	gpu_idx = bridge_gpu_find_locked(&gpu_uuid);
+	if (gpu_idx >= 0)
+		gpu_gen = g_bridge_gpus[gpu_idx].gen;
+	mutex_unlock(&g_bridge_lock);
+	if (gpu_idx < 0 || gpu_gen == 0)
+		return 0x33U; /* NV_ERR_INVALID_OBJECT_PARENT */
 	chan_slot = bridge_chan_reserve();
 	if (chan_slot < 0)
 		return 0x51U; /* NV_ERR_NO_MEMORY */
@@ -1810,7 +1912,6 @@ NV_STATUS nvUvmInterfaceChannelAllocate(const uvmGpuTsgHandle tsg,
 	}
 	userd_phys = (u64)virt_to_phys(userd_cpu);
 	gpfifo_phys = (u64)virt_to_phys(gpfifo_cpu);
-	gpu_idx = bridge_handle_map_get(g_bridge_tsgs, NV_RS_BRIDGE_MAX_TSGS, h2u(tsg), &gpu_gen);
 
 	st = nv_rs_uvm_iface_channel_allocate(h2u(tsg), allocParams, userd_phys, gpfifo_phys,
 					      gpfifo_sz, &h, &hw_runlist, &hw_chid, &bar0_vaddr);
@@ -1848,12 +1949,8 @@ NV_STATUS nvUvmInterfaceChannelAllocate(const uvmGpuTsgHandle tsg,
 		? (volatile NvU32 *)((u8 *)(uintptr_t)bar0_vaddr + 0x810090)
 		: &bc->work_submit;
 	channelInfo->workSubmissionToken = hw_chid;
-	if (bar0_vaddr != 0) {
-		int gpu_idx = bridge_handle_map_get(g_bridge_tsgs, NV_RS_BRIDGE_MAX_TSGS, h2u(tsg),
-						    NULL);
-
-		bridge_gpu_set_bar0(gpu_idx, bar0_vaddr);
-	}
+	if (bar0_vaddr != 0)
+		bridge_gpu_set_bar0(gpu_idx, gpu_gen, bar0_vaddr);
 	UVM_TRACE("ChannelAllocate(tsg=0x%llx, ch=0x%llx, rl=%u, chid=%u) -> st=0x%x",
 		  h2u(tsg), h, hw_runlist, hw_chid, st);
 	return st;
@@ -1994,21 +2091,22 @@ EXPORT_SYMBOL(nvUvmInterfaceOwnPageFaultIntr);
 NV_STATUS nvUvmInterfaceInitFaultInfo(uvmGpuDeviceHandle device, UvmGpuFaultInfo *pFaultInfo)
 {
 	u32 rep_sz = 0, non_rep_sz = 0, handle = 0;
-	u64 bar0_vaddr = 0, ring_cpu = 0;
+	u64 bar0_vaddr = 0, ring_cpu = 0, gpu_gen = 0;
+	int gpu_idx;
 	NV_STATUS st;
 
 	if (!pFaultInfo)
 		return NV_ERR_INVALID_ARGUMENT;
+	gpu_idx = bridge_handle_map_get(g_bridge_devs, NV_RS_BRIDGE_MAX_DEVS,
+					h2u(device), &gpu_gen);
 	st = nv_rs_uvm_iface_init_fault_info(h2u(device), &rep_sz, &non_rep_sz,
 					     &bar0_vaddr, &ring_cpu, &handle);
 	if (st == NV_OK) {
 		memset(pFaultInfo, 0, sizeof(*pFaultInfo));
 		if (bar0_vaddr != 0) {
 			u8 *bar0 = (u8 *)(uintptr_t)bar0_vaddr;
-			int gpu_idx = bridge_handle_map_get(g_bridge_devs, NV_RS_BRIDGE_MAX_DEVS,
-							    h2u(device), NULL);
 
-			bridge_gpu_set_bar0(gpu_idx, bar0_vaddr);
+			bridge_gpu_set_bar0(gpu_idx, gpu_gen, bar0_vaddr);
 			/* Exact GV100 register mappings verified via REA _nv040801rm
 			 * (kmmufaultbufferGetRegisterMappings_GV100). */
 			pFaultInfo->replayable.pFaultBufferGet = (volatile NvU32 *)(bar0 + 0x100e40);
@@ -2625,6 +2723,7 @@ EXPORT_SYMBOL(nv_vma_start_write);
 
 static void __exit nv_rs_uvm_bridge_exit(void)
 {
+	nv_rs_uvm_bridge_register_quiesce_cb(NULL);
 	atomic_set(&g_pbdma_poll_active, 0);
 	cancel_delayed_work_sync(&g_pbdma_work);
 
@@ -2761,6 +2860,7 @@ static void __exit nv_rs_uvm_bridge_exit(void)
 
 static int __init nv_rs_uvm_bridge_init(void)
 {
+	nv_rs_uvm_bridge_register_quiesce_cb(bridge_on_gpu_quiesced);
 	return 0;
 }
 

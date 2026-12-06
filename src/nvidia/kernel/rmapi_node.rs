@@ -1880,7 +1880,7 @@ pub(crate) unsafe fn activate_runtime(
                 last: video_last,
             });
         }
-        (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).activate(
+        let activated = (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).activate(
             gpu_id,
             pci,
             main_ctx_size,
@@ -1889,6 +1889,12 @@ pub(crate) unsafe fn activate_runtime(
             golden,
             &node.classes.channels,
         );
+        if !activated {
+            if let Some(facts) = node.gpus.facts_mut(gpu_id) {
+                facts.video = None;
+            }
+            return false;
+        }
         if nvlink_ready {
             let engines = &mut *ptr::addr_of_mut!(LIVE_ENGINES);
             engines.set_nvlink_ready_and_train(gpu_id, &node.classes.channels);
@@ -2231,9 +2237,11 @@ pub(crate) unsafe fn deactivate_runtime(pci: *mut core::ffi::c_void) -> bool {
         if gpu_id == u32::MAX {
             return false;
         }
+        let mut gpu_uuid = crate::uvm_interface_ffi::gpu_uuid_for_id(gpu_id);
         nv_rs_rm_api_unlock();
         unsafe extern "C" {
             fn nv_rs_rmapi_revoke_runtime_userd(gpu_id: u32, pm_lost: bool);
+            fn nv_rs_uvm_release_retained_backing_uuid(uuid: *const u8);
         }
         nv_rs_rmapi_revoke_runtime_userd(gpu_id, false);
         nv_rs_rmapi_node_lock();
@@ -2255,14 +2263,21 @@ pub(crate) unsafe fn deactivate_runtime(pci: *mut core::ffi::c_void) -> bool {
                     .release_dma_quarantine_for_gpu(gpu_id, &mut os);
             }
             if let Some(facts) = node.gpus.facts_mut(gpu_id) {
+                if gpu_uuid.is_none() && facts.uuid.iter().any(|&b| b != 0) {
+                    gpu_uuid = Some(facts.uuid);
+                }
                 facts.video = None;
             }
         }
         nv_rs_rmapi_node_unlock();
+        if quiesced {
+            if let Some(uuid) = gpu_uuid {
+                nv_rs_uvm_release_retained_backing_uuid(uuid.as_ptr());
+            }
+        }
         nv_rs_rm_api_lock();
         if quiesced {
             crate::uvm_interface_ffi::reclaim_quarantined_allocs_for_gpu(gpu_id);
-            crate::uvm_interface_ffi::release_retained_uvm_backing_for_gpu(gpu_id);
         }
         quiesced
     }

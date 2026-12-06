@@ -877,14 +877,29 @@ impl LiveEngine {
         self.rd32_checked(reg).is_some_and(|after| (after & 1) == 0)
     }
 
-    fn resume_confirmed_channels(&mut self, channels: &[(u32, u32, u64)]) -> bool {
+    fn resume_confirmed_channels(
+        &mut self,
+        channels: &[(u32, u32, u64)],
+        was_enabled: &[bool],
+    ) -> bool {
         let mut all_ok = true;
-        for &(_, hw_chid, inst) in channels {
+        for (idx, &(_, hw_chid, inst)) in channels.iter().enumerate() {
             if inst == 0 {
                 continue;
             }
-            if self.is_pdb_unconfirmed(hw_chid) || !self.enable_channel_checked(hw_chid) {
+            if self.is_pdb_unconfirmed(hw_chid) {
                 all_ok = false;
+                continue;
+            }
+            if was_enabled.get(idx).copied().unwrap_or(false) {
+                if !self.enable_channel_checked(hw_chid) {
+                    all_ok = false;
+                }
+            } else {
+                let reg = CCSR_BASE + 4 + 8 * u64::from(hw_chid);
+                if !self.rd32_checked(reg).is_some_and(|cur| (cur & 1) == 0) {
+                    all_ok = false;
+                }
             }
         }
         all_ok
@@ -1631,11 +1646,29 @@ impl LiveEngine {
         ok
     }
 
+    /// Returns `true` iff `[va_base, va_base + pages * 4096)` stays completely inside a single
+    /// 512 MiB MMU v2 `PDE0` window (`va >> 29`) without overflowing or wrapping slot 0.
+    fn v2_span_within_single_pde0(va_base: u64, pages: u64) -> bool {
+        if pages == 0 {
+            return false;
+        }
+        let Some(bytes) = pages.checked_mul(0x1000) else {
+            return false;
+        };
+        let Some(last) = va_base.checked_add(bytes - 1) else {
+            return false;
+        };
+        (va_base >> 29) == (last >> 29)
+    }
+
     /// Clears `pages` 4 KiB MMU v2 PTEs starting at `va_base` through `pde0` using checked
-    /// PRAMIN reads/writes and flushes the bus. Returns `true` only if every PDE read and PTE
-    /// clear succeeded (caller performs TLB invalidation and maps to `UvmMapOutcome`).
+    /// PRAMIN reads/writes and flushes the bus. Returns `true` only if the span fits within a
+    /// single 512 MiB `PDE0` window and every PDE read and PTE clear succeeded.
     #[inline(never)]
     fn clear_v2_pde0_ptes_checked(&mut self, pde0: u64, va_base: u64, pages: u64) -> bool {
+        if !Self::v2_span_within_single_pde0(va_base, pages) {
+            return false;
+        }
         let mut cleared_ok = true;
         let mut cleared = 0u64;
         while cleared < pages {
@@ -1686,6 +1719,11 @@ impl LiveEngine {
             };
         }
         let pages = bytes.div_ceil(0x1000);
+        if !self.arch_mode.is_maxwell() && !Self::v2_span_within_single_pde0(va_base, pages) {
+            return UvmMapOutcome::FailedUnconfirmedRollback {
+                ptes_cleared: false,
+            };
+        }
         let cleared_ok = if self.arch_mode.is_maxwell() {
             self.clear_v1_ptes(pde3, va_base, pages)
         } else {
@@ -1810,6 +1848,9 @@ impl LiveEngine {
         // PTE flags: VALID=1, VID=0<<1 or SYS_COH=2<<1, VOL=1<<3 for sysmem.
         let pte_flags: u64 = if is_video { 0x01 } else { 0x0d };
         let total_pages = bytes.div_ceil(0x1000);
+        if !Self::v2_span_within_single_pde0(va_base, total_pages) {
+            return UvmMapOutcome::FailedRolledBack;
+        }
         let mut mapped = 0u64;
         while mapped < total_pages {
             let va = va_base + mapped * 0x1000;
@@ -1931,6 +1972,9 @@ impl LiveEngine {
         // PTE flags: VALID=1 | SYS_COH=2<<1 | VOL=1<<3 = 0x0d.
         let pte_flags: u64 = 0x0d;
         let total_pages = page_phys.len() as u64;
+        if !Self::v2_span_within_single_pde0(va_base, total_pages) {
+            return UvmMapOutcome::FailedRolledBack;
+        }
         let mut mapped = 0u64;
         while mapped < total_pages {
             let va = va_base + mapped * 0x1000;
@@ -2585,15 +2629,17 @@ impl LiveEngine {
         old_word_204: u32,
         old_va_limit_208: u64,
         channels: &[(u32, u32, u64)],
+        was_enabled: &[bool],
     ) -> SetPageDirOutcome {
         let mut restored_ok = true;
         for &(_, _, inst) in channels {
-            if inst != 0
-                && (!self.pramin_write32_checked(inst + 0x200, old_word_200)
-                    || !self.pramin_write32_checked(inst + 0x204, old_word_204)
-                    || !self.pramin_write64_checked(inst + 0x208, old_va_limit_208))
-            {
-                restored_ok = false;
+            if inst != 0 {
+                let w0 = self.pramin_write32_checked(inst + 0x200, old_word_200);
+                let w1 = self.pramin_write32_checked(inst + 0x204, old_word_204);
+                let w2 = self.pramin_write64_checked(inst + 0x208, old_va_limit_208);
+                if !(w0 && w1 && w2) {
+                    restored_ok = false;
+                }
             }
         }
         self.flush_bus();
@@ -2606,7 +2652,7 @@ impl LiveEngine {
                     self.clear_pdb_unconfirmed(hw_chid);
                 }
             }
-            if self.resume_confirmed_channels(channels) {
+            if self.resume_confirmed_channels(channels, was_enabled) {
                 return SetPageDirOutcome::FailedRolledBack;
             }
         }
@@ -2649,6 +2695,13 @@ impl LiveEngine {
             let any_prior_unconfirmed = channels
                 .iter()
                 .any(|&(_, ch, inst)| inst != 0 && self.is_pdb_unconfirmed(ch));
+            if channels.len() > 64 {
+                return if any_prior_unconfirmed {
+                    SetPageDirOutcome::FailedUnconfirmed
+                } else {
+                    SetPageDirOutcome::FailedRolledBack
+                };
+            }
             // Reserve PDB uncertainty marker capacity BEFORE touching channel state or PDBs
             // so `mark_pdb_unconfirmed` cannot fail mid-switch.
             if !self.reserve_pdb_unconfirmed(channels) {
@@ -2658,24 +2711,44 @@ impl LiveEngine {
                     SetPageDirOutcome::FailedRolledBack
                 };
             }
+            // Snapshot each bound channel's original CCSR enabled state before disabling any
+            // channel so neither rollback nor success enables a channel that entered disabled.
+            let mut was_enabled = [false; 64];
+            for (i, &(_, hw_chid, inst)) in channels.iter().enumerate() {
+                if inst == 0 {
+                    continue;
+                }
+                let reg = CCSR_BASE + 4 + 8 * u64::from(hw_chid);
+                let Some(cur) = self.rd32_checked(reg) else {
+                    return if any_prior_unconfirmed {
+                        SetPageDirOutcome::FailedUnconfirmed
+                    } else {
+                        SetPageDirOutcome::FailedRolledBack
+                    };
+                };
+                was_enabled[i] = (cur & 1) != 0;
+            }
             // 1. Quiesce all affected channels BEFORE modifying live PDBs.
             let mut disabled_any = false;
             for (i, &(hw_tsg_id, hw_chid, inst)) in channels.iter().enumerate() {
                 if inst == 0 {
                     continue;
                 }
-                if !self.disable_channel_checked(hw_chid) {
+                if was_enabled[i] && !self.disable_channel_checked(hw_chid) {
                     // Include the current channel (`..=i`) because its CCSR disable write may
                     // have succeeded even though readback failed; only report confirmed rollback
-                    // after its original enabled state is restored and verified.
-                    let resumed = self.resume_confirmed_channels(&channels[..=i]);
+                    // after every originally-enabled channel's state is restored and verified.
+                    let resumed =
+                        self.resume_confirmed_channels(&channels[..=i], &was_enabled[..=i]);
                     return if !any_prior_unconfirmed && resumed {
                         SetPageDirOutcome::FailedRolledBack
                     } else {
                         SetPageDirOutcome::FailedUnconfirmed
                     };
                 }
-                disabled_any = true;
+                if was_enabled[i] {
+                    disabled_any = true;
+                }
                 if self.preempt_group(gpu_id, hw_tsg_id, true, None) != status::OK {
                     // Leave affected channels disabled and marked unconfirmed until a later
                     // switch or rollback confirms a known PDB + TLB flush.
@@ -2698,7 +2771,7 @@ impl LiveEngine {
                     self.pramin_read32_checked(old_pde3 + off),
                     self.pramin_read32_checked(old_pde3 + off + 4),
                 ) else {
-                    let resumed = self.resume_confirmed_channels(channels);
+                    let resumed = self.resume_confirmed_channels(channels, &was_enabled[..channels.len()]);
                     return if !any_prior_unconfirmed && resumed {
                         SetPageDirOutcome::FailedRolledBack
                     } else {
@@ -2709,7 +2782,7 @@ impl LiveEngine {
                     && (!self.pramin_write32_checked(new_pde3 + off, lo)
                         || !self.pramin_write32_checked(new_pde3 + off + 4, hi))
                 {
-                    let resumed = self.resume_confirmed_channels(channels);
+                    let resumed = self.resume_confirmed_channels(channels, &was_enabled[..channels.len()]);
                     return if !any_prior_unconfirmed && resumed {
                         SetPageDirOutcome::FailedRolledBack
                     } else {
@@ -2765,17 +2838,18 @@ impl LiveEngine {
                     old_pdb.word_204,
                     old_pdb.va_limit_208,
                     channels,
+                    &was_enabled[..channels.len()],
                 );
             }
             // All channel PDBs and TLB invalidations are confirmed on `new_pde3`; verify
-            // every channel resumes via checked CCSR enable before returning `Ok`.
+            // every channel that entered enabled resumes via checked CCSR enable before returning `Ok`.
             for &(_, hw_chid, inst) in channels {
                 if inst != 0 {
                     self.clear_pdb_unconfirmed(hw_chid);
                 }
             }
             for (i, &(_, hw_chid, inst)) in channels.iter().enumerate() {
-                if inst == 0 {
+                if inst == 0 || !was_enabled[i] {
                     continue;
                 }
                 if !self.enable_channel_checked(hw_chid) {
@@ -2783,8 +2857,9 @@ impl LiveEngine {
                     // channel (`..=i`) whose enable write may have succeeded even though its
                     // readback failed, before rewriting any PDBs.
                     let mut quiesced = true;
-                    for &(prev_tsg, prev_ch, prev_inst) in &channels[..=i] {
+                    for (j, &(prev_tsg, prev_ch, prev_inst)) in channels[..=i].iter().enumerate() {
                         if prev_inst != 0
+                            && was_enabled[j]
                             && (!self.disable_channel_checked(prev_ch)
                                 || self.preempt_group(gpu_id, prev_tsg, true, None) != status::OK)
                         {
@@ -2807,6 +2882,7 @@ impl LiveEngine {
                         old_pdb.word_204,
                         old_pdb.va_limit_208,
                         channels,
+                        &was_enabled[..channels.len()],
                     );
                 }
             }
@@ -3943,10 +4019,12 @@ impl LiveEngine {
             // 3. Stop & drain all used runlists (`_nv028277rm` + `_nv028181rm` + `_nv028101rm`):
             //    disable scheduling (`0x2630`), submit empty runlists (`entries = 0`),
             //    runlist preempt (`0x2638 = mask`, poll `0x2638 & mask == 0`), re-enable `0x2630`.
+            let mut runlists_drained = true;
             if self.used_runlists != 0 {
                 if let Some(sched) = self.rd32_checked(SCHED_DISABLE_REG) {
                     if !self.wr32_checked(SCHED_DISABLE_REG, sched | self.used_runlists) {
                         quiesced = false;
+                        runlists_drained = false;
                     }
                     for rl in 0..MAX_RUNLISTS {
                         if (self.used_runlists >> rl) & 1 != 0 {
@@ -3957,12 +4035,14 @@ impl LiveEngine {
                                 || !self.wr32_checked(RUNLIST_SUBMIT_REG, (rl as u32) << 20)
                             {
                                 quiesced = false;
+                                runlists_drained = false;
                             }
                             self.runlist_flip[rl] ^= 1;
                         }
                     }
                     if !self.wr32_checked(RUNLIST_PREEMPT_REG, self.used_runlists) {
                         quiesced = false;
+                        runlists_drained = false;
                     } else {
                         let mut rl_done = false;
                         for _ in 0..50_000 {
@@ -3977,6 +4057,7 @@ impl LiveEngine {
                         }
                         if !rl_done {
                             quiesced = false;
+                            runlists_drained = false;
                         }
                     }
                     // Wait for PFIFO to consume every submitted empty runlist (PENDING bit 20 == 0)
@@ -3999,21 +4080,31 @@ impl LiveEngine {
                         }
                         if !pending_clear {
                             quiesced = false;
+                            runlists_drained = false;
                         }
                     }
-                    if let Some(sched) = self.rd32_checked(SCHED_DISABLE_REG) {
-                        let _ = self.wr32_checked(SCHED_DISABLE_REG, sched & !self.used_runlists);
-                    } else {
-                        quiesced = false;
+                    if runlists_drained {
+                        if let Some(sched) = self.rd32_checked(SCHED_DISABLE_REG) {
+                            if !self.wr32_checked(SCHED_DISABLE_REG, sched & !self.used_runlists) {
+                                quiesced = false;
+                            }
+                        } else {
+                            quiesced = false;
+                        }
                     }
                 } else {
                     quiesced = false;
+                    runlists_drained = false;
                 }
             }
-            // 4. Unbind all channels ever bound (`_nv027719rm`: `0x800000 + 8*ch = 0`).
-            for &ch in self.tracked_channels.as_slice() {
-                if !self.wr32_checked(CCSR_BASE + 8 * u64::from(ch), 0) {
-                    quiesced = false;
+            // 4. Unbind all channels ever bound (`_nv027719rm`: `0x800000 + 8*ch = 0`) ONLY
+            //    after PFIFO runlist drain is confirmed (unbinding while PENDING is still set
+            //    can raise BIND_ERROR; keep channels disabled and retry on next teardown).
+            if runlists_drained {
+                for &ch in self.tracked_channels.as_slice() {
+                    if !self.wr32_checked(CCSR_BASE + 8 * u64::from(ch), 0) {
+                        quiesced = false;
+                    }
                 }
             }
             // If a replayable MMU fault (NV_PMC_INTR_0 bit 9 = 0x200) is pending, cancel
@@ -4091,7 +4182,9 @@ impl LiveEngine {
             if nv_rs_core::gpu::gr_golden::wait_gr_idle(&mut CheckedGrIo(self)) != status::OK {
                 quiesced = false;
             }
-            if self.rm_default_pdb != 0 && !self.flush_tlb_aperture(self.rm_default_pdb, false) {
+            if self.rm_default_pdb != 0
+                && !self.flush_tlb_aperture_for_teardown(self.rm_default_pdb, false)
+            {
                 quiesced = false;
             }
         }
@@ -4186,9 +4279,26 @@ impl LiveEngine {
     #[inline(never)]
     #[must_use]
     pub fn flush_tlb_aperture(&mut self, pdb_phys: u64, pdb_is_sysmem: bool) -> bool {
-        if !self.active || pdb_phys == 0 {
+        if !self.active || self.pci.is_null() || pdb_phys == 0 {
             return false;
         }
+        self.flush_tlb_aperture_inner(pdb_phys, pdb_is_sysmem)
+    }
+
+    /// Teardown-only TLB invalidation allowing inactive engines with `teardown_retry_pending`
+    /// and a valid PCI lease to invalidate a retained `rm_default_pdb` while preserving the
+    /// active-engine guard on `flush_tlb_aperture` for normal map/work callers.
+    #[inline(never)]
+    #[must_use]
+    fn flush_tlb_aperture_for_teardown(&mut self, pdb_phys: u64, pdb_is_sysmem: bool) -> bool {
+        if !(self.active || self.teardown_retry_pending) || self.pci.is_null() || pdb_phys == 0 {
+            return false;
+        }
+        self.flush_tlb_aperture_inner(pdb_phys, pdb_is_sysmem)
+    }
+
+    #[inline(never)]
+    fn flush_tlb_aperture_inner(&mut self, pdb_phys: u64, pdb_is_sysmem: bool) -> bool {
         match self.arch_mode {
             EngineArchMode::Maxwell(_) => {
                 if self.wait_pascal_mmu(0x00ff_0000).is_err() {
@@ -6170,7 +6280,7 @@ impl Engine for LiveEngine {
         if wait {
             let st = preempt_wait_loop(
                 timeout_us,
-                || self.rd32(TSG_PREEMPT_REG),
+                || self.rd32_checked(TSG_PREEMPT_REG).unwrap_or(u32::MAX),
                 || unsafe { nv_rs_os_busy_us(1) },
             );
             self.flush_bus();
@@ -6460,35 +6570,32 @@ pub const MAX_LIVE_GPUS: usize = 8;
 pub struct LiveEnginePool {
     engines: [LiveEngine; MAX_LIVE_GPUS],
     /// GPU IDs whose latest `deactivate_gpu()` confirmed full channel/runlist/PGRAPH quiescence.
-    quiesced_gpus: [u32; MAX_LIVE_GPUS],
+    quiesced_gpus: [Option<u32>; MAX_LIVE_GPUS],
 }
 
 impl LiveEnginePool {
     pub const fn new() -> Self {
         Self {
             engines: [const { LiveEngine::new() }; MAX_LIVE_GPUS],
-            quiesced_gpus: [0; MAX_LIVE_GPUS],
+            quiesced_gpus: [None; MAX_LIVE_GPUS],
         }
     }
 
     fn clear_quiesced(&mut self, gpu_id: u32) {
-        if gpu_id == 0 {
-            return;
-        }
         for slot in self.quiesced_gpus.iter_mut() {
-            if *slot == gpu_id {
-                *slot = 0;
+            if *slot == Some(gpu_id) {
+                *slot = None;
             }
         }
     }
 
     fn record_quiesced(&mut self, gpu_id: u32) {
-        if gpu_id == 0 || self.quiesced_gpus.contains(&gpu_id) {
+        if self.quiesced_gpus.contains(&Some(gpu_id)) {
             return;
         }
         for slot in self.quiesced_gpus.iter_mut() {
-            if *slot == 0 {
-                *slot = gpu_id;
+            if slot.is_none() {
+                *slot = Some(gpu_id);
                 return;
             }
         }
@@ -6497,19 +6604,16 @@ impl LiveEnginePool {
     /// Returns `true` ONLY when `gpu_id` is inactive, has no pending teardown retry, and its
     /// latest `deactivate_gpu()` confirmed full hardware quiescence.
     pub fn is_gpu_confirmed_quiesced(&self, gpu_id: u32) -> bool {
-        gpu_id != 0
-            && self.by_gpu(gpu_id).is_none()
+        self.by_gpu(gpu_id).is_none()
             && !self.has_pending_teardown(gpu_id)
-            && self.quiesced_gpus.contains(&gpu_id)
+            && self.quiesced_gpus.contains(&Some(gpu_id))
     }
 
     /// Returns `true` when `gpu_id` retains an unconfirmed teardown that must be retried.
     pub fn has_pending_teardown(&self, gpu_id: u32) -> bool {
-        gpu_id != 0
-            && self
-                .engines
-                .iter()
-                .any(|e| e.gpu_id == gpu_id && e.teardown_retry_pending)
+        self.engines
+            .iter()
+            .any(|e| e.gpu_id == gpu_id && e.teardown_retry_pending)
     }
 
     pub fn by_gpu(&self, gpu_id: u32) -> Option<&LiveEngine> {
@@ -6576,7 +6680,7 @@ impl LiveEnginePool {
         vram_usable: u64,
         golden: &nv_rs_core::gpu::gr_golden::GoldenRegions<'_>,
         runlists: &dyn RunlistOwner,
-    ) {
+    ) -> bool {
         if let Some(eng) = self
             .engines
             .iter_mut()
@@ -6584,7 +6688,7 @@ impl LiveEnginePool {
         {
             eng.pci = pci;
             if !eng.deactivate() {
-                return;
+                return false;
             }
         }
         if self.engines.iter().any(|e| {
@@ -6592,7 +6696,7 @@ impl LiveEnginePool {
                 && !e.active
                 && (e.has_pascal_userd_bar1() || e.teardown_retry_pending)
         }) {
-            return;
+            return false;
         }
         let slot = self
             .engines
@@ -6614,7 +6718,9 @@ impl LiveEnginePool {
                 golden,
                 runlists,
             );
+            return self.engines[idx].active;
         }
+        false
     }
 
     #[inline(never)]
@@ -6771,13 +6877,18 @@ impl LiveEnginePool {
                 }
             }
         }
-        let confirmed = found_any && all_quiesced;
-        if confirmed {
+        if !found_any {
+            // A redundant stop when no active/pending engine remains for `gpu_id` must NOT
+            // erase an already-confirmed quiescence record.
+            return self.is_gpu_confirmed_quiesced(gpu_id);
+        }
+        if all_quiesced {
             self.record_quiesced(gpu_id);
+            true
         } else {
             self.clear_quiesced(gpu_id);
+            false
         }
-        confirmed
     }
 
     /// Marks `gpu_id` as MINION-ready and automatically discovers & trains all GV100

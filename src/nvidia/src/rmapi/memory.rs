@@ -3287,6 +3287,16 @@ impl<A: RmAlloc> Table<A> {
             let _ = self.insert_dma_mapping(old);
         }
     }
+
+    /// Non-removing lookup returning the recorded memory handle for an active (non-quarantined)
+    /// DMA mapping at `(client, space, base)`.
+    #[cfg(test)]
+    pub fn recorded_dma_memory_at(&self, client: u32, space: u32, base: u64) -> Option<u32> {
+        self.dma_mappings.iter().flatten().find_map(|m| {
+            (!m.quarantined && m.client == client && m.space == space && m.base == base)
+                .then_some(m.memory)
+        })
+    }
     /// Records an explicit `in_va != 0` DMA mapping so `take_dma_va` knows its exact span.
     /// Pass `reserves_va = true` only for un-ranged virtual handles (`0x70`); ranged `0x50a0`
     /// handles already reserve their VA range via `Backing::Virtual`.
