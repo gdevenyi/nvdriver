@@ -1275,7 +1275,16 @@ impl<A: RmAlloc> Table<A> {
         self.unique
     }
 
-    /// `kfifoChidMgrAllocChannelGroupHwID_IMPL`: the least unused group id.
+    /// Returns `true` if any deferred-retirement channel on `gpu` still holds a pending
+    /// `preempt_group` retry for hardware TSG `group_id`.
+    fn has_deferred_preempt_group(&self, gpu: u32, group_id: u32) -> bool {
+        self.channels.iter().flatten().any(|ch| {
+            ch.retire_pending && ch.gpu == gpu && ch.pending_preempt_group == Some(group_id)
+        })
+    }
+
+    /// `kfifoChidMgrAllocChannelGroupHwID_IMPL`: the least unused group id, excluding any
+    /// hardware TSG ID still reserved by a channel awaiting deferred preemption retry.
     fn allocate_group_id(&self, gpu: u32, kernel: &KernelIds) -> Option<u32> {
         (0..kernel.channels).find(|id| {
             !(*id < 64 && kernel.groups >> id & 1 != 0)
@@ -1284,6 +1293,7 @@ impl<A: RmAlloc> Table<A> {
                     .iter()
                     .flatten()
                     .any(|group| group.gpu == gpu && group.id == *id)
+                && !self.has_deferred_preempt_group(gpu, *id)
         })
     }
 
@@ -1410,6 +1420,8 @@ impl<A: RmAlloc> Table<A> {
     }
 
     /// `kchangrpapiDestruct_IMPL` after its channels are gone: `kchangrpDestroy`.
+    /// Defers `engine.method_buffers_free` while any retired channel still holds a pending
+    /// `preempt_group` retry for this hardware TSG ID so its engine tracking stays intact.
     pub fn group_free(&mut self, engine: &mut dyn Engine, client: u32, handle: u32) {
         let Some(slot) = self.groups.iter_mut().find(|slot| {
             slot.is_some_and(|group| group.client == client && group.handle == handle)
@@ -1417,7 +1429,9 @@ impl<A: RmAlloc> Table<A> {
             return;
         };
         let group = slot.take().expect("slot is live");
-        engine.method_buffers_free(group.gpu, group.id);
+        if !self.has_deferred_preempt_group(group.gpu, group.id) {
+            engine.method_buffers_free(group.gpu, group.id);
+        }
     }
 
     /// `kctxshareInitCommon_IMPL`: the subcontext id of a share with these flags.
@@ -3975,6 +3989,18 @@ impl<A: RmAlloc> Table<A> {
                     }
                     if let Some(c) = self.channels[idx].as_mut() {
                         c.pending_preempt_group = None;
+                    }
+                    // If the owning group was already freed while preemption was pending and
+                    // no remaining deferred channel references `group_id`, release engine TSG
+                    // tracking now that hardware preemption is confirmed.
+                    if !self
+                        .groups
+                        .iter()
+                        .flatten()
+                        .any(|g| g.gpu == ch.gpu && g.id == group_id)
+                        && !self.has_deferred_preempt_group(ch.gpu, group_id)
+                    {
+                        engine.method_buffers_free(ch.gpu, group_id);
                     }
                 }
                 if ch.bound {

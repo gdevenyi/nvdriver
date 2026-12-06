@@ -2088,6 +2088,22 @@ pub struct DmaMapping {
 pub const OBJECTS: usize = 2560;
 pub const MAPPINGS: usize = 3072;
 
+/// Slot in `Table::dma_quarantine_pins`: either pre-reserved before PTE writes so
+/// unconfirmed rollback can retain backings without allocating on failure, or actively pinned.
+#[derive(Clone, Copy)]
+enum QuarantinePinSlot {
+    Reserved,
+    Pinned(Object),
+}
+
+/// Pre-allocated pin slots reserved before programming DMA PTEs so an unconfirmed rollback
+/// (`0x65`) can pin both attempted and replaced backings infallibly.
+#[derive(Clone, Copy, Debug)]
+pub struct DmaPinReservation {
+    slots: [Option<usize>; 2],
+    count: usize,
+}
+
 /// The memory objects and CPU mappings of a node.
 pub struct Table<A: RmAlloc = DefaultAlloc> {
     pub objects: Slab<Object, 0, A>,
@@ -2107,7 +2123,7 @@ pub struct Table<A: RmAlloc = DefaultAlloc> {
     export_pins: Slab<(u32, Backing), 0, A>,
     /// Backings pinned by quarantined DMA mappings whose GPU TLB rollback was unconfirmed
     /// (`0x65`); keeps OS pages, user locks, and VRAM ranges alive until GPU quiescence/teardown.
-    dma_quarantine_pins: Slab<Object, 0, A>,
+    dma_quarantine_pins: Slab<QuarantinePinSlot, 0, A>,
     /// Physical segment chains for non-contiguous video allocations (`scatter_id != 0`).
     scatter_segments: Slab<ScatterSegment, 0, A>,
     scratch: DynVec<Extent, A>,
@@ -2539,13 +2555,15 @@ impl<A: RmAlloc> Table<A> {
                 )?;
             }
         }
-        for obj in self.dma_quarantine_pins.iter().flatten() {
-            if obj.gpu == gpu {
-                collect_backing_extent_or_scatter(
-                    obj.backing,
-                    &mut self.scratch,
-                    &mut self.scatter_id_scratch,
-                )?;
+        for slot in self.dma_quarantine_pins.iter().flatten() {
+            if let QuarantinePinSlot::Pinned(obj) = *slot {
+                if obj.gpu == gpu {
+                    collect_backing_extent_or_scatter(
+                        obj.backing,
+                        &mut self.scratch,
+                        &mut self.scatter_id_scratch,
+                    )?;
+                }
             }
         }
         sort_u32(self.scatter_id_scratch.as_mut_slice());
@@ -3024,40 +3042,82 @@ impl<A: RmAlloc> Table<A> {
             m.quarantined && m.gpu == gpu && m.pdb == pdb && m.base <= last && base <= m.last
         })
     }
-    fn pin_dma_quarantine(&mut self, obj: Object) {
+    /// Pre-reserves `count` (up to 2) slots in `dma_quarantine_pins` BEFORE programming PTEs
+    /// so an unconfirmed rollback can retain attempted and replaced backings without allocating
+    /// on failure. Returns `None` (without leaking any partial slots) if capacity cannot grow.
+    pub fn reserve_dma_quarantine_pins(&mut self, count: usize) -> Option<DmaPinReservation> {
+        let wanted = count.min(2);
+        let mut res = DmaPinReservation {
+            slots: [None; 2],
+            count: 0,
+        };
+        for i in 0..wanted {
+            let Some(idx) = self.dma_quarantine_pins.alloc_slot() else {
+                self.release_dma_pin_reservation(res);
+                return None;
+            };
+            self.dma_quarantine_pins[idx] = Some(QuarantinePinSlot::Reserved);
+            res.slots[i] = Some(idx);
+            res.count += 1;
+        }
+        Some(res)
+    }
+    /// Releases any unconsumed slots in `res` back to `dma_quarantine_pins`.
+    pub fn release_dma_pin_reservation(&mut self, res: DmaPinReservation) {
+        for idx in res.slots.into_iter().flatten() {
+            if matches!(
+                self.dma_quarantine_pins.get(idx),
+                Some(Some(QuarantinePinSlot::Reserved))
+            ) {
+                let _ = self.dma_quarantine_pins.clear_slot(idx);
+            }
+        }
+    }
+    fn pin_dma_quarantine_into(&mut self, obj: Object, res: &mut DmaPinReservation) {
         if !matches!(
             obj.backing,
             Backing::Video { .. } | Backing::System { .. } | Backing::UserPages { .. }
         ) {
             return;
         }
-        if self.dma_quarantine_pins.iter().flatten().any(|existing| {
-            backing_shares_resource(existing.gpu, existing.backing, obj.gpu, obj.backing)
+        if self.dma_quarantine_pins.iter().flatten().any(|slot| {
+            matches!(
+                *slot,
+                QuarantinePinSlot::Pinned(existing)
+                    if backing_shares_resource(existing.gpu, existing.backing, obj.gpu, obj.backing)
+            )
         }) {
             return;
         }
-        let Some(idx) = self.dma_quarantine_pins.alloc_slot() else {
+        let slot_idx = res
+            .slots
+            .iter_mut()
+            .find_map(Option::take)
+            .or_else(|| self.dma_quarantine_pins.alloc_slot());
+        let Some(idx) = slot_idx else {
             return;
         };
-        self.dma_quarantine_pins[idx] = Some(Object {
+        self.dma_quarantine_pins[idx] = Some(QuarantinePinSlot::Pinned(Object {
             client: 0,
             handle: 0,
             ..obj
-        });
+        }));
         self.video_cache_on_add(obj.gpu, obj.backing);
     }
     /// Quarantines a DMA VA reservation installed at `slot` after an unconfirmed TLB rollback
     /// (`0x65`), extending the reserved span to `full_span`, detaching client handle references
-    /// so handle frees cannot drop the reservation, and pinning every backing (`attempted` and
-    /// `previous`) that the GPU may still reference until GPU quiescence/teardown.
+    /// so handle frees cannot drop the reservation, and infallibly pinning every backing
+    /// (`attempted` and `previous`) into the pre-reserved slots until GPU quiescence/teardown.
     pub fn quarantine_dma_va(
         &mut self,
         slot: usize,
         full_span: u64,
         attempted: Option<Object>,
         previous: Option<Object>,
+        mut pin_res: DmaPinReservation,
     ) {
         let Some(mut m) = self.remove_dma_mapping_at(slot) else {
+            self.release_dma_pin_reservation(pin_res);
             return;
         };
         let cur_span = m.last.saturating_sub(m.base).saturating_add(1);
@@ -3072,11 +3132,12 @@ impl<A: RmAlloc> Table<A> {
         m.quarantined = true;
         let _ = self.insert_dma_mapping(m);
         if let Some(obj) = attempted {
-            self.pin_dma_quarantine(obj);
+            self.pin_dma_quarantine_into(obj, &mut pin_res);
         }
         if let Some(prev_obj) = previous {
-            self.pin_dma_quarantine(prev_obj);
+            self.pin_dma_quarantine_into(prev_obj, &mut pin_res);
         }
+        self.release_dma_pin_reservation(pin_res);
     }
     /// Releases all quarantined DMA VA reservations and backing pins for `gpu` once the GPU
     /// has been deactivated/quiesced, freeing any OS pages, user locks, or scatter chains
@@ -3088,8 +3149,12 @@ impl<A: RmAlloc> Table<A> {
             }
         }
         for i in 0..self.dma_quarantine_pins.len() {
-            if self.dma_quarantine_pins[i].is_some_and(|obj| obj.gpu == gpu) {
-                if let Some(obj) = self.dma_quarantine_pins.clear_slot(i) {
+            if matches!(
+                self.dma_quarantine_pins[i],
+                Some(QuarantinePinSlot::Pinned(obj)) if obj.gpu == gpu
+            ) {
+                if let Some(QuarantinePinSlot::Pinned(obj)) = self.dma_quarantine_pins.clear_slot(i)
+                {
                     self.video_cache_on_remove(obj.gpu, obj.backing);
                     if !self.has_backing_ref(obj.gpu, obj.backing) {
                         release(&obj, os);
@@ -3404,11 +3469,13 @@ impl<A: RmAlloc> Table<A> {
                 .iter()
                 .flatten()
                 .any(|&(g, b)| backing_shares_resource(g, b, gpu, backing))
-            || self
-                .dma_quarantine_pins
-                .iter()
-                .flatten()
-                .any(|obj| backing_shares_resource(obj.gpu, obj.backing, gpu, backing))
+            || self.dma_quarantine_pins.iter().flatten().any(|slot| {
+                matches!(
+                    *slot,
+                    QuarantinePinSlot::Pinned(obj)
+                        if backing_shares_resource(obj.gpu, obj.backing, gpu, backing)
+                )
+            })
     }
     /// Forgets the ranges of the address space `space` that no object holds (a space
     /// that is being destroyed).

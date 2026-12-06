@@ -4764,6 +4764,7 @@ fn vulkan_rm_escapes_controls_and_usermode_bar0_parity() {
         freed: Vec::new(),
     };
     let sys_h = 0x5000_0099u32;
+    let repl_h = 0x5000_009au32;
     let mut sys_p = [0u8; memory::PARAMS];
     sys_p[0..4].copy_from_slice(&1u32.to_le_bytes());
     sys_p[24..28].copy_from_slice(&((1u32 << 25) | (1u32 << 27)).to_le_bytes()); // LOCATION_PCI
@@ -4795,7 +4796,46 @@ fn vulkan_rm_escapes_controls_and_usermode_bar0_parity() {
         memory::Backing::System { pages, .. } => pages,
         other => panic!("expected System backing for sys_h, got {other:?}"),
     };
+
+    // Allocate a separate backing (`repl_h`) with NO independent reference (no semaphore),
+    // map it cleanly at `sys_va`, then replace it with `sys_h` under UnconfirmedRollback so
+    // BOTH the replaced (`repl_h`) and attempted (`sys_h`) backings rely solely on quarantine.
+    let mut repl_p = sys_p;
+    let mut repl_alloc = sys_alloc;
+    repl_alloc[8..12].copy_from_slice(&repl_h.to_le_bytes());
+    let rc = node.execute_full(
+        &mut track_os,
+        &mut eng,
+        &alloc_call,
+        &mut repl_alloc,
+        &mut repl_p,
+        &mut [],
+        &mut writes,
+    );
+    assert_eq!((rc, word(&repl_alloc, 40)), (0, status::OK.0));
+    let repl_obj = node.classes.memory.find(cl, repl_h).unwrap();
+    let repl_token = match repl_obj.backing {
+        memory::Backing::System { pages, .. } => pages,
+        other => panic!("expected System backing for repl_h, got {other:?}"),
+    };
+
     let sys_va = r1.base + 0x8000;
+    let mut repl_dma = big_dma;
+    repl_dma[0x0c..0x10].copy_from_slice(&repl_h.to_le_bytes());
+    repl_dma[0x18..0x20].copy_from_slice(&0x2000u64.to_le_bytes());
+    repl_dma[0x30..0x38].copy_from_slice(&sys_va.to_le_bytes());
+    eng.outcome = crate::rmapi::channel::DmaMapOutcome::Ok;
+    let rc = node.execute_full(
+        &mut track_os,
+        &mut eng,
+        &map_call,
+        &mut repl_dma,
+        &mut [],
+        &mut [],
+        &mut writes,
+    );
+    assert_eq!((rc, word(&repl_dma, 0x38)), (0, status::OK.0));
+
     let mut sys_dma = big_dma;
     sys_dma[0x0c..0x10].copy_from_slice(&sys_h.to_le_bytes());
     sys_dma[0x18..0x20].copy_from_slice(&0x2000u64.to_le_bytes());
@@ -4812,29 +4852,32 @@ fn vulkan_rm_escapes_controls_and_usermode_bar0_parity() {
     );
     assert_eq!((rc, word(&sys_dma, 0x38)), (0, 0x65));
 
-    // Freeing the client handle via RM_FREE while quarantined must NOT release OS pages yet.
-    let mut free_req = [0u8; 16];
-    free_req[0..4].copy_from_slice(&cl.to_le_bytes());
-    free_req[4..8].copy_from_slice(&dev.to_le_bytes());
-    free_req[8..12].copy_from_slice(&sys_h.to_le_bytes());
+    // Freeing the last application handles for BOTH replaced (`repl_h`) and attempted (`sys_h`)
+    // via RM_FREE while quarantined must NOT release OS pages yet.
     let free_call = Call {
         caller: c,
         escape: escape::RM_FREE,
         control_node: true,
     };
-    let rc = node.execute_full(
-        &mut track_os,
-        &mut eng,
-        &free_call,
-        &mut free_req,
-        &mut [],
-        &mut [],
-        &mut writes,
-    );
-    assert_eq!((rc, word(&free_req, 12)), (0, status::OK.0));
+    for h in [repl_h, sys_h] {
+        let mut free_req = [0u8; 16];
+        free_req[0..4].copy_from_slice(&cl.to_le_bytes());
+        free_req[4..8].copy_from_slice(&dev.to_le_bytes());
+        free_req[8..12].copy_from_slice(&h.to_le_bytes());
+        let rc = node.execute_full(
+            &mut track_os,
+            &mut eng,
+            &free_call,
+            &mut free_req,
+            &mut [],
+            &mut [],
+            &mut writes,
+        );
+        assert_eq!((rc, word(&free_req, 12)), (0, status::OK.0));
+    }
     assert!(
         track_os.freed.is_empty(),
-        "freeing client handle while quarantined must NOT release OS pages: {:?}",
+        "freeing replaced and attempted handles while quarantined must NOT release OS pages: {:?}",
         track_os.freed
     );
 
@@ -4843,8 +4886,8 @@ fn vulkan_rm_escapes_controls_and_usermode_bar0_parity() {
     assert!(
         node.classes
             .memory
-            .has_backing_ref(mem_obj.gpu, mem_obj.backing),
-        "quarantine pin must keep replaced backing alive after handle free"
+            .has_backing_ref(repl_obj.gpu, repl_obj.backing),
+        "quarantine pin must keep unreferenced replaced backing alive after RM_FREE"
     );
     assert!(
         node.classes
@@ -4885,13 +4928,19 @@ fn vulkan_rm_escapes_controls_and_usermode_bar0_parity() {
             && !node
                 .classes
                 .memory
-                .has_backing_ref(sys_obj.gpu, sys_obj.backing),
-        "GPU quiescence must release unreferenced quarantine backing pins"
+                .has_backing_ref(sys_obj.gpu, sys_obj.backing)
+            && !node
+                .classes
+                .memory
+                .has_backing_ref(repl_obj.gpu, repl_obj.backing),
+        "GPU quiescence must release unreferenced attempted and replaced quarantine backing pins"
     );
-    assert_eq!(
-        track_os.freed,
-        std::vec![sys_token],
-        "GPU quiescence must release OS pages of freed quarantined sysmem backing exactly once"
+    assert!(
+        track_os.freed.len() == 2
+            && track_os.freed.contains(&sys_token)
+            && track_os.freed.contains(&repl_token),
+        "GPU quiescence must release OS pages of both freed quarantined backings exactly once: {:?}",
+        track_os.freed
     );
     assert!(
         node.classes

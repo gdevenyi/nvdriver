@@ -169,6 +169,13 @@ unsafe fn reclaim_or_detach_vas_quarantine(
     if !iface.has_quarantined_allocs_for_vas(va_space) {
         return true;
     }
+    // A flush-only retry is sufficient ONLY when the original rollback confirmed ALL PTE
+    // clears for every quarantined allocation in this VA space (and no overflow occurred).
+    // Otherwise detach to GPU-level quarantine until confirmed GPU quiescence.
+    if !iface.vas_quarantined_ptes_all_cleared(va_space) {
+        iface.detach_quarantined_allocs_for_vas(va_space);
+        return false;
+    }
     if let Some((gpu_id, _, pde3, _)) = iface.vas_hw_info(va_space) {
         if gpu_id != 0 && pde3 != 0 {
             if unsafe { crate::rmapi_node::uvm_hw_flush_vas_tlb(gpu_id, pde3) } {
@@ -196,9 +203,7 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_unregister_gpu(uuid: *const [u8; 16]) {
         iface.unregister_gpu(&*uuid);
         if iface.gpu_refcount(&*uuid) == 0 {
             if let Some(gid) = gpu_id {
-                if gid != 0 {
-                    iface.reclaim_quarantined_allocs_for_gpu(gid);
-                }
+                iface.reclaim_quarantined_allocs_for_gpu(gid);
             }
         }
     }
@@ -491,12 +496,21 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_memory_alloc_sys(
                                     iface.release_internal_gpu_va(va, length);
                                     return NvStatus(0x33).0;
                                 }
-                                crate::rmapi_engine::UvmMapOutcome::FailedUnconfirmedRollback => {
-                                    // Move the failed mapping out of `iface.allocs` into the
-                                    // separate quarantine table so live slots are not exhausted
-                                    // and teardown can reclaim it after confirmed invalidation or
-                                    // GPU quiescence; return 0x65 so the C bridge quarantines pages.
-                                    let _ = iface.quarantine_memory_alloc(va_space, va, gpu_id);
+                                crate::rmapi_engine::UvmMapOutcome::FailedUnconfirmedRollback {
+                                    ptes_cleared,
+                                } => {
+                                    // Move the failed mapping into `quarantined_allocs`, or keep it
+                                    // marked quarantined in-place in `allocs` and flag overflow on
+                                    // the VA space if `quarantined_allocs` is full so teardown never
+                                    // mistakes a full table for confirmed cleanup.
+                                    if !iface.quarantine_memory_alloc(
+                                        va_space,
+                                        va,
+                                        gpu_id,
+                                        ptes_cleared,
+                                    ) {
+                                        iface.mark_vas_quarantine_overflow(va_space);
+                                    }
                                     return NvStatus(0x65).0;
                                 }
                             }
@@ -847,7 +861,9 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_channel_allocate(
                                         let _ = iface.channel_destroy(h);
                                         return NvStatus(0x33).0;
                                     }
-                                    crate::rmapi_engine::UvmMapOutcome::FailedUnconfirmedRollback => {
+                                    crate::rmapi_engine::UvmMapOutcome::FailedUnconfirmedRollback {
+                                        ..
+                                    } => {
                                         // Release the unpublished, unbound channel slot while
                                         // keeping `gpfifo_va` un-reclaimed and returning 0x65 so
                                         // the C bridge quarantines `gpfifo_cpu` until quiescence.

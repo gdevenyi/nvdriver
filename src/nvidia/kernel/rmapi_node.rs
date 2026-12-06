@@ -2212,21 +2212,29 @@ pub(crate) unsafe fn deactivate_runtime(pci: *mut core::ffi::c_void) {
             if crate::gsp_bringup::has_active_session(gpu_id) {
                 crate::gsp_bringup::teardown_gsp_rm(gpu_id);
             }
-            (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).deactivate_gpu(gpu_id);
+            // Only release quarantined DMA VA reservations and backing pins when
+            // `LiveEngine::deactivate` confirms hardware quiescence (all channels disabled
+            // and unbound, TSGs/runlists drained without timeout, PGRAPH idle, and default
+            // PDB TLB invalidated). If quiescence is unconfirmed, retain quarantine safely.
+            let quiesced = (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).deactivate_gpu(gpu_id);
             let node_ptr = RMAPI_NODE_PTR;
             if !node_ptr.is_null() {
                 let node = &mut *node_ptr;
-                let mut os = KernelOs;
-                node.classes
-                    .memory
-                    .release_dma_quarantine_for_gpu(gpu_id, &mut os);
+                if quiesced {
+                    let mut os = KernelOs;
+                    node.classes
+                        .memory
+                        .release_dma_quarantine_for_gpu(gpu_id, &mut os);
+                }
                 if let Some(facts) = node.gpus.facts_mut(gpu_id) {
                     facts.video = None;
                 }
             }
             nv_rs_rmapi_node_unlock();
             nv_rs_rm_api_lock();
-            crate::uvm_interface_ffi::reclaim_quarantined_allocs_for_gpu(gpu_id);
+            if quiesced {
+                crate::uvm_interface_ffi::reclaim_quarantined_allocs_for_gpu(gpu_id);
+            }
         }
     }
 }

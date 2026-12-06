@@ -1580,6 +1580,22 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                     .resolve_memory_with_offset(old.client, old.memory);
                 self.classes.memory.find(old.client, prev_mem_h)
             });
+            // Pre-reserve pin capacity for both the attempted and replaced backings BEFORE
+            // writing any hardware PTEs so an unconfirmed rollback cannot lose backing
+            // retention due to slab growth failure on the error path.
+            let pin_needed = usize::from(matches!(
+                mem.backing,
+                Backing::Video { .. } | Backing::System { .. } | Backing::UserPages { .. }
+            )) + usize::from(prev_obj.is_some_and(|p| {
+                matches!(
+                    p.backing,
+                    Backing::Video { .. } | Backing::System { .. } | Backing::UserPages { .. }
+                )
+            }));
+            let Some(pin_res) = self.classes.memory.reserve_dma_quarantine_pins(pin_needed) else {
+                self.classes.memory.rollback_dma_va(dma_slot, prev_dma);
+                return status::NO_MEMORY;
+            };
             let outcome = match backing {
                 Backing::System { pages, .. } | Backing::UserPages { pages, .. } => engine
                     .map_default_sysmem(
@@ -1663,9 +1679,13 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 _ => super::channel::DmaMapOutcome::Ok,
             };
             match outcome {
-                super::channel::DmaMapOutcome::Ok => {}
+                super::channel::DmaMapOutcome::Ok => {
+                    self.classes.memory.release_dma_pin_reservation(pin_res);
+                }
                 super::channel::DmaMapOutcome::FailedBeforeWrite(st) => {
-                    // Failed before any hardware PTE changed: restore untouched previous record.
+                    // Failed before any hardware PTE changed: release reservation and restore
+                    // untouched previous record.
+                    self.classes.memory.release_dma_pin_reservation(pin_res);
                     self.classes.memory.rollback_dma_va(dma_slot, prev_dma);
                     return st;
                 }
@@ -1689,16 +1709,18 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                                 aligned_len.max(old_span),
                                 None,
                                 prev_obj,
+                                pin_res,
                             );
                             return NvStatus(0x65);
                         }
                     }
+                    self.classes.memory.release_dma_pin_reservation(pin_res);
                     self.classes.memory.rollback_dma_va(dma_slot, None);
                     return st;
                 }
                 super::channel::DmaMapOutcome::UnconfirmedRollback => {
                     // Quarantine the full affected VA span and pin every backing (`mem` and any
-                    // replaced `prev_obj`) that the GPU may still reach until GPU quiescence.
+                    // replaced `prev_obj`) into the pre-reserved slots until GPU quiescence.
                     let full_span = prev_dma.map_or(aligned_len, |old| {
                         let old_span = old
                             .last
@@ -1707,9 +1729,13 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                             .max(old.mapped_size);
                         aligned_len.max(old_span)
                     });
-                    self.classes
-                        .memory
-                        .quarantine_dma_va(dma_slot, full_span, Some(mem), prev_obj);
+                    self.classes.memory.quarantine_dma_va(
+                        dma_slot,
+                        full_span,
+                        Some(mem),
+                        prev_obj,
+                        pin_res,
+                    );
                     return NvStatus(0x65);
                 }
             }

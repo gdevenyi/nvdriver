@@ -5954,6 +5954,13 @@ fn channel_teardown_defers_retirement_when_preempt_group_times_out() {
         .channels
         .set_context_bound(client, CH0, true));
     assert_eq!(world.control(TSG, channel::CMD_SCHEDULE, &[1, 0, 0]).0, 0);
+    let old_tsg_id = world
+        .node
+        .classes
+        .channels
+        .group(world.client, TSG)
+        .unwrap()
+        .id;
     world.engine.take();
     world.engine.fail = Some(("preempt", NvStatus(0x65)));
     assert_eq!(world.free(CH0), 0);
@@ -5974,6 +5981,40 @@ fn channel_teardown_defers_retirement_when_preempt_group_times_out() {
             .any(|entry| entry.starts_with("unbind ") || entry.starts_with("instance-free ")),
         "channel must not unbind or free its instance when TSG preempt timed out: {:?}",
         world.engine.log
+    );
+
+    // Freeing the owning TSG while deferred preemption is pending must keep its hardware
+    // ID and engine method-buffer/TSG tracking reserved so a new group cannot hijack it.
+    world.engine.take();
+    assert_eq!(world.free(TSG), 0);
+    let free_marker = format!("method-buffers-free group={old_tsg_id:x}");
+    assert!(
+        !world.engine.log.iter().any(|e| e == &free_marker),
+        "method_buffers_free must be deferred while TSG preempt is pending: {:?}",
+        world.engine.log
+    );
+    const TSG_NEXT: u32 = 0x5c00_0055;
+    assert_eq!(
+        world
+            .alloc(
+                DEVICE,
+                TSG_NEXT,
+                channel::CLASS_GROUP,
+                &group_params(0, SPACE, 0x1),
+            )
+            .0,
+        0
+    );
+    let next_tsg_id = world
+        .node
+        .classes
+        .channels
+        .group(world.client, TSG_NEXT)
+        .unwrap()
+        .id;
+    assert_ne!(
+        next_tsg_id, old_tsg_id,
+        "allocate_group_id must not reuse TSG ID while deferred preemption is pending"
     );
 
     // Recovery while TSG preemption still fails must retry preempt and MUST NOT unbind/free.
@@ -5997,12 +6038,15 @@ fn channel_teardown_defers_retirement_when_preempt_group_times_out() {
             .engine
             .log
             .iter()
-            .any(|entry| entry.starts_with("unbind ") || entry.starts_with("instance-free ")),
-        "recovery must not unbind or free while TSG preempt still fails: {:?}",
+            .any(|entry| entry.starts_with("unbind ")
+                || entry.starts_with("instance-free ")
+                || entry == &free_marker),
+        "recovery must not unbind, free instance, or free TSG tracking while preempt still fails: {:?}",
         world.engine.log
     );
 
-    // Once TSG preemption succeeds, recovery confirms preemption and finalizes unbind/free.
+    // Once TSG preemption succeeds, recovery confirms preemption, releases deferred TSG
+    // tracking, and finalizes unbind/free (making `old_tsg_id` reusable again).
     world.engine.fail = None;
     world.engine.take();
     world
@@ -6029,9 +6073,33 @@ fn channel_teardown_defers_retirement_when_preempt_group_times_out() {
                 .engine
                 .log
                 .iter()
-                .any(|entry| entry.starts_with("instance-free ")),
-        "recovery must finalize unbind and instance-free once TSG preempt succeeds: {:?}",
+                .any(|entry| entry.starts_with("instance-free "))
+            && world.engine.log.iter().any(|entry| entry == &free_marker),
+        "recovery must finalize unbind, instance-free, and deferred method_buffers_free once TSG preempt succeeds: {:?}",
         world.engine.log
+    );
+    const TSG_REUSED: u32 = 0x5c00_0056;
+    assert_eq!(
+        world
+            .alloc(
+                DEVICE,
+                TSG_REUSED,
+                channel::CLASS_GROUP,
+                &group_params(0, SPACE, 0x1),
+            )
+            .0,
+        0
+    );
+    assert_eq!(
+        world
+            .node
+            .classes
+            .channels
+            .group(world.client, TSG_REUSED)
+            .unwrap()
+            .id,
+        old_tsg_id,
+        "TSG ID must become reusable once deferred preemption completes"
     );
 }
 
