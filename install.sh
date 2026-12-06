@@ -67,19 +67,107 @@ has_volta_gpu() {
 }
 
 selected_pci_target() {
-  # Match Linux modprobe behavior: default to "*" when pci_target is omitted,
-  # and let the last pci_target=<val> token in MODPROBE_ARGS win without globbing.
-  local target="*" tok noglob_was_set=0
+  # Match Linux modprobe.d(5) + modprobe command-line precedence:
+  # 1. Deduplicate *.conf basenames across kmod search directories (first dir wins)
+  #    and apply `options nvidia_rs` / `options nvidia-rs` in lexicographic basename
+  #    order. When CONFIGURE_MODPROBE=1, /etc/modprobe.d/nvdriver.conf is rewritten
+  #    with `options nvidia_rs $MODPROBE_ARGS` before module load, so substitute that
+  #    generated content in place of any stale pre-existing nvdriver.conf.
+  # 2. Apply MODPROBE_ARGS last (command-line options follow modprobe.d).
+  # 3. Last pci_target=<val> wins; fall back to "*" only when neither supplies one.
+  local target="*" found=0 noglob_was_set=0
+  local dir file base name line full_line kw mod rest tok val
+  local -A seen_conf=()
+  local -a names=()
   case "$-" in *f*) noglob_was_set=1 ;; esac
+  set +f
+
+  for dir in /etc/modprobe.d /run/modprobe.d /usr/local/lib/modprobe.d /usr/lib/modprobe.d /lib/modprobe.d; do
+    [ -d "$dir" ] || continue
+    for file in "$dir"/*.conf; do
+      [ -r "$file" ] || continue
+      base=$(basename "$file")
+      if [ -z "${seen_conf[$base]+x}" ]; then
+        seen_conf[$base]=$file
+        names+=("$base")
+      fi
+    done
+  done
+  if [ "$CONFIGURE_MODPROBE" = "1" ] && [ -z "${seen_conf[nvdriver.conf]+x}" ]; then
+    seen_conf[nvdriver.conf]="__NVDRIVER_GENERATED__"
+    names+=("nvdriver.conf")
+  fi
+
   set -f
+  if [ "${#names[@]}" -gt 0 ]; then
+    local -a sorted_names=()
+    mapfile -t sorted_names < <(printf '%s\n' "${names[@]}" | LC_ALL=C sort)
+    for name in "${sorted_names[@]}"; do
+      if [ "$CONFIGURE_MODPROBE" = "1" ] && [ "$name" = "nvdriver.conf" ]; then
+        # shellcheck disable=SC2086
+        for tok in $MODPROBE_ARGS; do
+          case "$tok" in
+            pci_target=*)
+              val=${tok#pci_target=}
+              val=${val#\"}; val=${val%\"}; val=${val#\'}; val=${val%\'}
+              target=$val
+              found=1
+              ;;
+          esac
+        done
+        continue
+      fi
+      file=${seen_conf[$name]}
+      full_line=""
+      while IFS= read -r line || [ -n "$line" ]; do
+        line=${line%$'\r'}
+        if [[ "$line" == *\\ ]]; then
+          full_line+="${line%\\}"
+          continue
+        fi
+        full_line+="$line"
+        full_line="${full_line#"${full_line%%[![:space:]]*}"}"
+        if [ -z "$full_line" ] || [[ "$full_line" == \#* ]]; then
+          full_line=""
+          continue
+        fi
+        full_line=${full_line%%#*}
+        rest=""
+        read -r kw mod rest <<< "$full_line"
+        full_line=""
+        if [ "$kw" = "options" ] && [ "${mod//-/_}" = "nvidia_rs" ]; then
+          # shellcheck disable=SC2086
+          for tok in $rest; do
+            case "$tok" in
+              pci_target=*)
+                val=${tok#pci_target=}
+                val=${val#\"}; val=${val%\"}; val=${val#\'}; val=${val%\'}
+                target=$val
+                found=1
+                ;;
+            esac
+          done
+        fi
+      done < "$file"
+    done
+  fi
+
   # shellcheck disable=SC2086
   for tok in $MODPROBE_ARGS; do
     case "$tok" in
-      pci_target=*) target=${tok#pci_target=} ;;
+      pci_target=*)
+        val=${tok#pci_target=}
+        val=${val#\"}; val=${val%\"}; val=${val#\'}; val=${val%\'}
+        target=$val
+        found=1
+        ;;
     esac
   done
   if [ "$noglob_was_set" = "0" ]; then
     set +f
+  fi
+  if [ "$found" = "0" ]; then
+    target="*"
   fi
   printf '%s' "$target"
 }
@@ -126,6 +214,11 @@ has_gm107_gpu() {
 gm107_fw_valid() {
   [ -f "$1" ] && [ -f tools/extract_gv100_firmware.py ] && \
     python3 tools/extract_gv100_firmware.py --validate-gm107-netlist "$1" >/dev/null 2>&1
+}
+
+gm20x_acr_valid() {
+  [ -f "$1" ] && [ -f tools/extract_gv100_firmware.py ] && \
+    python3 tools/extract_gv100_firmware.py --validate-gm20x-acr "$1" >/dev/null 2>&1
 }
 
 extract_pre_gsp_family() {
@@ -261,6 +354,7 @@ echo "== prepare firmware =="
 # disrupting the live GPU driver.
 SELECTED_PCI_TARGET=$(selected_pci_target)
 SKIP_STALE_GM20X_COPY=0
+PRESERVE_SYS_GM20X=0
 if [ "$EXTRACT_FIRMWARE" = "1" ] && [ -f tools/extract_gv100_firmware.py ]; then
   if [ ! -f target/firmware/nvidia-rs/580.178.04/gv100.fw ]; then
     extract_pre_gsp_family all "Extracting pre-GSP firmware packs (GV100 + Maxwell/Pascal)" || true
@@ -289,11 +383,17 @@ if has_gm107_gpu "$SELECTED_PCI_TARGET"; then
     exit 1
   fi
   if [ "$SKIP_STALE_GM20X_COPY" = "1" ]; then
+    PRESERVE_SYS_GM20X=1
     echo "WARN: staged $GM20X_STAGE_FW lacks a valid GM107 netlist $GM107_NETLIST_DESC; preserving valid $GM20X_SYS_FW." >&2
   fi
 elif [ "$SKIP_STALE_GM20X_COPY" = "1" ]; then
   if gm107_fw_valid "$GM20X_SYS_FW"; then
-    echo "WARN: staged $GM20X_STAGE_FW lacks a valid GM107 netlist $GM107_NETLIST_DESC; preserving valid $GM20X_SYS_FW." >&2
+    if gm20x_acr_valid "$GM20X_SYS_FW" || ! gm20x_acr_valid "$GM20X_STAGE_FW"; then
+      PRESERVE_SYS_GM20X=1
+      echo "WARN: staged $GM20X_STAGE_FW lacks a valid GM107 netlist $GM107_NETLIST_DESC; preserving valid $GM20X_SYS_FW." >&2
+    else
+      echo "WARN: installed $GM20X_SYS_FW lacks usable GM20x ACR data; installing staged $GM20X_STAGE_FW for non-GM107 GPUs." >&2
+    fi
   else
     echo "WARN: staged $GM20X_STAGE_FW lacks a valid GM107 netlist $GM107_NETLIST_DESC and could not be refreshed; installing staged gm20x.fw for non-GM107 GPUs." >&2
   fi
@@ -348,7 +448,7 @@ echo "== install =="
 if [ -d target/firmware/nvidia-rs ]; then
   for fw in target/firmware/nvidia-rs/*/*.fw; do
     [ -e "$fw" ] || continue
-    if [ "$SKIP_STALE_GM20X_COPY" = "1" ] && [ "$fw" = "$GM20X_STAGE_FW" ] && gm107_fw_valid "$GM20X_SYS_FW"; then
+    if [ "$PRESERVE_SYS_GM20X" = "1" ] && [ "$fw" = "$GM20X_STAGE_FW" ]; then
       continue
     fi
     rel=${fw#target/firmware/}

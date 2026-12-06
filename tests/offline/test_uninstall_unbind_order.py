@@ -248,18 +248,59 @@ def _make_valid_gm107_netlist() -> bytes:
     return bytes(hdr + data)
 
 
-def _make_fw_pack_with_gm107_payload(payload: bytes | None, compressed: bool = False) -> bytes:
+def _make_fw_pack_with_gm107_payload(
+    payload: bytes | None,
+    compressed: bool = False,
+    has_gm20x_acr: bool = True,
+    raw_gm107_stored: tuple[int, bytes] | None = None,
+) -> bytes:
     mod = _load_fw_extractor()
-    recs = [{
-        'descriptor': 0x11432b8,
-        'bundle': 0,
-        'tag': 0,
-        'decoded_size': 16,
-        'stored_bytes': 16,
-        'flags': 0,
-        'stored': b'\x01' * 16,
-    }]
-    if payload is not None:
+    recs = []
+    if has_gm20x_acr:
+        acr_img = b'\x01' * 256
+        acr_hdr = struct.pack('<9I', 0, 64, 64, 64, 1, 128, 64, 0, 0)
+        recs.extend([
+            {
+                'descriptor': 0x114F000,
+                'bundle': mod.GM20X_ACR_BUNDLE,
+                'tag': mod.GM20X_ACR_IMAGE_TAG,
+                'decoded_size': len(acr_img),
+                'stored_bytes': len(acr_img),
+                'flags': 0,
+                'stored': acr_img,
+            },
+            {
+                'descriptor': 0x114F018,
+                'bundle': mod.GM20X_ACR_BUNDLE,
+                'tag': mod.GM20X_ACR_HEADER_TAG,
+                'decoded_size': len(acr_hdr),
+                'stored_bytes': len(acr_hdr),
+                'flags': 0,
+                'stored': acr_hdr,
+            },
+        ])
+    else:
+        recs.append({
+            'descriptor': 0x11432B8,
+            'bundle': 0,
+            'tag': 0,
+            'decoded_size': 16,
+            'stored_bytes': 16,
+            'flags': 0,
+            'stored': b'\x01' * 16,
+        })
+    if raw_gm107_stored is not None:
+        decoded_size, stored = raw_gm107_stored
+        recs.append({
+            'descriptor': mod.GM107_NETLIST_DESCRIPTOR,
+            'bundle': 0,
+            'tag': 0,
+            'decoded_size': decoded_size,
+            'stored_bytes': len(stored),
+            'flags': 1,
+            'stored': stored,
+        })
+    elif payload is not None:
         if compressed:
             comp = zlib.compressobj(level=6, method=zlib.DEFLATED, wbits=-15)
             stored = comp.compress(payload) + comp.flush()
@@ -279,16 +320,23 @@ def _make_fw_pack_with_gm107_payload(payload: bytes | None, compressed: bool = F
     return mod.pack_container(recs)
 
 
-def _make_fw_pack(has_gm107_netlist: bool, compressed: bool = False) -> bytes:
+def _make_fw_pack(
+    has_gm107_netlist: bool,
+    compressed: bool = False,
+    has_gm20x_acr: bool = True,
+) -> bytes:
     payload = _make_valid_gm107_netlist() if has_gm107_netlist else None
-    return _make_fw_pack_with_gm107_payload(payload, compressed=compressed)
+    return _make_fw_pack_with_gm107_payload(
+        payload, compressed=compressed, has_gm20x_acr=has_gm20x_acr
+    )
 
 
 @unittest.skipUnless(sandbox_works(), 'requires bubblewrap and unprivileged user namespaces')
 class InstallGm107FirmwareOrder(unittest.TestCase):
     def exercise(self, pci_device_id='0x1380', stage_gm20x=None, sys_gm20x=None,
                  stage_gv100=True, has_source=False, refresh_ok=True,
-                 modprobe_args=None, extra_devices=()):
+                 modprobe_args=None, extra_devices=(), modprobe_confs=None,
+                 configure_modprobe='0'):
         with tempfile.TemporaryDirectory() as td:
             work = Path(td)
             # Fake sysfs PCI devices + bound nvidia_rs driver + loaded module srcversion.
@@ -304,6 +352,12 @@ class InstallGm107FirmwareOrder(unittest.TestCase):
             mod_dir = work / 'sys/module/nvidia_rs'
             mod_dir.mkdir(parents=True)
             (mod_dir / 'srcversion').write_text('deadbeef01234567\n')
+
+            etc_modprobe = work / 'etc/modprobe.d'
+            etc_modprobe.mkdir(parents=True)
+            if modprobe_confs:
+                for fname, text in modprobe_confs.items():
+                    (etc_modprobe / fname).write_text(text)
 
             fw_stage = work / 'target/firmware/nvidia-rs/580.178.04'
             fw_stage.mkdir(parents=True)
@@ -336,7 +390,7 @@ class InstallGm107FirmwareOrder(unittest.TestCase):
             wrapper = (
                 '#!/usr/bin/env python3\n'
                 'import os, shutil, subprocess, sys\n'
-                'if "--has-descriptor" in sys.argv or "--validate-gm107-netlist" in sys.argv:\n'
+                'if any(f in sys.argv for f in ("--has-descriptor", "--validate-gm107-netlist", "--validate-gm20x-acr")):\n'
                 '    raise SystemExit(subprocess.call([sys.executable, '
                 '"/work/tools/real_extract.py", *sys.argv[1:]]))\n'
                 'family = sys.argv[sys.argv.index("--family") + 1] if "--family" in sys.argv else "gv100"\n'
@@ -361,16 +415,18 @@ class InstallGm107FirmwareOrder(unittest.TestCase):
                 '--cap-drop', 'ALL', '--ro-bind', '/usr', '/usr',
                 '--ro-bind', str(src_root), '/usr/src',
                 '--ro-bind', str(sys_fw_root), '/usr/lib/firmware',
+                '--tmpfs', '/usr/lib/modprobe.d',
                 '--symlink', 'usr/bin', '/bin', '--symlink', 'usr/sbin', '/sbin',
                 '--symlink', 'usr/lib', '/lib', '--symlink', 'usr/lib64', '/lib64',
-                '--dev', '/dev', '--proc', '/proc', '--tmpfs', '/tmp',
+                '--dev', '/dev', '--proc', '/proc', '--tmpfs', '/tmp', '--tmpfs', '/run',
                 '--bind', str(work), '/work',
                 '--ro-bind', str(work / 'sys'), '/sys',
+                '--ro-bind', str(work / 'etc'), '/etc',
                 '--chdir', '/work',
                 '--clearenv', '--setenv', 'PATH', '/usr/bin:/bin',
                 '--setenv', 'BASH_ENV', '/work/hooks.sh',
                 '--setenv', 'BUILD_BRIDGES', '0',
-                '--setenv', 'CONFIGURE_MODPROBE', '0',
+                '--setenv', 'CONFIGURE_MODPROBE', configure_modprobe,
                 '--setenv', 'CONFIGURE_UDEV', '0',
                 '--setenv', 'BIND_DEV_NODES', '0',
                 '--setenv', 'UNLOAD_STOCK', '0',
@@ -526,6 +582,109 @@ class InstallGm107FirmwareOrder(unittest.TestCase):
                 )
                 self.assertEqual(rc, 0, stderr)
                 self.assertIn('rmmod:nvidia_rs', events)
+
+    def test_modprobe_conf_pci_target_excludes_unselected_gm107(self):
+        rc, events, stderr = self.exercise(
+            pci_device_id='0x1380',
+            extra_devices=[('0000:02:00.0', '0x1db5')],
+            stage_gm20x=_make_fw_pack(False),
+            has_source=False,
+            modprobe_args='runtime_engines=1',
+            modprobe_confs={
+                'nvdriver.conf': 'options nvidia_rs runtime_engines=1 pci_target=0000:02:00.0\n',
+            },
+            configure_modprobe='0',
+        )
+        self.assertEqual(rc, 0, stderr)
+        self.assertIn('rmmod:nvidia_rs', events)
+
+    def test_modprobe_conf_hyphen_alias_selects_gm107_and_aborts_before_unbind(self):
+        rc, events, stderr = self.exercise(
+            pci_device_id='0x1380',
+            extra_devices=[('0000:02:00.0', '0x1db5')],
+            stage_gm20x=_make_fw_pack(False),
+            has_source=False,
+            modprobe_args='runtime_engines=1',
+            modprobe_confs={
+                'nvdriver.conf': 'options nvidia-rs pci_target=0000:01:00.0\n',
+            },
+            configure_modprobe='0',
+        )
+        self.assertNotEqual(rc, 0)
+        self.assertIn('0x1147e08', stderr)
+        self.assertFalse([e for e in events if e.startswith(('unbind:', 'rmmod:', 'install:'))], events)
+
+    def test_modprobe_args_overrides_modprobe_conf_pci_target(self):
+        rc, events, stderr = self.exercise(
+            pci_device_id='0x1380',
+            extra_devices=[('0000:02:00.0', '0x1db5')],
+            stage_gm20x=_make_fw_pack(False),
+            has_source=False,
+            modprobe_args='pci_target=0000:01:00.0',
+            modprobe_confs={
+                'nvdriver.conf': 'options nvidia_rs pci_target=0000:02:00.0\n',
+            },
+            configure_modprobe='0',
+        )
+        self.assertNotEqual(rc, 0)
+        self.assertIn('0x1147e08', stderr)
+        self.assertFalse([e for e in events if e.startswith(('unbind:', 'rmmod:', 'install:'))], events)
+
+    def test_configure_modprobe_ignores_stale_nvdriver_conf(self):
+        # With CONFIGURE_MODPROBE=1, install.sh overwrites /etc/modprobe.d/nvdriver.conf
+        # with MODPROBE_ARGS, so a stale pci_target=0000:02:00.0 in nvdriver.conf must NOT
+        # mask the GM107 at 0000:01:00.0 when MODPROBE_ARGS omits pci_target.
+        rc, events, stderr = self.exercise(
+            pci_device_id='0x1380',
+            extra_devices=[('0000:02:00.0', '0x1db5')],
+            stage_gm20x=_make_fw_pack(False),
+            has_source=False,
+            modprobe_args='runtime_engines=1',
+            modprobe_confs={
+                'nvdriver.conf': 'options nvidia_rs pci_target=0000:02:00.0\n',
+            },
+            configure_modprobe='1',
+        )
+        self.assertNotEqual(rc, 0)
+        self.assertIn('0x1147e08', stderr)
+        self.assertFalse([e for e in events if e.startswith(('unbind:', 'rmmod:', 'install:'))], events)
+
+    def test_non_gm107_host_replaces_damaged_system_gm20x_pack_missing_acr(self):
+        # Installed gm20x.fw has a valid GM107 netlist but lacks usable GM20x ACR records,
+        # while the staged gm20x.fw carries valid GM20x ACR records (without GM107).
+        # On a non-GM107 host, the installer MUST NOT preserve the damaged installed pack.
+        rc, events, stderr = self.exercise(
+            pci_device_id='0x13c2',
+            stage_gm20x=_make_fw_pack(False, has_gm20x_acr=True),
+            sys_gm20x=_make_fw_pack(True, has_gm20x_acr=False),
+            has_source=False,
+        )
+        self.assertEqual(rc, 0, stderr)
+        self.assertIn('lacks usable GM20x ACR data', stderr)
+        self.assertIn(
+            'install:target/firmware/nvidia-rs/580.178.04/gm20x.fw->/lib/firmware/nvidia-rs/580.178.04/gm20x.fw',
+            events,
+        )
+
+    def test_gm107_over_block_budget_netlist_aborts_before_unbind(self):
+        valid_payload = _make_valid_gm107_netlist()
+        stored_4097 = (
+            b'\x00\x00\x00\xff\xff' * 4096
+            + struct.pack('<BHH', 0x01, len(valid_payload), len(valid_payload) ^ 0xFFFF)
+            + valid_payload
+        )
+        bad_pack = _make_fw_pack_with_gm107_payload(
+            None, raw_gm107_stored=(len(valid_payload), stored_4097)
+        )
+        rc, events, stderr = self.exercise(
+            pci_device_id='0x1380',
+            stage_gm20x=bad_pack,
+            sys_gm20x=bad_pack,
+            has_source=False,
+        )
+        self.assertNotEqual(rc, 0)
+        self.assertIn('0x1147e08', stderr)
+        self.assertFalse([e for e in events if e.startswith(('unbind:', 'rmmod:', 'install:'))], events)
 
 
 if __name__ == '__main__':

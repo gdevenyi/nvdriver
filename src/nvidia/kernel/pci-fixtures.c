@@ -4,12 +4,20 @@
 #include "pci_mock.h"
 static unsigned int fixture_reattach_calls;
 static struct pci_dev *fixture_reattach_last_pdev;
-static void nv_rs_pci_schedule_reattach(struct pci_dev *pdev)
+static u64 fixture_reattach_seq = 1u;
+static u64 fixture_reattach_last_seq;
+static u64 nv_rs_pci_reattach_capture_seq(struct pci_dev *pdev)
+{
+    (void)pdev;
+    return fixture_reattach_seq;
+}
+static void nv_rs_pci_schedule_reattach(struct pci_dev *pdev, u64 expected_seq)
 {
     /* BAR0, region 0, and PCI enable MUST already be released before reattach runs. */
     assert(pdev && pdev->region == 0 && pdev->mappings == 0 && pdev->enables == 0);
     fixture_reattach_calls++;
     fixture_reattach_last_pdev = pdev;
+    fixture_reattach_last_seq = expected_seq;
 }
 #include "../../../kernel-open/nvidia/pci_adapter.c"
 #include <stdio.h>
@@ -383,15 +391,16 @@ int main(void){
 
   /* Stage-2 RM quiescence mark retention defers probe and schedules reattach on release. */
   before = fixture_reattach_calls;
+  fixture_reattach_seq = 42u;
   p=initial();p.pcie=true;p.master=false;p.pm_cap=0x60;
   CHECK(!nv_rs_pci_open(&p,&lease));
   nv_rs_pci_mark_removed(lease);
-  nv_rs_pci_retain_quiesce_mark(lease);
+  CHECK(nv_rs_pci_retain_quiesce_mark(lease));
   CHECK(fixture_pci_module_refs==1);
   p.driver=&own;
   CHECK(nv_rs_pci_open(&p,&second_lease)==-EAGAIN && !second_lease);
   nv_rs_pci_put(lease);clean(&p);CHECK(fixture_pci_module_refs==0);
-  CHECK(fixture_reattach_calls==before+1 && fixture_reattach_last_pdev==&p);
+  CHECK(fixture_reattach_calls==before+1 && fixture_reattach_last_pdev==&p && fixture_reattach_last_seq==42u);
  }
  printf("{\"production_pci_mock_checks\":%u,\"physical_device_access\":false}\n",checks);return 0;
 }

@@ -199,6 +199,8 @@ static struct miscdevice nv_rs_control = {
 };
 extern int nv_rs_software_manager_init(void);
 extern int nv_rs_software_manager_shutdown(void);
+extern void nv_rs_uvm_retained_backing_init(void);
+extern void nv_rs_uvm_retained_backing_exit(void);
 static void drain_software_manager(void)
 {
     int error;
@@ -233,21 +235,23 @@ static int __init nvidia_rs_init(void)
         goto fail_event_wq;
     }
     /* RM API control node and UVM node: registered before the PCI driver. */
+    nv_rs_uvm_retained_backing_init();
     status = nv_rs_rmapi_node_init();
-    if (status) goto fail_software_manager;
+    if (status) goto fail_uvm_retained;
     status = nv_rs_uvm_node_init();
-    if (status) { nv_rs_rmapi_node_exit(); goto fail_software_manager; }
+    if (status) { nv_rs_rmapi_node_exit(); goto fail_uvm_retained; }
     status = nv_rs_sriov_reveal_init();
-    if (status) { nv_rs_uvm_node_exit(); nv_rs_rmapi_node_exit(); goto fail_software_manager; }
+    if (status) { nv_rs_uvm_node_exit(); nv_rs_rmapi_node_exit(); goto fail_uvm_retained; }
     status = nv_rs_pci_driver_register();
-    if (status) { nv_rs_sriov_reveal_exit(); nv_rs_uvm_node_exit(); nv_rs_rmapi_node_exit(); goto fail_software_manager; }
+    if (status) { nv_rs_sriov_reveal_exit(); nv_rs_uvm_node_exit(); nv_rs_rmapi_node_exit(); goto fail_uvm_retained; }
     /* Publish fops only after every owning subsystem is initialized. */
     status=misc_register(&nv_rs_control);
-    if (status) { nv_rs_pci_driver_unregister(); nv_rs_sriov_reveal_exit(); nv_rs_uvm_node_exit(); nv_rs_rmapi_node_exit(); goto fail_software_manager; }
+    if (status) { nv_rs_pci_driver_unregister(); nv_rs_sriov_reveal_exit(); nv_rs_uvm_node_exit(); nv_rs_rmapi_node_exit(); goto fail_uvm_retained; }
     pr_info("nvidia_rs: /dev/nvidia-rsctl protocol %u (runtime_engines=%u)\n",
             protocol_version, nv_rs_runtime_engines() ? 1u : 0u);
     return 0;
-fail_software_manager:
+fail_uvm_retained:
+    nv_rs_uvm_retained_backing_exit();
     drain_software_manager();
 fail_event_wq:
     nv_rs_event_workqueue_destroy();
@@ -260,6 +264,9 @@ static void __exit nvidia_rs_exit(void)
 {
     misc_deregister(&nv_rs_control);
     nv_rs_pci_driver_unregister();
+    /* Stop any UUID-keyed UVM retained-backing retry work while the UVM and
+     * RMAPI nodes are still alive (no PCI removals remain after unregister). */
+    nv_rs_uvm_retained_backing_exit();
     nv_rs_sriov_reveal_exit();
     nv_rs_uvm_node_exit();
     nv_rs_rmapi_node_exit();

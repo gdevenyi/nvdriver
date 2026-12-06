@@ -16,7 +16,8 @@ int nv_rs_gpu_owner_queue_init(void);
 void nv_rs_gpu_owner_set_unloading(bool unloading);
 bool nv_rs_gpu_owner_is_unloading(void);
 /* Stop new owner creation first. Waits retained cleanup owners/timers, then
- * joins workers. Detached cleanup retries are bounded during module unload. */
+ * joins workers. Live runtime / unresolved hardware cleanup pins THIS_MODULE
+ * so module exit is only entered once no BAR0/DMA cleanup remains unresolved. */
 void nv_rs_gpu_owner_queue_destroy(void);
 /* Takes the caller's PCI lease only on success; engine/IRQ state is quiescent. */
 int nv_rs_gpu_owner_create(struct nv_rs_pci *, const struct nv_rs_probe_info *, struct nv_rs_gpu_owner **);

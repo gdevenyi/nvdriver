@@ -45,6 +45,24 @@ MAGIC = b"NVRSFW01"
 GM107_NETLIST_DESCRIPTOR = 0x1147E08
 GM107_NETLIST_MAX_BYTES = 0x14000
 GM107_NETLIST_MAX_REGIONS = 256
+GM107_NETLIST_MAX_BLOCKS = 4096
+GM107_NETLIST_MAX_SYMBOLS = 1 << 24
+# Falcon HWCFG IMEM capacity field is 8 bits scaled by 256 bytes (`(cap & 0xff) << 8`),
+# matching `load_gm107_falcon_dmem_imem` (`src/nvidia/kernel/adapter_start.rs`).
+GM107_FALCON_IMEM_MAX_BYTES = 0xFF00
+GM107_FALCON_IMEM_REGIONS = (1, 3)
+# GM20x ACR HS bundle and unpack limits matching `boot_legacy_acr_hs`
+# (`src/nvidia/kernel/adapter_start.rs`).
+GM20X_ACR_BUNDLE = 0x11432B8
+GM20X_ACR_IMAGE_TAG = 0x23
+GM20X_ACR_HEADER_TAG = 0x18
+GM20X_ACR_MAX_IMAGE = 24576
+GM20X_ACR_IMAGE_MAX_BLOCKS = 1024
+GM20X_ACR_IMAGE_MAX_SYMBOLS = 1_000_000
+GM20X_ACR_HEADER_MIN_BYTES = 36
+GM20X_ACR_HEADER_MAX_BYTES = 64
+GM20X_ACR_HEADER_MAX_BLOCKS = 64
+GM20X_ACR_HEADER_MAX_SYMBOLS = 4096
 # Required GM107 netlist regions and element-size multiples matching
 # boot_gm107_gr_nonsecure (src/nvidia/kernel/adapter_start.rs) and
 # validate_regions_gm107 (src/nvidia/src/gpu/gr_golden.rs):
@@ -207,8 +225,281 @@ def pack_container(recs):
             + bytes(tbl) + bytes(pay))
 
 
+_DEFLATE_CODE_ORDER = (
+    16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15,
+)
+_DEFLATE_LENGTH_BASE = (
+    3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59,
+    67, 83, 99, 115, 131, 163, 195, 227, 258,
+)
+_DEFLATE_LENGTH_EXTRA = (
+    0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4,
+    5, 5, 5, 5, 0,
+)
+_DEFLATE_DISTANCE_BASE = (
+    1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513,
+    769, 1025, 1537, 2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577,
+)
+
+
+def _build_huffman_table(lengths: list[int], max_symbols: int):
+    if len(lengths) > max_symbols:
+        return None
+    counts = [0] * 16
+    max_bits = 0
+    for length in lengths:
+        if length < 0 or length > 15:
+            return None
+        if length != 0:
+            counts[length] += 1
+            if length > max_bits:
+                max_bits = length
+    first = [0] * 16
+    offset = [0] * 16
+    code = 0
+    position = 0
+    for bits in range(1, 16):
+        code = (code + counts[bits - 1]) << 1
+        if code + counts[bits] > (1 << bits):
+            return None
+        first[bits] = code
+        offset[bits] = position
+        position += counts[bits]
+    lookup = {}
+    next_code = first[:]
+    for sym, length in enumerate(lengths):
+        if length != 0:
+            lookup[(length, next_code[length])] = sym
+            next_code[length] += 1
+    return (max_bits, lookup)
+
+
+def _inflate_bounded(
+    stored: bytes, expected_size: int, max_blocks: int, max_symbols: int
+) -> bytes | None:
+    """Raw-DEFLATE decoder mirroring `src/nvidia/src/gpu/firmware_unpack.rs` exact budgets."""
+    if expected_size <= 0:
+        return None
+    total_bits = len(stored) * 8
+    pos = 0
+    symbols = 0
+    out = bytearray()
+
+    def take(n: int) -> int | None:
+        nonlocal pos
+        if pos + n > total_bits:
+            return None
+        val = 0
+        for bit in range(n):
+            b = stored[pos >> 3]
+            val |= ((b >> (pos & 7)) & 1) << bit
+            pos += 1
+        return val
+
+    def decode_sym(table) -> int | None:
+        nonlocal pos
+        max_bits, lookup = table
+        code = 0
+        for bits in range(1, max_bits + 1):
+            if pos >= total_bits:
+                return None
+            b = stored[pos >> 3]
+            code = (code << 1) | ((b >> (pos & 7)) & 1)
+            pos += 1
+            sym = lookup.get((bits, code))
+            if sym is not None:
+                return sym
+        return None
+
+    fixed_lit = None
+    fixed_dist = None
+
+    for _ in range(max_blocks):
+        final_bit = take(1)
+        btype = take(2)
+        if final_bit is None or btype is None:
+            return None
+        if btype == 0:
+            pos = (pos + 7) & ~7
+            length = take(16)
+            inverse = take(16)
+            if length is None or inverse is None or length != (inverse ^ 0xFFFF):
+                return None
+            if symbols + length > max_symbols:
+                return None
+            byte_pos = pos >> 3
+            if byte_pos + length > len(stored) or len(out) + length > expected_size:
+                return None
+            out.extend(stored[byte_pos:byte_pos + length])
+            pos += length * 8
+            symbols += length
+        elif btype in (1, 2):
+            if btype == 1:
+                if fixed_lit is None:
+                    lit_lens = [8] * 144 + [9] * 112 + [7] * 24 + [8] * 8
+                    fixed_lit = _build_huffman_table(lit_lens, 288)
+                    fixed_dist = _build_huffman_table([5] * 32, 32)
+                lit_table, dist_table = fixed_lit, fixed_dist
+            else:
+                hlit = take(5)
+                hdist = take(5)
+                hclen = take(4)
+                if hlit is None or hdist is None or hclen is None:
+                    return None
+                literals = hlit + 257
+                distances = hdist + 1
+                codes = hclen + 4
+                if literals > 286:
+                    return None
+                cl_lens = [0] * 19
+                for idx in range(codes):
+                    v = take(3)
+                    if v is None:
+                        return None
+                    cl_lens[_DEFLATE_CODE_ORDER[idx]] = v
+                cl_table = _build_huffman_table(cl_lens, 19)
+                if cl_table is None:
+                    return None
+                total = literals + distances
+                lengths = [0] * total
+                index = 0
+                while index < total:
+                    sym = decode_sym(cl_table)
+                    if sym is None:
+                        return None
+                    if sym <= 15:
+                        val, cnt = sym, 1
+                    elif sym == 16:
+                        if index == 0:
+                            return None
+                        extra = take(2)
+                        if extra is None:
+                            return None
+                        val, cnt = lengths[index - 1], extra + 3
+                    elif sym == 17:
+                        extra = take(3)
+                        if extra is None:
+                            return None
+                        val, cnt = 0, extra + 3
+                    elif sym == 18:
+                        extra = take(7)
+                        if extra is None:
+                            return None
+                        val, cnt = 0, extra + 11
+                    else:
+                        return None
+                    if index + cnt > total:
+                        return None
+                    for k in range(index, index + cnt):
+                        lengths[k] = val
+                    index += cnt
+                if lengths[256] == 0:
+                    return None
+                lit_table = _build_huffman_table(lengths[:literals], 288)
+                dist_table = _build_huffman_table(lengths[literals:total], 32)
+                if lit_table is None or dist_table is None:
+                    return None
+
+            while True:
+                if symbols >= max_symbols:
+                    return None
+                symbols += 1
+                sym = decode_sym(lit_table)
+                if sym is None:
+                    return None
+                if sym < 256:
+                    if len(out) >= expected_size:
+                        return None
+                    out.append(sym)
+                elif sym == 256:
+                    break
+                elif sym <= 285:
+                    lidx = sym - 257
+                    lextra = take(_DEFLATE_LENGTH_EXTRA[lidx])
+                    if lextra is None:
+                        return None
+                    length = _DEFLATE_LENGTH_BASE[lidx] + lextra
+                    dcode = decode_sym(dist_table)
+                    if dcode is None or dcode >= 30:
+                        return None
+                    dextra_bits = 0 if dcode < 4 else (dcode // 2 - 1)
+                    dextra = take(dextra_bits)
+                    if dextra is None:
+                        return None
+                    distance = _DEFLATE_DISTANCE_BASE[dcode] + dextra
+                    if distance > len(out) or distance > 32768 or len(out) + length > expected_size:
+                        return None
+                    if distance >= length:
+                        start = len(out) - distance
+                        out.extend(out[start:start + length])
+                    else:
+                        for _ in range(length):
+                            out.append(out[-distance])
+                else:
+                    return None
+        else:
+            return None
+
+        if final_bit:
+            if len(out) != expected_size:
+                return None
+            return bytes(out)
+    return None
+
+
+def _decode_record_bounded(
+    stored: bytes,
+    decoded_size: int,
+    flags: int,
+    max_output: int,
+    max_blocks: int,
+    max_symbols: int,
+) -> bytes | None:
+    if decoded_size <= 0 or decoded_size > max_output:
+        return None
+    if (flags & 1) == 0:
+        if len(stored) != decoded_size:
+            return None
+        return stored
+    return _inflate_bounded(stored, decoded_size, max_blocks, max_symbols)
+
+
+def _parse_pack_records(path: Path):
+    try:
+        data = path.read_bytes()
+    except OSError:
+        return None
+    if len(data) < 48 or data[:8] != MAGIC:
+        return None
+    version, count = struct.unpack_from("<II", data, 8)
+    if version != 1 or count == 0 or count > 4096 or data[16:48] != bytes.fromhex(DIGEST):
+        return None
+    table_end = 48 + 64 * count
+    if table_end > len(data):
+        return None
+    seen = set()
+    records = []
+    for index in range(count):
+        base = 48 + 64 * index
+        desc, bundle, tag, decoded_size, stored_bytes, flags, offset, _rsvd = (
+            struct.unpack_from("<8I", data, base)
+        )
+        if desc in seen:
+            return None
+        seen.add(desc)
+        if offset < table_end or offset + stored_bytes > len(data):
+            return None
+        if (flags & 1) == 0 and decoded_size != stored_bytes:
+            return None
+        records.append((
+            desc, bundle, tag, decoded_size, stored_bytes, flags,
+            data[offset:offset + stored_bytes], data[base + 32:base + 64],
+        ))
+    return records
+
+
 def validate_gm107_netlist(decoded: bytes) -> bool:
-    """Validate decoded GM107 netlist header, region bounds, and required regions."""
+    """Validate decoded GM107 netlist header, region bounds, IMEM cap, and required regions."""
     if len(decoded) < 8 or len(decoded) > GM107_NETLIST_MAX_BYTES:
         return False
     _word0, count = struct.unpack_from("<II", decoded, 0)
@@ -229,64 +520,94 @@ def validate_gm107_netlist(decoded: bytes) -> bool:
         size = first_sizes.get(region_id)
         if size is None or size == 0 or (size % align) != 0:
             return False
+        if region_id in GM107_FALCON_IMEM_REGIONS and size > GM107_FALCON_IMEM_MAX_BYTES:
+            return False
     return True
 
 
 def pack_has_descriptor(path: Path, target_descriptor: int) -> bool:
-    try:
-        data = path.read_bytes()
-    except OSError:
+    records = _parse_pack_records(path)
+    if records is None:
         return False
-    if len(data) < 48 or data[:8] != MAGIC:
-        return False
-    version, count = struct.unpack_from("<II", data, 8)
-    if version != 1 or count == 0 or count > 4096 or data[16:48] != bytes.fromhex(DIGEST):
-        return False
-    table_end = 48 + 64 * count
-    if table_end > len(data):
-        return False
-    seen = set()
-    target_valid = False
-    for index in range(count):
-        base = 48 + 64 * index
-        desc, _bundle, _tag, decoded_size, stored_bytes, flags, offset, _rsvd = (
-            struct.unpack_from("<8I", data, base)
-        )
-        if desc in seen:
+    for desc, _bundle, _tag, decoded_size, _stored_bytes, flags, stored, expected_sha in records:
+        if desc != target_descriptor:
+            continue
+        if hashlib.sha256(stored).digest() != expected_sha:
             return False
-        seen.add(desc)
-        if offset < table_end or offset + stored_bytes > len(data):
-            return False
-        if (flags & 1) == 0 and decoded_size != stored_bytes:
-            return False
-        if desc == target_descriptor:
-            if target_descriptor == GM107_NETLIST_DESCRIPTOR and not (
-                0 < decoded_size <= GM107_NETLIST_MAX_BYTES
-            ):
+        if target_descriptor == GM107_NETLIST_DESCRIPTOR:
+            decoded = _decode_record_bounded(
+                stored,
+                decoded_size,
+                flags,
+                GM107_NETLIST_MAX_BYTES,
+                GM107_NETLIST_MAX_BLOCKS,
+                GM107_NETLIST_MAX_SYMBOLS,
+            )
+            if decoded is None or not validate_gm107_netlist(decoded):
                 return False
-            stored = data[offset:offset + stored_bytes]
-            expected_sha = data[base + 32:base + 64]
-            if hashlib.sha256(stored).digest() != expected_sha:
-                return False
-            if target_descriptor == GM107_NETLIST_DESCRIPTOR:
-                if (flags & 1) != 0:
-                    inflater = zlib.decompressobj(-15)
-                    try:
-                        decoded = inflater.decompress(stored, GM107_NETLIST_MAX_BYTES + 1)
-                    except zlib.error:
-                        return False
-                    if not inflater.eof or inflater.unconsumed_tail or len(decoded) != decoded_size:
-                        return False
-                else:
-                    decoded = stored
-                if not validate_gm107_netlist(decoded):
-                    return False
-            target_valid = True
-    return target_valid
+        return True
+    return False
 
 
 def pack_has_valid_gm107_netlist(path: Path) -> bool:
     return pack_has_descriptor(path, GM107_NETLIST_DESCRIPTOR)
+
+
+def pack_has_valid_gm20x_acr(path: Path) -> bool:
+    """Validate that `path` carries usable GM20x ACR HS image (tag 0x23) and header (tag 0x18)."""
+    records = _parse_pack_records(path)
+    if records is None:
+        return False
+    img_rec = None
+    hdr_rec = None
+    for rec in records:
+        _desc, bundle, tag, *_rest = rec
+        if bundle != GM20X_ACR_BUNDLE:
+            continue
+        if tag == GM20X_ACR_IMAGE_TAG and img_rec is None:
+            img_rec = rec
+        elif tag == GM20X_ACR_HEADER_TAG and hdr_rec is None:
+            hdr_rec = rec
+    if img_rec is None or hdr_rec is None:
+        return False
+    _d, _b, _t, img_decoded_size, _sb, img_flags, img_stored, img_sha = img_rec
+    _d, _b, _t, hdr_decoded_size, _sb, hdr_flags, hdr_stored, hdr_sha = hdr_rec
+    if hashlib.sha256(img_stored).digest() != img_sha:
+        return False
+    if hashlib.sha256(hdr_stored).digest() != hdr_sha:
+        return False
+    img_bytes = _decode_record_bounded(
+        img_stored,
+        img_decoded_size,
+        img_flags,
+        GM20X_ACR_MAX_IMAGE,
+        GM20X_ACR_IMAGE_MAX_BLOCKS,
+        GM20X_ACR_IMAGE_MAX_SYMBOLS,
+    )
+    hdr_bytes = _decode_record_bounded(
+        hdr_stored,
+        hdr_decoded_size,
+        hdr_flags,
+        GM20X_ACR_HEADER_MAX_BYTES,
+        GM20X_ACR_HEADER_MAX_BLOCKS,
+        GM20X_ACR_HEADER_MAX_SYMBOLS,
+    )
+    if img_bytes is None or hdr_bytes is None or len(hdr_bytes) < GM20X_ACR_HEADER_MIN_BYTES:
+        return False
+    os_code_off, os_code_sz, os_data_off, os_data_sz, _num_apps, app_code_off, app_code_sz = (
+        struct.unpack_from("<7I", hdr_bytes, 0)
+    )
+    img_len = len(img_bytes)
+    if (
+        (os_code_sz % 4) != 0
+        or (os_data_sz % 4) != 0
+        or (app_code_sz % 4) != 0
+        or os_code_off + os_code_sz > img_len
+        or os_data_off + os_data_sz > img_len
+        or app_code_off + app_code_sz > img_len
+    ):
+        return False
+    return True
 
 
 def parse_args(argv=None):
@@ -306,6 +627,8 @@ def parse_args(argv=None):
                         help="exit 0 if PACK is a valid container holding DESCRIPTOR (hex or decimal), else 1")
     parser.add_argument("--validate-gm107-netlist", metavar="PACK",
                         help="exit 0 if PACK is a valid container holding a usable GM107 netlist (0x1147e08), else 1")
+    parser.add_argument("--validate-gm20x-acr", metavar="PACK",
+                        help="exit 0 if PACK is a valid container holding usable GM20x ACR HS records (bundle 0x11432b8), else 1")
     return parser.parse_args(argv)
 
 
@@ -313,6 +636,8 @@ def main(argv=None) -> int:
     arguments = parse_args(argv)
     if arguments.validate_gm107_netlist is not None:
         return 0 if pack_has_valid_gm107_netlist(Path(arguments.validate_gm107_netlist)) else 1
+    if arguments.validate_gm20x_acr is not None:
+        return 0 if pack_has_valid_gm20x_acr(Path(arguments.validate_gm20x_acr)) else 1
     if arguments.has_descriptor is not None:
         pack_path = Path(arguments.has_descriptor[0])
         try:

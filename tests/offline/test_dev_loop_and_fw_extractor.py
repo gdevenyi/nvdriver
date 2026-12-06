@@ -306,6 +306,164 @@ class TestExtractGv100Firmware(unittest.TestCase):
             self.assertFalse(mod.pack_has_valid_gm107_netlist(write_pack(td, "dummy_raw.fw", b"\x02" * 32, False)))
             self.assertFalse(mod.pack_has_valid_gm107_netlist(write_pack(td, "dummy_cmp.fw", b"\x02" * 32, True)))
 
+            # Falcon IMEM regions (1 = FECS IMEM, 3 = GPCCS IMEM): 0xff00 fits hardware cap,
+            # while 0xff04 exceeds the 8-bit*256 HWCFG capacity field and must be rejected.
+            for imem_region in (1, 3):
+                ok_specs = valid_specs()
+                ok_specs[imem_region] = (imem_region, b"\xaa" * 0xFF00, None)
+                self.assertTrue(
+                    mod.pack_has_valid_gm107_netlist(
+                        write_pack(td, f"imem_ok_{imem_region}.fw", build_netlist(ok_specs), True)
+                    ),
+                    f"region {imem_region} at 0xff00 should pass",
+                )
+                bad_specs = valid_specs()
+                bad_specs[imem_region] = (imem_region, b"\xaa" * 0xFF04, None)
+                self.assertFalse(
+                    mod.pack_has_valid_gm107_netlist(
+                        write_pack(td, f"imem_bad_{imem_region}.fw", build_netlist(bad_specs), True)
+                    ),
+                    f"region {imem_region} at 0xff04 should fail",
+                )
+
+            # Compressed DEFLATE block budget matches kernel's 4096-block limit:
+            # 4096 stored blocks pass, 4097 stored blocks fail even though zlib accepts them.
+            def make_n_block_deflate(payload: bytes, blocks: int) -> bytes:
+                empty_stored = b"\x00\x00\x00\xff\xff"
+                final_hdr = struct.pack("<BHH", 0x01, len(payload), len(payload) ^ 0xFFFF)
+                return empty_stored * (blocks - 1) + final_hdr + payload
+
+            def write_raw_stored_pack(name: str, decoded_len: int, stored: bytes) -> Path:
+                blob = mod.pack_container([{
+                    "descriptor": mod.GM107_NETLIST_DESCRIPTOR,
+                    "bundle": 0,
+                    "tag": 0,
+                    "decoded_size": decoded_len,
+                    "stored_bytes": len(stored),
+                    "flags": 1,
+                    "stored": stored,
+                }])
+                p = td / name
+                p.write_bytes(blob)
+                return p
+
+            stored_4096 = make_n_block_deflate(valid_payload, mod.GM107_NETLIST_MAX_BLOCKS)
+            stored_4097 = make_n_block_deflate(valid_payload, mod.GM107_NETLIST_MAX_BLOCKS + 1)
+            self.assertEqual(zlib.decompressobj(-15).decompress(stored_4097), valid_payload)
+            self.assertTrue(
+                mod.pack_has_valid_gm107_netlist(
+                    write_raw_stored_pack("blocks_4096.fw", len(valid_payload), stored_4096)
+                )
+            )
+            p_4097 = write_raw_stored_pack("blocks_4097.fw", len(valid_payload), stored_4097)
+            self.assertFalse(mod.pack_has_valid_gm107_netlist(p_4097))
+            proc = subprocess.run(
+                [sys.executable, str(REPO / "tools/extract_gv100_firmware.py"),
+                 "--validate-gm107-netlist", str(p_4097)],
+                capture_output=True, text=True,
+            )
+            self.assertNotEqual(proc.returncode, 0)
+
+            # GM20x ACR validation (`--validate-gm20x-acr`): valid raw/compressed pass,
+            # missing header, out-of-bounds segment, or over-budget block count fail.
+            acr_img = b"\x33" * 256
+            acr_hdr = struct.pack("<9I", 0, 64, 64, 64, 1, 128, 64, 0, 0)
+            comp_img = zlib.compressobj(level=6, method=zlib.DEFLATED, wbits=-15)
+            acr_img_cmp = comp_img.compress(acr_img) + comp_img.flush()
+            comp_hdr = zlib.compressobj(level=6, method=zlib.DEFLATED, wbits=-15)
+            acr_hdr_cmp = comp_hdr.compress(acr_hdr) + comp_hdr.flush()
+            p_acr_ok = td / "acr_ok.fw"
+            p_acr_ok.write_bytes(mod.pack_container([
+                {
+                    "descriptor": 0x114F000,
+                    "bundle": mod.GM20X_ACR_BUNDLE,
+                    "tag": mod.GM20X_ACR_IMAGE_TAG,
+                    "decoded_size": len(acr_img),
+                    "stored_bytes": len(acr_img_cmp),
+                    "flags": 1,
+                    "stored": acr_img_cmp,
+                },
+                {
+                    "descriptor": 0x114F018,
+                    "bundle": mod.GM20X_ACR_BUNDLE,
+                    "tag": mod.GM20X_ACR_HEADER_TAG,
+                    "decoded_size": len(acr_hdr),
+                    "stored_bytes": len(acr_hdr_cmp),
+                    "flags": 1,
+                    "stored": acr_hdr_cmp,
+                },
+            ]))
+            self.assertTrue(mod.pack_has_valid_gm20x_acr(p_acr_ok))
+            proc = subprocess.run(
+                [sys.executable, str(REPO / "tools/extract_gv100_firmware.py"),
+                 "--validate-gm20x-acr", str(p_acr_ok)],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+
+            # Missing header record -> fails.
+            p_acr_no_hdr = td / "acr_no_hdr.fw"
+            p_acr_no_hdr.write_bytes(mod.pack_container([{
+                "descriptor": 0x114F000,
+                "bundle": mod.GM20X_ACR_BUNDLE,
+                "tag": mod.GM20X_ACR_IMAGE_TAG,
+                "decoded_size": len(acr_img),
+                "stored_bytes": len(acr_img),
+                "flags": 0,
+                "stored": acr_img,
+            }]))
+            self.assertFalse(mod.pack_has_valid_gm20x_acr(p_acr_no_hdr))
+
+            # Header segment past image end -> fails.
+            bad_hdr = struct.pack("<9I", 0, 512, 64, 64, 1, 128, 64, 0, 0)
+            p_acr_oob = td / "acr_oob.fw"
+            p_acr_oob.write_bytes(mod.pack_container([
+                {
+                    "descriptor": 0x114F000,
+                    "bundle": mod.GM20X_ACR_BUNDLE,
+                    "tag": mod.GM20X_ACR_IMAGE_TAG,
+                    "decoded_size": len(acr_img),
+                    "stored_bytes": len(acr_img),
+                    "flags": 0,
+                    "stored": acr_img,
+                },
+                {
+                    "descriptor": 0x114F018,
+                    "bundle": mod.GM20X_ACR_BUNDLE,
+                    "tag": mod.GM20X_ACR_HEADER_TAG,
+                    "decoded_size": len(bad_hdr),
+                    "stored_bytes": len(bad_hdr),
+                    "flags": 0,
+                    "stored": bad_hdr,
+                },
+            ]))
+            self.assertFalse(mod.pack_has_valid_gm20x_acr(p_acr_oob))
+
+            # Over-budget header (>64 DEFLATE blocks) -> fails.
+            hdr_65 = make_n_block_deflate(acr_hdr, mod.GM20X_ACR_HEADER_MAX_BLOCKS + 1)
+            p_acr_blocks = td / "acr_blocks.fw"
+            p_acr_blocks.write_bytes(mod.pack_container([
+                {
+                    "descriptor": 0x114F000,
+                    "bundle": mod.GM20X_ACR_BUNDLE,
+                    "tag": mod.GM20X_ACR_IMAGE_TAG,
+                    "decoded_size": len(acr_img),
+                    "stored_bytes": len(acr_img),
+                    "flags": 0,
+                    "stored": acr_img,
+                },
+                {
+                    "descriptor": 0x114F018,
+                    "bundle": mod.GM20X_ACR_BUNDLE,
+                    "tag": mod.GM20X_ACR_HEADER_TAG,
+                    "decoded_size": len(acr_hdr),
+                    "stored_bytes": len(hdr_65),
+                    "flags": 1,
+                    "stored": hdr_65,
+                },
+            ]))
+            self.assertFalse(mod.pack_has_valid_gm20x_acr(p_acr_blocks))
+
 
 if __name__ == "__main__":
     unittest.main()

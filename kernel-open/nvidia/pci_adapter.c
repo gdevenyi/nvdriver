@@ -31,7 +31,12 @@
 #include "pci_adapter.h"
 #if defined(NV_RS_PCI_HOST_FIXTURE) || defined(NV_RS_PCI_TEST_EDU)
 #ifndef NV_RS_PCI_FIXTURE_REATTACH_HOOK
-static inline void nv_rs_pci_schedule_reattach(struct pci_dev *pdev) { (void)pdev; }
+static inline u64 nv_rs_pci_reattach_capture_seq(struct pci_dev *pdev) { (void)pdev; return 1u; }
+static inline void nv_rs_pci_schedule_reattach(struct pci_dev *pdev, u64 expected_seq)
+{
+    (void)pdev;
+    (void)expected_seq;
+}
 #endif
 #else
 #include "pci_driver.h"
@@ -155,6 +160,7 @@ struct nv_rs_pci {
     bool retained_in_list;
     bool retained_module_pin;
     bool reattach_on_release;
+    u64 reattach_seq;
     bool devinit_dma_retained;
     bool devinit_dma_drained;
     bool pascal_flush_retained;
@@ -192,6 +198,7 @@ static void nv_rs_pci_release(struct kref *ref)
     bool retained = p->retained_in_list;
     bool module_pinned = p->retained_module_pin;
     bool reattach = false;
+    u64 reattach_seq = 0;
     /* Retained DMA was drained or disconnected. A new driver may own MASTER. */
     if (!retained)
         pci_clear_master(p->pdev);
@@ -211,11 +218,12 @@ static void nv_rs_pci_release(struct kref *ref)
             }
         }
         reattach = p->reattach_on_release;
+        reattach_seq = p->reattach_seq;
         mutex_unlock(&retained_lock);
         dev_info(&p->pdev->dev, "Retained DMA cleanup complete; BAR0 released\n");
     }
     if (reattach)
-        nv_rs_pci_schedule_reattach(p->pdev);
+        nv_rs_pci_schedule_reattach(p->pdev, reattach_seq);
     pci_dev_put(p->pdev);
     kfree(p);
     if (module_pinned)
@@ -330,15 +338,34 @@ void nv_rs_pci_mark_removed(struct nv_rs_pci *p)
 static int nv_rs_pci_recover_retained(struct pci_dev *pdev)
 {
     struct nv_rs_pci *old;
+    u64 reattach_seq = 0;
     int error = 0;
 
     mutex_lock(&retained_lock);
     for (old = retained_pci; old; old = old->next_retained) {
         if (old->pdev == pdev) {
-            /* Record reattach intent under retained_lock before releasing it so
-             * nv_rs_pci_release() is guaranteed to see reattach_on_release even if
-             * old's kref already hit zero and release is waiting for retained_lock. */
-            old->reattach_on_release = true;
+            /* Capture the binding-state sequence under device_lock (held by probe)
+             * WITHOUT nesting retained_lock -> nv_rs_reattach_lock. */
+            if (reattach_seq == 0) {
+                mutex_unlock(&retained_lock);
+                reattach_seq = nv_rs_pci_reattach_capture_seq(pdev);
+                mutex_lock(&retained_lock);
+                for (old = retained_pci; old; old = old->next_retained) {
+                    if (old->pdev == pdev)
+                        break;
+                }
+                if (!old) {
+                    mutex_unlock(&retained_lock);
+                    return 0;
+                }
+            }
+            /* Record reattach intent and binding-state sequence under retained_lock
+             * before releasing it so nv_rs_pci_release() is guaranteed to see both
+             * even if old's kref already hit zero and release is waiting for retained_lock. */
+            if (reattach_seq != 0) {
+                old->reattach_on_release = true;
+                old->reattach_seq = reattach_seq;
+            }
             if (!nv_rs_pci_get(old)) {
                 mutex_unlock(&retained_lock);
                 return -EAGAIN;
@@ -1093,11 +1120,24 @@ void nv_rs_pci_retain_detached_teardown(struct nv_rs_pci *p,
     dev_warn(&p->pdev->dev, "Incomplete GPU teardown retained past removal; retrying quiesce\n");
 }
 
-void nv_rs_pci_retain_quiesce_mark(struct nv_rs_pci *p)
+bool nv_rs_pci_retain_quiesce_mark(struct nv_rs_pci *p)
 {
+    bool pinned = false;
+
     if (!p)
-        return;
-    nv_rs_pci_link_retained(p, false);
+        return false;
+    mutex_lock(&retained_lock);
+    if (p->retained_in_list) {
+        pinned = p->retained_module_pin;
+    } else if (try_module_get(THIS_MODULE)) {
+        p->retained_module_pin = true;
+        p->retained_in_list = true;
+        p->next_retained = retained_pci;
+        retained_pci = p;
+        pinned = true;
+    }
+    mutex_unlock(&retained_lock);
+    return pinned;
 }
 
 void nv_rs_pci_cancel_retained_reattach(struct pci_dev *pdev)
@@ -1108,8 +1148,10 @@ void nv_rs_pci_cancel_retained_reattach(struct pci_dev *pdev)
         return;
     mutex_lock(&retained_lock);
     for (cur = retained_pci; cur; cur = cur->next_retained) {
-        if (cur->pdev == pdev)
+        if (cur->pdev == pdev) {
             cur->reattach_on_release = false;
+            cur->reattach_seq = 0;
+        }
     }
     mutex_unlock(&retained_lock);
 }

@@ -987,9 +987,12 @@ pub fn program_cwd_floorsweep_gm107<I: Io>(io: &mut I, regions: &GoldenRegions<'
 
 /// Validates required GM107 netlist init-list regions and record widths before touching GR:
 /// - Required: `sw_ctx_load` (non-empty, 12-byte records), `sw_bundle_init` (non-empty, 8-byte
-///   records), `sw_method_init` (non-empty, 8-byte records), and live GPC/TPC counts.
+///   records), `sw_method_init` (non-empty, 8-byte records), and live GPC/TPC counts within each
+///   GPC register block's TPC slot capacity (`(GPC_STRIDE - TPC_IN_GPC_BASE) / TPC_STRIDE`).
 /// - Optional on GM107: `sw_veid_bundle_init` (may be empty; if present, must be 8-byte aligned).
 pub fn validate_regions_gm107(regions: &GoldenRegions<'_>) -> Result<(), NvStatus> {
+    let max_tpcs_per_gpc = (GPC_STRIDE - TPC_IN_GPC_BASE) / TPC_STRIDE;
+    let active_gpcs = usize::from(regions.gpc_count);
     if regions.sw_ctx_load.is_empty()
         || !regions.sw_ctx_load.len().is_multiple_of(12)
         || regions.sw_bundle_init.is_empty()
@@ -997,8 +1000,12 @@ pub fn validate_regions_gm107(regions: &GoldenRegions<'_>) -> Result<(), NvStatu
         || regions.sw_method_init.is_empty()
         || !regions.sw_method_init.len().is_multiple_of(8)
         || !regions.sw_veid_bundle_init.len().is_multiple_of(8)
-        || regions.gpc_count == 0
+        || active_gpcs == 0
+        || active_gpcs > regions.gpc_tpc_counts.len()
         || regions.tpc_count == 0
+        || regions.gpc_tpc_counts[..active_gpcs]
+            .iter()
+            .any(|&n| u32::from(n) > max_tpcs_per_gpc)
     {
         return Err(NvStatus::INVALID_ARGUMENT);
     }
@@ -2488,6 +2495,63 @@ mod tests {
         assert_eq!(
             gm107_boot_failure_target_pmc(false, pre_pmc, fifo_ce_mask, Some(0xbadf_5040)),
             None
+        );
+    }
+
+    #[test]
+    fn validate_regions_gm107_rejects_per_gpc_tpc_overflow() {
+        let ctx_load = [0u8; 12];
+        let bundle = [0u8; 8];
+        let method = [0u8; 8];
+        let max_per_gpc = ((GPC_STRIDE - TPC_IN_GPC_BASE) / TPC_STRIDE) as u8;
+        assert_eq!(max_per_gpc, 8);
+
+        let mut gpc_tpc_counts = [0u8; 32];
+        gpc_tpc_counts[0] = max_per_gpc;
+        let ok_regions = GoldenRegions {
+            sw_ctx_load: &ctx_load,
+            sw_bundle_init: &bundle,
+            sw_method_init: &method,
+            sw_veid_bundle_init: &[],
+            gpc_tpc_counts,
+            gpc_count: 1,
+            tpc_count: max_per_gpc,
+        };
+        assert_eq!(validate_regions_gm107(&ok_regions), Ok(()));
+
+        let mut overflow_counts = [0u8; 32];
+        overflow_counts[0] = max_per_gpc + 1;
+        let bad_regions = GoldenRegions {
+            gpc_tpc_counts: overflow_counts,
+            tpc_count: max_per_gpc + 1,
+            ..ok_regions
+        };
+        assert_eq!(
+            validate_regions_gm107(&bad_regions),
+            Err(NvStatus::INVALID_ARGUMENT)
+        );
+
+        let mut second_gpc_overflow = [0u8; 32];
+        second_gpc_overflow[0] = 4;
+        second_gpc_overflow[1] = max_per_gpc + 1;
+        let bad_second = GoldenRegions {
+            gpc_tpc_counts: second_gpc_overflow,
+            gpc_count: 2,
+            tpc_count: 4 + max_per_gpc + 1,
+            ..ok_regions
+        };
+        assert_eq!(
+            validate_regions_gm107(&bad_second),
+            Err(NvStatus::INVALID_ARGUMENT)
+        );
+
+        let bad_gpc_count = GoldenRegions {
+            gpc_count: 33,
+            ..ok_regions
+        };
+        assert_eq!(
+            validate_regions_gm107(&bad_gpc_count),
+            Err(NvStatus::INVALID_ARGUMENT)
         );
     }
 }

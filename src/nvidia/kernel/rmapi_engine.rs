@@ -332,6 +332,16 @@ pub struct ChannelTrack {
     pub runlist: Option<u8>,
 }
 
+/// Confirmed global GR circular-buffer root cache entry pairing a page-directory root with the
+/// shared leaf-directory VRAM address backing `BUNDLE_CB`/`PAGEPOOL`/`ATTRIBUTE_CB` (`PDE0` on
+/// MMU v2, `PDE.addr_small` on Maxwell MMU v1) so rolling back one root never clears shared leaves
+/// still referenced by another live root.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct MappedGlobalRoot {
+    pub root: u64,
+    pub shared_pde_key: u64,
+}
+
 /// Returns `true` when it is safe for `deactivate()` to unbind `ct`'s CCSR entry:
 /// - If `ct.runlist` is `Some(rl)`, that runlist must already be confirmed drained in
 ///   `remaining_runlists`.
@@ -566,8 +576,9 @@ pub struct LiveEngine {
     pub attrib_cb_phys: u64,
     pub attrib_cb_size: u32,
     /// VRAM page-directory roots confirmed to already hold global GR circular-buffer mappings,
-    /// so later channel binds on the same VA space never rewrite or roll back confirmed PTEs.
-    pub mapped_global_roots: KernelVec<u64>,
+    /// paired with their shared leaf directory so rolling back one root never clears leaves
+    /// still referenced by another live root.
+    pub mapped_global_roots: KernelVec<MappedGlobalRoot>,
     /// In-place tracking table for engine-owned Maxwell UVM root VRAM allocations, pre-reserved
     /// at VA-space creation so destroy/retry transitions never allocate under OOM.
     pub maxwell_uvm_roots: KernelVec<MaxwellUvmRoot>,
@@ -2816,14 +2827,14 @@ impl LiveEngine {
                     continue;
                 }
                 let [w0, w1, w2, w3] = saved_insts[idx];
+                let r0 = self.pramin_write32_checked(inst + 0x200, w0);
+                let r1 = self.pramin_write32_checked(inst + 0x204, w1);
                 let ok = if maxwell_info.is_some() {
-                    self.pramin_write32_checked(inst + 0x200, w0)
-                        && self.pramin_write32_checked(inst + 0x204, w1)
+                    r0 && r1
                 } else {
-                    self.pramin_write32_checked(inst + 0x200, w0)
-                        && self.pramin_write32_checked(inst + 0x204, w1)
-                        && self.pramin_write32_checked(inst + 0x2a0, w2)
-                        && self.pramin_write32_checked(inst + 0x2a4, w3)
+                    let r2 = self.pramin_write32_checked(inst + 0x2a0, w2);
+                    let r3 = self.pramin_write32_checked(inst + 0x2a4, w3);
+                    r0 && r1 && r2 && r3
                 };
                 if !ok {
                     rollback_ok = false;
@@ -2910,6 +2921,72 @@ impl LiveEngine {
         all_ok
     }
 
+    /// Reads the deepest shared page-table directory backing the 3 global GR circular buffers
+    /// (`GOLDEN_BUNDLE_CB_VA`, `GOLDEN_PAGEPOOL_VA`, `GOLDEN_ATTRIB_CB_VA`), which all fall
+    /// under a single `PDE0` on MMU v2 (`PDE3[0] -> PDE2[0] -> PDE1[8]`) or a single small page
+    /// table on Maxwell MMU v1 (`PDE[walk.pde_index].addr_small`).
+    #[inline(never)]
+    fn read_global_shared_pde_key(&self, pde3: u64) -> Result<Option<u64>, ()> {
+        use nv_rs_core::uvm::mmu_v2;
+        if pde3 == 0 || self.pci.is_null() {
+            return Err(());
+        }
+        let read64 = |addr: u64| -> Result<u64, ()> {
+            let lo = self.pramin_read32_checked(addr).ok_or(())?;
+            let hi = self.pramin_read32_checked(addr + 4).ok_or(())?;
+            Ok(u64::from(lo) | (u64::from(hi) << 32))
+        };
+        if self.arch_mode.is_maxwell() {
+            let Some(big_shift) = self.maxwell_v1_big_page_shift() else {
+                return Err(());
+            };
+            let Ok(walk) = mmu_v1::walk_va(GOLDEN_BUNDLE_CB_VA, big_shift) else {
+                return Err(());
+            };
+            let raw_pde = read64(pde3 + u64::from(walk.pde_index) * 8)?;
+            let dec = mmu_v1::decode_pde_multi(raw_pde);
+            if dec.aperture_small == mmu_v1::PdeAperture::VideoMemory && dec.addr_small != 0 {
+                return Ok(Some(dec.addr_small));
+            }
+            return Ok(None);
+        }
+        let (i3, i2, i1, _, _) = mmu_v2::va_indices_4k(GOLDEN_BUNDLE_CB_VA);
+        let e3 = read64(pde3 + u64::from(i3) * 8)?;
+        if (e3 & 0x6) == 0 {
+            return Ok(None);
+        }
+        let pde2 = ((e3 >> 8) & 0x01ff_ffff) << 12;
+        let e2 = read64(pde2 + u64::from(i2) * 8)?;
+        if (e2 & 0x6) == 0 {
+            return Ok(None);
+        }
+        let pde1 = ((e2 >> 8) & 0x01ff_ffff) << 12;
+        let e1 = read64(pde1 + u64::from(i1) * 8)?;
+        if (e1 & 0x6) == 0 {
+            return Ok(None);
+        }
+        let pde0 = ((e1 >> 8) & 0x01ff_ffff) << 12;
+        Ok((pde0 != 0).then_some(pde0))
+    }
+
+    fn global_pde_shared_with_other_root(&self, pde3: u64, key: u64) -> bool {
+        key != 0
+            && self
+                .mapped_global_roots
+                .iter()
+                .any(|slot| slot.root != 0 && slot.root != pde3 && slot.shared_pde_key == key)
+    }
+
+    fn mapped_global_root_key(&self, pde3: u64) -> Option<u64> {
+        if pde3 == 0 {
+            return None;
+        }
+        self.mapped_global_roots
+            .iter()
+            .find(|slot| slot.root == pde3)
+            .map(|slot| slot.shared_pde_key)
+    }
+
     #[inline(never)]
     fn rollback_v2_globals(
         &mut self,
@@ -2920,6 +2997,23 @@ impl LiveEngine {
         partial_pages: u64,
     ) -> UvmMapOutcome {
         use nv_rs_core::uvm::mmu_v2;
+        if self
+            .mapped_global_roots
+            .iter()
+            .any(|slot| slot.root != 0 && slot.root != pde3)
+        {
+            match self.read_global_shared_pde_key(pde3) {
+                Ok(Some(k)) if self.global_pde_shared_with_other_root(pde3, k) => {
+                    return if self.flush_tlb(pde3) {
+                        UvmMapOutcome::FailedRolledBack
+                    } else {
+                        UvmMapOutcome::FailedUnconfirmedRollback
+                    };
+                }
+                Err(()) => return UvmMapOutcome::FailedUnconfirmedRollback,
+                _ => {}
+            }
+        }
         let mut all_cleared = true;
         if partial_pages > 0 && partial_va != 0 {
             if !self.uvm_clear_v2_ptes(pde3, partial_va, partial_pages) {
@@ -2933,9 +3027,9 @@ impl LiveEngine {
                 }
             }
         }
-        self.flush_bus();
+        let bus_ok = self.flush_bus_ok();
         let flushed = self.flush_tlb(pde3);
-        if all_cleared && flushed {
+        if all_cleared && bus_ok && flushed {
             UvmMapOutcome::FailedRolledBack
         } else {
             UvmMapOutcome::FailedUnconfirmedRollback
@@ -2962,13 +3056,27 @@ impl LiveEngine {
         {
             return UvmMapOutcome::Ok;
         }
-        if self.mapped_global_roots.iter().any(|&root| root == pde3) {
+        if self.mapped_global_roots.iter().any(|slot| slot.root == pde3) {
             return UvmMapOutcome::Ok;
         }
-        if !self.mapped_global_roots.iter().any(|&slot| slot == 0)
+        if !self.mapped_global_roots.iter().any(|slot| slot.root == 0)
             && !self.mapped_global_roots.reserve_one()
         {
             return UvmMapOutcome::FailedRolledBack;
+        }
+        match self.read_global_shared_pde_key(pde3) {
+            Ok(Some(shared_key)) if self.global_pde_shared_with_other_root(pde3, shared_key) => {
+                // Another live root already mapped all 3 global GR buffers into this shared
+                // lower directory (for example after `uvm_set_page_directory` copied `PDE3[0]`).
+                // Reuse the existing leaf mappings without rewriting them and invalidate TLB.
+                if !self.flush_tlb(pde3) {
+                    return UvmMapOutcome::FailedRolledBack;
+                }
+                self.record_mapped_global_root(pde3, shared_key);
+                return UvmMapOutcome::Ok;
+            }
+            Err(()) => return UvmMapOutcome::FailedRolledBack,
+            _ => {}
         }
         if self.arch_mode.is_maxwell() {
             for (idx, &(va_base, phys_base, size)) in globals.iter().enumerate() {
@@ -2997,7 +3105,11 @@ impl LiveEngine {
                     }
                 }
             }
-            if !self.flush_tlb(pde3) {
+            let shared_key = match self.read_global_shared_pde_key(pde3) {
+                Ok(Some(k)) => Some(k),
+                _ => None,
+            };
+            if shared_key.is_none() || !self.flush_tlb(pde3) {
                 let mut confirmed = true;
                 for &(va_base, phys_base, size) in &globals {
                     if va_base != 0 && phys_base != 0 && size != 0 {
@@ -3015,9 +3127,10 @@ impl LiveEngine {
                     UvmMapOutcome::FailedUnconfirmedRollback
                 };
             }
-            self.record_mapped_global_root(pde3);
+            self.record_mapped_global_root(pde3, shared_key.unwrap_or(0));
             return UvmMapOutcome::Ok;
         }
+        let mut mapped_pde0 = 0u64;
         for (idx, &(va_base, phys_base, size)) in globals.iter().enumerate() {
             if va_base == 0 || phys_base == 0 || size == 0 {
                 continue;
@@ -3114,6 +3227,9 @@ impl LiveEngine {
                 } else {
                     ((e1 >> 8) & 0x01ff_ffff) << 12
                 };
+                if mapped_pde0 == 0 {
+                    mapped_pde0 = pde0;
+                }
 
                 let e0_small_addr = pde0 + u64::from(i0) * 16 + 8;
                 let (Some(e0_lo), Some(e0_hi)) = (
@@ -3153,35 +3269,43 @@ impl LiveEngine {
                 }
             }
         }
-        self.flush_bus();
-        if !self.flush_tlb(pde3) {
+        if !self.flush_bus_ok() || !self.flush_tlb(pde3) {
             return self.rollback_v2_globals(pde3, &globals, globals.len(), 0, 0);
         }
-        self.record_mapped_global_root(pde3);
+        self.record_mapped_global_root(pde3, mapped_pde0);
         UvmMapOutcome::Ok
     }
 
-    fn record_mapped_global_root(&mut self, pde3: u64) {
+    fn record_mapped_global_root(&mut self, pde3: u64, shared_pde_key: u64) {
         if pde3 == 0 {
             return;
         }
         for slot in self.mapped_global_roots.iter_mut() {
-            if *slot == pde3 {
+            if slot.root == pde3 {
+                slot.shared_pde_key = shared_pde_key;
                 return;
             }
         }
         for slot in self.mapped_global_roots.iter_mut() {
-            if *slot == 0 {
-                *slot = pde3;
+            if slot.root == 0 {
+                slot.root = pde3;
+                slot.shared_pde_key = shared_pde_key;
                 return;
             }
         }
-        let _ = self.mapped_global_roots.push(pde3);
+        let _ = self.mapped_global_roots.push(MappedGlobalRoot {
+            root: pde3,
+            shared_pde_key,
+        });
     }
 
     /// Returns `true` when `pde3` is already recorded as holding global GR circular-buffer mappings.
     pub fn has_mapped_global_root(&self, pde3: u64) -> bool {
-        pde3 != 0 && self.mapped_global_roots.iter().any(|&slot| slot == pde3)
+        pde3 != 0
+            && self
+                .mapped_global_roots
+                .iter()
+                .any(|slot| slot.root == pde3)
     }
 
     /// Removes `pde3` from the confirmed global-buffer root cache when a VA space tears down
@@ -3191,22 +3315,44 @@ impl LiveEngine {
             return;
         }
         for slot in self.mapped_global_roots.iter_mut() {
-            if *slot == pde3 {
-                *slot = 0;
+            if slot.root == pde3 {
+                slot.root = 0;
+                slot.shared_pde_key = 0;
             }
         }
     }
 
     /// Unmaps the 3 global GR circular buffers from `pde3`, flushes the MMU TLB, and clears
     /// `pde3` from `mapped_global_roots` (used to undo a newly-installed mapping if channel
-    /// promotion subsequently fails in `bind_channel_resources`).
+    /// promotion subsequently fails in `bind_channel_resources`). If another live root still
+    /// shares the same lower global-buffer directory (e.g. a v2 page-directory switch that
+    /// copied `PDE3[0]`), preserves the shared leaf PTEs and only invalidates `pde3`'s TLB.
     #[inline(never)]
     pub fn uvm_unmap_global_ctx_in_pde3(&mut self, pde3: u64) -> bool {
         use nv_rs_core::uvm::mmu_v2;
 
+        let recorded_key = self.mapped_global_root_key(pde3);
         self.forget_mapped_global_root(pde3);
         if !self.active || self.pci.is_null() || pde3 == 0 {
             return false;
+        }
+        let has_other_live = self.mapped_global_roots.iter().any(|slot| slot.root != 0);
+        if has_other_live {
+            let shared_key = match recorded_key {
+                Some(k) if k != 0 => Ok(Some(k)),
+                _ => self.read_global_shared_pde_key(pde3),
+            };
+            match shared_key {
+                Ok(Some(k)) if self.global_pde_shared_with_other_root(pde3, k) => {
+                    return self.flush_tlb(pde3);
+                }
+                Err(()) => {
+                    // Cannot confirm whether `pde3` shares leaf tables with another live root;
+                    // refuse to clear potentially shared PTEs.
+                    return false;
+                }
+                _ => {}
+            }
         }
         let globals = self.global_ctx_buffers_phys();
         let mut all_cleared = true;
@@ -3226,7 +3372,9 @@ impl LiveEngine {
                     }
                 }
             }
-            self.flush_bus();
+            if !self.flush_bus_ok() {
+                all_cleared = false;
+            }
         }
         let flushed = self.flush_tlb(pde3);
         all_cleared && flushed
@@ -4598,8 +4746,11 @@ impl LiveEngine {
             }
             // 4. Unbind ONLY channels whose runlist has been confirmed drained/consumed above
             //    (`_nv027719rm`: `0x800000 + 8*ch = 0`) to avoid racing PFIFO runlist parsing
-            //    (`NV_PFIFO_INTR_0_BIND_ERROR`). Retain any skipped/failed channels for retry.
+            //    (`NV_PFIFO_INTR_0_BIND_ERROR`). Confirm the CCSR writes with a checked bus
+            //    flush before dropping any unbound channel record so failed flushes remain
+            //    retryable (matching `uvm_finish_unbind_ce_channel`).
             let mut ch_keep = 0usize;
+            let mut any_unbound = false;
             for idx in 0..self.tracked_channels.len() {
                 let ct = self.tracked_channels.as_slice()[idx];
                 if !channel_can_unbind(ct, self.used_runlists)
@@ -4608,11 +4759,21 @@ impl LiveEngine {
                         .is_err()
                 {
                     quiesced = false;
-                    self.tracked_channels.as_mut_slice()[ch_keep] = ct;
+                    self.tracked_channels.as_mut_slice().swap(ch_keep, idx);
                     ch_keep += 1;
+                } else {
+                    any_unbound = true;
                 }
             }
-            self.tracked_channels.truncate(ch_keep);
+            if any_unbound {
+                if self.flush_bus_ok() {
+                    self.tracked_channels.truncate(ch_keep);
+                } else {
+                    quiesced = false;
+                }
+            } else {
+                self.tracked_channels.truncate(ch_keep);
+            }
             // If a replayable MMU fault (NV_PMC_INTR_0 bit 9 = 0x200) is pending, cancel
             // all stalled replayable faults globally (`REPLAY_CANCEL_GLOBAL` = 4 << 3) so
             // PGRAPH can drain and `gr_unload` never times out.

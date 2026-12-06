@@ -2705,9 +2705,9 @@ fn boot_maxwell_pascal_pre_gsp(
         }
         if let Some(uuid) = release_uuid {
             unsafe extern "C" {
-                fn nv_rs_uvm_release_retained_backing_uuid(uuid: *const u8);
+                fn nv_rs_uvm_release_retained_backing_uuid(uuid: *const u8) -> bool;
             }
-            unsafe { nv_rs_uvm_release_retained_backing_uuid(uuid.as_ptr()) };
+            let _ = unsafe { nv_rs_uvm_release_retained_backing_uuid(uuid.as_ptr()) };
         }
     }
     let mut guard = unsafe { lease.lock_register_io()? };
@@ -2977,6 +2977,13 @@ impl<P: FlushPageToken> PascalFlushOwnerTable<P> {
         }
         false
     }
+
+    #[cfg(not(nv_rs_edu_guest))]
+    fn has_entry_for_pci(&self, pci: *mut core::ffi::c_void) -> bool {
+        self.entries
+            .iter()
+            .any(|slot| slot.as_ref().is_some_and(|state| state.pci() == pci))
+    }
 }
 
 struct PascalFlushOwnerStore(core::cell::UnsafeCell<PascalFlushOwnerTable<PascalFlushPage>>);
@@ -3059,6 +3066,14 @@ impl PascalFlushOwnerStore {
         let flags = Self::lock();
         unsafe { &mut *PASCAL_FLUSH_OWNERS.0.get() }.retain_retiring(page);
         Self::unlock(flags);
+    }
+
+    #[cfg(not(nv_rs_edu_guest))]
+    fn has_entry_for_pci(pci: *mut core::ffi::c_void) -> bool {
+        let flags = Self::lock();
+        let present = unsafe { &*PASCAL_FLUSH_OWNERS.0.get() }.has_entry_for_pci(pci);
+        Self::unlock(flags);
+        present
     }
 
     #[cfg(not(nv_rs_edu_guest))]
@@ -3357,6 +3372,26 @@ pub unsafe extern "C" fn nv_rs_gpu_retry_reclaim_pascal_flush(
     1
 }
 
+/// Returns `true` when `pci` still owns an unretired Pascal/GM107 flush page or
+/// active/incomplete RM teardown or GM107 reset quarantine that requires keeping
+/// `THIS_MODULE` pinned until unbind and cleanup converge.
+#[cfg(not(nv_rs_edu_guest))]
+#[unsafe(no_mangle)]
+#[inline(never)]
+pub unsafe extern "C" fn nv_rs_gpu_has_unresolved_cleanup(pci: *mut core::ffi::c_void) -> bool {
+    if pci.is_null() {
+        return false;
+    }
+    PascalFlushOwnerStore::has_entry_for_pci(pci)
+        || unsafe { crate::rmapi_node::has_unresolved_cleanup_for_pci(pci) }
+}
+
+#[cfg(nv_rs_edu_guest)]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_gpu_has_unresolved_cleanup(_pci: *mut core::ffi::c_void) -> bool {
+    false
+}
+
 struct PascalFlushRetireFailure {
     error: i32,
     owner: Option<PascalFlushPage>,
@@ -3513,9 +3548,9 @@ fn boot_maxwell_pascal_pre_gsp_inner(
         }
         if let Some(uuid) = release_uuid {
             unsafe extern "C" {
-                fn nv_rs_uvm_release_retained_backing_uuid(uuid: *const u8);
+                fn nv_rs_uvm_release_retained_backing_uuid(uuid: *const u8) -> bool;
             }
-            unsafe { nv_rs_uvm_release_retained_backing_uuid(uuid.as_ptr()) };
+            let _ = unsafe { nv_rs_uvm_release_retained_backing_uuid(uuid.as_ptr()) };
         }
     }
     unsafe {
@@ -4285,9 +4320,9 @@ pub unsafe extern "C" fn nv_rs_gpu_first_open(key: *const gpu_registry::Key) -> 
                     }
                     if let Some(uuid) = release_uuid {
                         unsafe extern "C" {
-                            fn nv_rs_uvm_release_retained_backing_uuid(uuid: *const u8);
+                            fn nv_rs_uvm_release_retained_backing_uuid(uuid: *const u8) -> bool;
                         }
-                        nv_rs_uvm_release_retained_backing_uuid(uuid.as_ptr());
+                        let _ = nv_rs_uvm_release_retained_backing_uuid(uuid.as_ptr());
                     }
                 }
                 // Detect architecture from (PMC_BOOT_0, PMC_BOOT_42):

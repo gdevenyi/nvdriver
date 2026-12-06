@@ -6,6 +6,8 @@
  * standalone nvidia_rs_uvm_bridge.ko module to expose all 76 nvUvmInterface*
  * symbols with exact 580.178.04 C prototypes and modversions CRCs to stock
  * nvidia-uvm.ko. */
+#include <linux/atomic.h>
+#include <linux/jiffies.h>
 #include <linux/list.h>
 #include <linux/mm.h>
 #include <linux/module.h>
@@ -14,6 +16,7 @@
 #include <linux/string.h>
 #include <linux/types.h>
 #include <linux/vmalloc.h>
+#include <linux/workqueue.h>
 
 extern u32 nv_rs_uvm_iface_register_uvm_callbacks(size_t ops_cookie);
 extern void nv_rs_uvm_iface_deregister_uvm_ops(void);
@@ -208,24 +211,56 @@ struct nv_rs_retained_uvm_backing {
 	struct list_head node;
 	u8 uuid[16];
 	bool has_uuid;
+	bool release_requested;
 	void *cpu_ptr;
 	size_t alloc_size;
 	bool pages_exact;
+};
+
+#define NV_RS_UVM_UUID_RETRY_SLOTS 32
+struct nv_rs_uvm_uuid_retry {
+	bool in_use;
+	u8 uuid[16];
 };
 
 typedef void (*nv_rs_uvm_quiesce_cb_t)(const u8 *uuid);
 
 static DEFINE_MUTEX(nv_rs_retained_uvm_lock);
 static LIST_HEAD(nv_rs_retained_uvm_list);
+static struct nv_rs_uvm_uuid_retry nv_rs_uvm_retry_uuids[NV_RS_UVM_UUID_RETRY_SLOTS];
+static atomic_t nv_rs_retained_uvm_exiting = ATOMIC_INIT(0);
+static atomic_t nv_rs_uvm_quiesce_cb_present = ATOMIC_INIT(0);
 static DEFINE_MUTEX(nv_rs_quiesce_cb_lock);
 static nv_rs_uvm_quiesce_cb_t nv_rs_uvm_quiesce_cb;
 static nv_rs_uvm_quiesce_cb_t nv_rs_uvm_remove_cb;
+static void nv_rs_retained_uvm_retry_fn(struct work_struct *work);
+static DECLARE_DELAYED_WORK(nv_rs_retained_uvm_retry_work, nv_rs_retained_uvm_retry_fn);
+
+void nv_rs_uvm_retained_backing_init(void);
+void nv_rs_uvm_retained_backing_init(void)
+{
+	atomic_set(&nv_rs_retained_uvm_exiting, 0);
+	mutex_lock(&nv_rs_retained_uvm_lock);
+	memset(nv_rs_uvm_retry_uuids, 0, sizeof(nv_rs_uvm_retry_uuids));
+	mutex_unlock(&nv_rs_retained_uvm_lock);
+}
+
+void nv_rs_uvm_retained_backing_exit(void);
+void nv_rs_uvm_retained_backing_exit(void)
+{
+	atomic_set(&nv_rs_retained_uvm_exiting, 1);
+	cancel_delayed_work_sync(&nv_rs_retained_uvm_retry_work);
+	mutex_lock(&nv_rs_retained_uvm_lock);
+	memset(nv_rs_uvm_retry_uuids, 0, sizeof(nv_rs_uvm_retry_uuids));
+	mutex_unlock(&nv_rs_retained_uvm_lock);
+}
 
 void nv_rs_uvm_bridge_register_quiesce_cb(nv_rs_uvm_quiesce_cb_t cb);
 void nv_rs_uvm_bridge_register_quiesce_cb(nv_rs_uvm_quiesce_cb_t cb)
 {
 	mutex_lock(&nv_rs_quiesce_cb_lock);
 	nv_rs_uvm_quiesce_cb = cb;
+	atomic_set(&nv_rs_uvm_quiesce_cb_present, cb ? 1 : 0);
 	mutex_unlock(&nv_rs_quiesce_cb_lock);
 }
 EXPORT_SYMBOL(nv_rs_uvm_bridge_register_quiesce_cb);
@@ -309,43 +344,215 @@ void nv_rs_uvm_release_anonymous_retained_if_all_quiesced(void)
 	nv_rs_uvm_free_retained_list(&to_free);
 }
 
-static void nv_rs_uvm_release_retained_list_uuid(const u8 *uuid)
+static bool nv_rs_uvm_retry_uuid_has_locked(const u8 *uuid)
+{
+	size_t i;
+
+	for (i = 0; i < ARRAY_SIZE(nv_rs_uvm_retry_uuids); i++) {
+		if (nv_rs_uvm_retry_uuids[i].in_use &&
+		    memcmp(nv_rs_uvm_retry_uuids[i].uuid, uuid, 16) == 0)
+			return true;
+	}
+	return false;
+}
+
+static void nv_rs_uvm_retry_uuid_record_locked(const u8 *uuid)
+{
+	size_t i, empty = ARRAY_SIZE(nv_rs_uvm_retry_uuids);
+
+	for (i = 0; i < ARRAY_SIZE(nv_rs_uvm_retry_uuids); i++) {
+		if (nv_rs_uvm_retry_uuids[i].in_use) {
+			if (memcmp(nv_rs_uvm_retry_uuids[i].uuid, uuid, 16) == 0)
+				return;
+		} else if (empty == ARRAY_SIZE(nv_rs_uvm_retry_uuids)) {
+			empty = i;
+		}
+	}
+	if (empty == ARRAY_SIZE(nv_rs_uvm_retry_uuids)) {
+		/* Reclaim a slot that currently has no retained entry on nv_rs_retained_uvm_list. */
+		for (i = 0; i < ARRAY_SIZE(nv_rs_uvm_retry_uuids); i++) {
+			struct nv_rs_retained_uvm_backing *entry;
+			bool used = false;
+
+			list_for_each_entry(entry, &nv_rs_retained_uvm_list, node) {
+				if (entry->has_uuid &&
+				    memcmp(entry->uuid, nv_rs_uvm_retry_uuids[i].uuid, 16) == 0) {
+					used = true;
+					break;
+				}
+			}
+			if (!used) {
+				empty = i;
+				break;
+			}
+		}
+	}
+	if (empty < ARRAY_SIZE(nv_rs_uvm_retry_uuids)) {
+		memcpy(nv_rs_uvm_retry_uuids[empty].uuid, uuid, 16);
+		nv_rs_uvm_retry_uuids[empty].in_use = true;
+	}
+}
+
+static void nv_rs_uvm_retry_uuid_clear_locked(const u8 *uuid)
+{
+	size_t i;
+
+	for (i = 0; i < ARRAY_SIZE(nv_rs_uvm_retry_uuids); i++) {
+		if (nv_rs_uvm_retry_uuids[i].in_use &&
+		    memcmp(nv_rs_uvm_retry_uuids[i].uuid, uuid, 16) == 0)
+			nv_rs_uvm_retry_uuids[i].in_use = false;
+	}
+}
+
+static size_t nv_rs_uvm_retry_cursor;
+
+static void nv_rs_retained_uvm_retry_fn(struct work_struct *work)
+{
+	LIST_HEAD(to_free);
+	u8 cand[8][16];
+	u8 cb_uuids[8][16];
+	size_t n_cand = 0, n_cb = 0, i;
+	size_t start;
+	bool still_pending = false;
+	bool release_anon;
+	bool cb_present = atomic_read(&nv_rs_uvm_quiesce_cb_present) != 0;
+	struct nv_rs_retained_uvm_backing *entry, *tmp;
+
+	(void)work;
+	mutex_lock(&nv_rs_retained_uvm_lock);
+	start = nv_rs_uvm_retry_cursor % ARRAY_SIZE(nv_rs_uvm_retry_uuids);
+	for (i = 0; i < ARRAY_SIZE(nv_rs_uvm_retry_uuids); i++) {
+		size_t idx = (start + i) % ARRAY_SIZE(nv_rs_uvm_retry_uuids);
+
+		if (!nv_rs_uvm_retry_uuids[idx].in_use)
+			continue;
+		if (n_cand < ARRAY_SIZE(cand)) {
+			memcpy(cand[n_cand], nv_rs_uvm_retry_uuids[idx].uuid, 16);
+			n_cand++;
+			nv_rs_uvm_retry_cursor = (idx + 1) % ARRAY_SIZE(nv_rs_uvm_retry_uuids);
+		} else {
+			still_pending = true;
+		}
+	}
+	list_for_each_entry(entry, &nv_rs_retained_uvm_list, node) {
+		bool dup = false;
+
+		if (!entry->has_uuid || !entry->release_requested)
+			continue;
+		for (i = 0; i < n_cand; i++) {
+			if (memcmp(cand[i], entry->uuid, 16) == 0) {
+				dup = true;
+				break;
+			}
+		}
+		if (dup)
+			continue;
+		if (n_cand < ARRAY_SIZE(cand)) {
+			memcpy(cand[n_cand], entry->uuid, 16);
+			n_cand++;
+		} else {
+			still_pending = true;
+		}
+	}
+	for (i = 0; i < n_cand; i++) {
+		bool purged = nv_rs_uvm_bridge_purge_quiesced_channels(cand[i]);
+		bool has_matching = false;
+
+		list_for_each_entry_safe(entry, tmp, &nv_rs_retained_uvm_list, node) {
+			if (!entry->has_uuid || memcmp(entry->uuid, cand[i], 16) != 0)
+				continue;
+			if (purged) {
+				list_move_tail(&entry->node, &to_free);
+			} else {
+				entry->release_requested = true;
+				has_matching = true;
+			}
+		}
+		if (purged) {
+			nv_rs_uvm_retry_uuid_clear_locked(cand[i]);
+			if (n_cb < ARRAY_SIZE(cb_uuids)) {
+				memcpy(cb_uuids[n_cb], cand[i], 16);
+				n_cb++;
+			}
+		} else if (has_matching || cb_present) {
+			still_pending = true;
+		}
+	}
+	release_anon = nv_rs_uvm_all_gpus_quiesced_locked();
+	if (release_anon) {
+		list_for_each_entry_safe(entry, tmp, &nv_rs_retained_uvm_list, node) {
+			if (!entry->has_uuid)
+				list_move_tail(&entry->node, &to_free);
+		}
+	}
+	if (still_pending && !atomic_read(&nv_rs_retained_uvm_exiting))
+		schedule_delayed_work(&nv_rs_retained_uvm_retry_work, msecs_to_jiffies(200));
+	mutex_unlock(&nv_rs_retained_uvm_lock);
+
+	for (i = 0; i < n_cb; i++) {
+		mutex_lock(&nv_rs_quiesce_cb_lock);
+		if (nv_rs_uvm_quiesce_cb)
+			nv_rs_uvm_quiesce_cb(cb_uuids[i]);
+		mutex_unlock(&nv_rs_quiesce_cb_lock);
+	}
+	nv_rs_uvm_free_retained_list(&to_free);
+}
+
+static bool nv_rs_uvm_release_retained_list_uuid(const u8 *uuid)
 {
 	LIST_HEAD(to_free);
 	struct nv_rs_retained_uvm_backing *entry, *tmp;
 	bool release_uuid;
 	bool release_anon;
+	bool has_matching = false;
 
 	if (!uuid)
-		return;
+		return false;
 	/* Hold nv_rs_retained_uvm_lock continuously across the atomic quiescence check,
 	 * stale teardown-failed channel purge, and list detach so no newly activated
 	 * runtime's record can be detached by an earlier quiescence notification. */
 	mutex_lock(&nv_rs_retained_uvm_lock);
 	release_uuid = nv_rs_uvm_bridge_purge_quiesced_channels(uuid);
 	release_anon = nv_rs_uvm_all_gpus_quiesced_locked();
-	if (release_uuid || release_anon) {
-		list_for_each_entry_safe(entry, tmp, &nv_rs_retained_uvm_list, node) {
-			if ((release_uuid && entry->has_uuid &&
-			     memcmp(entry->uuid, uuid, sizeof(entry->uuid)) == 0) ||
-			    (release_anon && !entry->has_uuid))
+	list_for_each_entry_safe(entry, tmp, &nv_rs_retained_uvm_list, node) {
+		if (entry->has_uuid && memcmp(entry->uuid, uuid, sizeof(entry->uuid)) == 0) {
+			if (release_uuid) {
 				list_move_tail(&entry->node, &to_free);
+			} else {
+				entry->release_requested = true;
+				has_matching = true;
+			}
+		} else if (release_anon && !entry->has_uuid) {
+			list_move_tail(&entry->node, &to_free);
 		}
+	}
+	if (release_uuid) {
+		nv_rs_uvm_retry_uuid_clear_locked(uuid);
+	} else {
+		nv_rs_uvm_retry_uuid_record_locked(uuid);
+		if ((has_matching || atomic_read(&nv_rs_uvm_quiesce_cb_present) != 0) &&
+		    !atomic_read(&nv_rs_retained_uvm_exiting))
+			schedule_delayed_work(&nv_rs_retained_uvm_retry_work,
+					      msecs_to_jiffies(200));
 	}
 	mutex_unlock(&nv_rs_retained_uvm_lock);
 	nv_rs_uvm_free_retained_list(&to_free);
+	return release_uuid;
 }
 
-void nv_rs_uvm_release_retained_backing_uuid(const u8 *uuid);
-void nv_rs_uvm_release_retained_backing_uuid(const u8 *uuid)
+bool nv_rs_uvm_release_retained_backing_uuid(const u8 *uuid);
+bool nv_rs_uvm_release_retained_backing_uuid(const u8 *uuid)
 {
+	bool purged;
+
 	if (!uuid)
-		return;
-	nv_rs_uvm_release_retained_list_uuid(uuid);
+		return false;
+	purged = nv_rs_uvm_release_retained_list_uuid(uuid);
 	mutex_lock(&nv_rs_quiesce_cb_lock);
 	if (nv_rs_uvm_quiesce_cb)
 		nv_rs_uvm_quiesce_cb(uuid);
 	mutex_unlock(&nv_rs_quiesce_cb_lock);
+	return purged;
 }
 
 void nv_rs_uvm_retain_commit(void *handle, const u8 *uuid, void *cpu_ptr, size_t alloc_size,
@@ -368,9 +575,11 @@ void nv_rs_uvm_retain_commit(void *handle, const u8 *uuid, void *cpu_ptr, size_t
 		if (uuid) {
 			memcpy(entry->uuid, uuid, sizeof(entry->uuid));
 			entry->has_uuid = true;
+			entry->release_requested = nv_rs_uvm_retry_uuid_has_locked(uuid);
 		} else {
 			memset(entry->uuid, 0, sizeof(entry->uuid));
 			entry->has_uuid = false;
+			entry->release_requested = false;
 		}
 		entry->cpu_ptr = cpu_ptr;
 		entry->alloc_size = alloc_size;
@@ -380,6 +589,9 @@ void nv_rs_uvm_retain_commit(void *handle, const u8 *uuid, void *cpu_ptr, size_t
 		 * before RM confirms quiescence or PCI disconnect/drain. */
 		__module_get(THIS_MODULE);
 		list_add_tail(&entry->node, &nv_rs_retained_uvm_list);
+		if (entry->release_requested && !atomic_read(&nv_rs_retained_uvm_exiting))
+			schedule_delayed_work(&nv_rs_retained_uvm_retry_work,
+					      msecs_to_jiffies(200));
 	}
 	mutex_unlock(&nv_rs_retained_uvm_lock);
 	if (quiesced) {
