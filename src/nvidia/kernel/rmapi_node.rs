@@ -2589,6 +2589,58 @@ pub(crate) unsafe fn is_gpu_confirmed_quiesced(_gpu_id: u32) -> bool {
     false
 }
 
+/// Resolves the non-zero 16-byte GPU UUID stored in `RMAPI_NODE_PTR`'s `GpuFacts` for `gpu_id`.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn gpu_facts_uuid(gpu_id: u32) -> Option<[u8; 16]> {
+    unsafe {
+        unsafe extern "C" {
+            fn nv_rs_rmapi_node_lock();
+            fn nv_rs_rmapi_node_unlock();
+        }
+        nv_rs_rmapi_node_lock();
+        let uuid = if RMAPI_NODE_PTR.is_null() {
+            None
+        } else {
+            (&*RMAPI_NODE_PTR)
+                .gpus
+                .facts(gpu_id)
+                .filter(|f| f.uuid.iter().any(|&b| b != 0))
+                .map(|f| f.uuid)
+        };
+        nv_rs_rmapi_node_unlock();
+        uuid
+    }
+}
+
+#[cfg(nv_rs_edu_guest)]
+pub(crate) unsafe fn gpu_facts_uuid(_gpu_id: u32) -> Option<[u8; 16]> {
+    None
+}
+
+/// Records confirmed quiescence for `gpu_id` after PCI removal confirms permanent PCI disconnect
+/// or verified PCI DMA drain (`nv_rs_pci_quiesce_dma == 0`).
+#[cfg(not(nv_rs_edu_guest))]
+#[unsafe(no_mangle)]
+#[inline(never)]
+pub unsafe extern "C" fn nv_rs_rmapi_mark_gpu_quiesced(gpu_id: u32) -> bool {
+    unsafe {
+        unsafe extern "C" {
+            fn nv_rs_rmapi_node_lock();
+            fn nv_rs_rmapi_node_unlock();
+        }
+        nv_rs_rmapi_node_lock();
+        let marked = (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).mark_pci_quiesced(gpu_id);
+        nv_rs_rmapi_node_unlock();
+        marked
+    }
+}
+
+#[cfg(nv_rs_edu_guest)]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_rmapi_mark_gpu_quiesced(_gpu_id: u32) -> bool {
+    false
+}
+
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) unsafe fn uvm_hw_flush_vas_tlb(gpu_id: u32, pde3: u64) -> bool {
     unsafe {

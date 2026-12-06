@@ -1760,6 +1760,16 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 .map(|m| m.gpu)
                 .unwrap_or(0);
             let reply_va = if let Some(va) = fixed_reply_va {
+                let base_va = va & !0xfff;
+                // Never overwrite or replace an existing hardware-mapped or quarantined DMA
+                // record on the software-only fallback path (which would orphan live GPU PTEs).
+                if self
+                    .classes
+                    .memory
+                    .has_hw_dma_overlap(client, space, base_va, map_len_for_va)
+                {
+                    return status::IN_USE;
+                }
                 if self
                     .classes
                     .memory
@@ -1770,7 +1780,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                         0,
                         dma,
                         handle,
-                        va & !0xfff,
+                        base_va,
                         map_len_for_va,
                         0,
                         dma_range.is_none(),

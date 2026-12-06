@@ -125,6 +125,10 @@ bool nv_rs_pci_is_removed(struct nv_rs_pci *p)
 {
     return !p || READ_ONCE(p->removed) || pci_dev_is_disconnected(p->pdev);
 }
+bool nv_rs_pci_is_disconnected(struct nv_rs_pci *p)
+{
+    return p && pci_dev_is_disconnected(p->pdev);
+}
 int nv_rs_pci_bar0_info(struct nv_rs_pci *p,u64 *mapped,u64 *physical,u64 *bytes)
 {
     if (!p || !mapped || !physical || !bytes) return -EINVAL;

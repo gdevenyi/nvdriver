@@ -66,6 +66,9 @@ pub struct UvmGpuDescriptor {
     pub fault_ring_cpu: usize,
     pub fault_ring_size: u32,
     pub gpu_id: u32,
+    /// `true` when populated from a live kernel GPU probe (distinguishing a live legacy GPU
+    /// numbered `0` with `bar0_vaddr == 0` from an unprobed synthetic descriptor).
+    pub live_probe: bool,
 }
 
 static ECC_ERROR_ZERO: u8 = 0;
@@ -126,6 +129,7 @@ impl UvmGpuDescriptor {
             fault_ring_cpu: 0,
             fault_ring_size: 0,
             gpu_id: 0,
+            live_probe: false,
         }
     }
 }
@@ -210,6 +214,11 @@ struct ChannelSlot {
     hw_chid: u16,
     hw_inst_phys: u64,
     hw_userd_phys: u64,
+    hw_gpfifo_va: u64,
+    hw_gpfifo_len: u64,
+    hw_vas_pde3: u64,
+    hw_vas_pde0: u64,
+    teardown_failed: bool,
 }
 
 #[allow(dead_code)]
@@ -458,14 +467,13 @@ impl UvmInterfaceRegistry {
             .map_or(0, |g| g.refcount)
     }
 
-    /// Returns the registered RM `gpu_id` for `uuid`, if known.
-    /// Resolves the RM `gpu_id` for a registered GPU UUID, treating live GPUs (including valid
-    /// PCI ID `0` at domain 0 bus 0 dev 0 when `bar0_vaddr != 0`) as present while ignoring
-    /// unprobed synthetic descriptors (`gpu_id == 0 && bar0_vaddr == 0`).
+    /// Resolves the RM `gpu_id` for a registered GPU UUID, treating live-probed GPUs
+    /// (including a live legacy GPU numbered `0` with `bar0_vaddr == 0`) as present while
+    /// ignoring unprobed synthetic descriptors (`!live_probe && gpu_id == 0`).
     pub fn gpu_id_for_uuid(&self, uuid: &[u8; 16]) -> Option<u32> {
         self.find_gpu_index(uuid)
             .and_then(|i| self.gpus[i].as_ref())
-            .filter(|g| g.desc.bar0_vaddr != 0 || g.desc.gpu_id != 0)
+            .filter(|g| g.desc.live_probe || g.desc.gpu_id != 0)
             .map(|g| g.desc.gpu_id)
     }
 
@@ -840,8 +848,14 @@ impl UvmInterfaceRegistry {
             if let Some(t) = *tsg {
                 if t.va_space_handle == va_space {
                     for ch in self.channels.iter_mut() {
-                        if ch.is_some_and(|c| c.tsg_handle == t.handle && c.hw_inst_phys == 0) {
-                            *ch = None;
+                        if let Some(c) = ch.as_mut() {
+                            if c.tsg_handle == t.handle {
+                                if c.hw_inst_phys == 0 && !c.teardown_failed {
+                                    *ch = None;
+                                } else if c.teardown_failed {
+                                    c.tsg_handle = 0;
+                                }
+                            }
                         }
                     }
                     *tsg = None;
@@ -1051,8 +1065,14 @@ impl UvmInterfaceRegistry {
             return NV_ERR_INVALID_OBJECT_HANDLE;
         }
         for ch in self.channels.iter_mut() {
-            if ch.is_some_and(|c| c.tsg_handle == tsg && c.hw_inst_phys == 0) {
-                *ch = None;
+            if let Some(c) = ch.as_mut() {
+                if c.tsg_handle == tsg {
+                    if c.hw_inst_phys == 0 && !c.teardown_failed {
+                        *ch = None;
+                    } else if c.teardown_failed {
+                        c.tsg_handle = 0;
+                    }
+                }
             }
         }
         NvStatus::OK
@@ -1083,6 +1103,11 @@ impl UvmInterfaceRegistry {
                     hw_chid: 0,
                     hw_inst_phys: 0,
                     hw_userd_phys: 0,
+                    hw_gpfifo_va: 0,
+                    hw_gpfifo_len: 0,
+                    hw_vas_pde3: 0,
+                    hw_vas_pde0: 0,
+                    teardown_failed: false,
                 });
                 return Ok(handle);
             }
@@ -2173,9 +2198,9 @@ impl UvmInterfaceRegistry {
     }
 
     /// Allocates an aligned internal GPU VA strictly inside the single 512 MiB PDE0 window
-    /// `[0x1_0000_0000, 0x1_2000_0000)`, reusing previously released reservations from confirmed
-    /// rollbacks first and refusing any allocation that would cross `0x1_2000_0000` (which would
-    /// alias PDE0 slot 0).
+    /// `[0x1_0000_0000, 0x1_2000_0000)`, reusing previously released ranges (splitting around
+    /// alignment gaps so skipped space is preserved) and refusing any allocation that would
+    /// cross `0x1_2000_0000` (which would alias PDE0 slot 0).
     pub fn alloc_internal_gpu_va(&mut self, bytes: u64, align: u64) -> Option<u64> {
         const INTERNAL_GPU_VA_BASE: u64 = 0x1_0000_0000;
         const INTERNAL_GPU_VA_END: u64 = 0x1_2000_0000;
@@ -2188,32 +2213,68 @@ impl UvmInterfaceRegistry {
             return None;
         }
         if aligned_bytes > 0 {
-            for slot in self.free_internal_vas.iter_mut() {
-                if let Some((free_va, free_len)) = *slot {
-                    if (free_va & (align - 1)) == 0
-                        && free_len >= aligned_bytes
-                        && free_va >= INTERNAL_GPU_VA_BASE
-                        && free_va
-                            .checked_add(aligned_bytes)
-                            .is_some_and(|end| end <= INTERNAL_GPU_VA_END)
+            let has_spare = self.free_internal_vas.iter().any(Option::is_none);
+            for idx in 0..self.free_internal_vas.len() {
+                if let Some((free_va, free_len)) = self.free_internal_vas[idx] {
+                    let Some(free_end) = free_va.checked_add(free_len) else {
+                        continue;
+                    };
+                    let Some(aligned_va) = free_va.checked_add(align - 1).map(|v| v & !(align - 1))
+                    else {
+                        continue;
+                    };
+                    let Some(alloc_end) = aligned_va.checked_add(aligned_bytes) else {
+                        continue;
+                    };
+                    if aligned_va < INTERNAL_GPU_VA_BASE
+                        || alloc_end > INTERNAL_GPU_VA_END
+                        || alloc_end > free_end
                     {
-                        let rem = free_len - aligned_bytes;
-                        *slot = if rem > 0 {
-                            Some((free_va + aligned_bytes, rem))
-                        } else {
-                            None
-                        };
-                        return Some(free_va);
+                        continue;
                     }
+                    let prefix_len = aligned_va - free_va;
+                    let suffix_len = free_end - alloc_end;
+                    if prefix_len > 0 && suffix_len > 0 && !has_spare {
+                        continue;
+                    }
+                    self.free_internal_vas[idx] = None;
+                    if prefix_len > 0 {
+                        self.free_internal_vas[idx] = Some((free_va, prefix_len));
+                        if suffix_len > 0 {
+                            for spare in self.free_internal_vas.iter_mut() {
+                                if spare.is_none() {
+                                    *spare = Some((alloc_end, suffix_len));
+                                    break;
+                                }
+                            }
+                        }
+                    } else if suffix_len > 0 {
+                        self.free_internal_vas[idx] = Some((alloc_end, suffix_len));
+                    }
+                    return Some(aligned_va);
                 }
             }
         }
-        let va = self.next_gpu_va.checked_add(align - 1)? & !(align - 1);
+        let old_cursor = self.next_gpu_va;
+        let va = old_cursor.checked_add(align - 1)? & !(align - 1);
         let next = va.checked_add(aligned_bytes)?;
         if va < INTERNAL_GPU_VA_BASE || next > INTERNAL_GPU_VA_END {
             return None;
         }
+        let gap = va - old_cursor;
+        if gap > 0 {
+            let can_track_gap = self.free_internal_vas.iter().any(|slot| match *slot {
+                None => true,
+                Some((fva, flen)) => fva.checked_add(flen) == Some(old_cursor),
+            });
+            if !can_track_gap {
+                return None;
+            }
+        }
         self.next_gpu_va = next;
+        if gap > 0 {
+            self.release_internal_gpu_va(old_cursor, gap);
+        }
         Some(va)
     }
 
@@ -2341,12 +2402,111 @@ impl UvmInterfaceRegistry {
         })
     }
 
-    /// Returns the next channel handle belonging to `tsg` (for FFI hardware unbind before destroy).
+    /// Records the hardware-mapped GPFIFO VA span and VA-space PDE addresses owned by `channel`.
+    pub fn channel_set_hw_gpfifo(
+        &mut self,
+        channel: u64,
+        gpfifo_va: u64,
+        gpfifo_len: u64,
+        vas_pde3: u64,
+        vas_pde0: u64,
+    ) {
+        for slot in self.channels.iter_mut() {
+            if let Some(c) = slot.as_mut() {
+                if c.handle == channel {
+                    c.hw_gpfifo_va = gpfifo_va;
+                    c.hw_gpfifo_len = gpfifo_len;
+                    c.hw_vas_pde3 = vas_pde3;
+                    c.hw_vas_pde0 = vas_pde0;
+                    break;
+                }
+            }
+        }
+    }
+
+    /// Returns `(hw_gpu_id, hw_vas_pde3, hw_vas_pde0, hw_gpfifo_va, hw_gpfifo_len)` for a channel.
+    pub fn channel_hw_gpfifo_info(&self, channel: u64) -> Option<(u32, u64, u64, u64, u64)> {
+        self.channels.iter().flatten().find_map(|c| {
+            if c.handle == channel && c.hw_gpfifo_va != 0 && c.hw_gpfifo_len != 0 {
+                Some((
+                    c.hw_gpu_id,
+                    c.hw_vas_pde3,
+                    c.hw_vas_pde0,
+                    c.hw_gpfifo_va,
+                    c.hw_gpfifo_len,
+                ))
+            } else {
+                None
+            }
+        })
+    }
+
+    /// Clears recorded GPFIFO VA metadata on `channel` after confirmed unmap + VA release.
+    pub fn channel_clear_hw_gpfifo(&mut self, channel: u64) {
+        for slot in self.channels.iter_mut() {
+            if let Some(c) = slot.as_mut() {
+                if c.handle == channel {
+                    c.hw_gpfifo_va = 0;
+                    c.hw_gpfifo_len = 0;
+                    break;
+                }
+            }
+        }
+    }
+
+    /// Returns the owning VA-space handle for `channel`, if its TSG is still live.
+    pub fn channel_va_space(&self, channel: u64) -> Option<u64> {
+        let tsg = self
+            .channels
+            .iter()
+            .flatten()
+            .find(|c| c.handle == channel)
+            .map(|c| c.tsg_handle)?;
+        self.tsgs
+            .iter()
+            .flatten()
+            .find(|t| t.handle == tsg)
+            .map(|t| t.va_space_handle)
+    }
+
+    /// Marks `channel` as having failed hardware teardown so it is excluded from all future
+    /// runlist submissions and teardown loops while retaining its GPFIFO VA reservation until
+    /// confirmed GPU quiescence purges it.
+    pub fn channel_mark_teardown_failed(&mut self, channel: u64) {
+        for slot in self.channels.iter_mut() {
+            if let Some(c) = slot.as_mut() {
+                if c.handle == channel {
+                    c.teardown_failed = true;
+                    break;
+                }
+            }
+        }
+    }
+
+    /// Purges every `teardown_failed` channel for `gpu_id` after GPU quiescence is confirmed,
+    /// returning any retained GPFIFO VA reservations to the internal allocator.
+    pub fn purge_teardown_failed_channels(&mut self, gpu_id: u32) -> usize {
+        let mut purged = 0usize;
+        for idx in 0..self.channels.len() {
+            if let Some(c) = self.channels[idx] {
+                if c.teardown_failed && c.hw_gpu_id == gpu_id {
+                    self.channels[idx] = None;
+                    if c.hw_gpfifo_va != 0 && c.hw_gpfifo_len != 0 {
+                        self.release_internal_gpu_va(c.hw_gpfifo_va, c.hw_gpfifo_len);
+                    }
+                    purged += 1;
+                }
+            }
+        }
+        purged
+    }
+
+    /// Returns the next live (non-`teardown_failed`) channel handle belonging to `tsg`.
     pub fn next_channel_in_tsg(&self, tsg: u64) -> Option<u64> {
         self.channels
             .iter()
             .flatten()
-            .find(|c| c.tsg_handle == tsg)
+            .find(|c| c.tsg_handle == tsg && !c.teardown_failed)
             .map(|c| c.handle)
     }
 
@@ -2400,6 +2560,7 @@ impl UvmInterfaceRegistry {
         let mut n = 0usize;
         for c in self.channels.iter().flatten() {
             if c.handle != exclude_channel
+                && !c.teardown_failed
                 && c.hw_inst_phys != 0
                 && c.hw_gpu_id == gpu_id
                 && c.hw_runlist == runlist
@@ -3721,13 +3882,28 @@ mod tests {
         );
         assert_eq!(reg.alloc_internal_gpu_va(0x1000, 0x1000), None);
         reg.release_internal_gpu_va(0x1_0000_0000, 0x2000_0000);
+
+        // Alignment gap preservation: 4 KiB @ 4 KiB then 4 KiB @ 2 MiB must track the skipped
+        // [base + 4K, base + 2M) gap without letting live ranges be reused; releasing both must
+        // coalesce back to the full 512 MiB window.
+        let va_a = reg.alloc_internal_gpu_va(0x1000, 0x1000).unwrap();
+        let va_b = reg.alloc_internal_gpu_va(0x1000, 0x20_0000).unwrap();
+        assert_eq!(va_a, 0x1_0000_0000);
+        assert_eq!(va_b, 0x1_0020_0000);
+        // Live ranges stay reserved while allocated, yet the gap is reusable.
+        let va_gap = reg.alloc_internal_gpu_va(0x1000, 0x1000).unwrap();
+        assert_eq!(va_gap, 0x1_0000_1000);
+        reg.release_internal_gpu_va(va_gap, 0x1000);
+        reg.release_internal_gpu_va(va_a, 0x1000);
+        reg.release_internal_gpu_va(va_b, 0x1000);
         assert_eq!(
-            reg.alloc_internal_gpu_va(0x1000, 0x1000),
+            reg.alloc_internal_gpu_va(0x2000_0000, 0x1000),
             Some(0x1_0000_0000)
         );
+        reg.release_internal_gpu_va(0x1_0000_0000, 0x2000_0000);
 
-        // Live GPU with PCI ID 0 (domain 0 bus 0 dev 0) and non-zero BAR0 resolves to Some(0),
-        // while unprobed synthetic descriptors (gpu_id == 0, bar0_vaddr == 0) resolve to None.
+        // Live legacy GPU with PCI ID 0 and BAR0 0 (`live_probe == true`) resolves to Some(0),
+        // while unprobed synthetic descriptors (`live_probe == false`, `gpu_id == 0`) resolve to None.
         let synthetic_uuid = [0x11u8; 16];
         let mut synth = UvmGpuDescriptor::tesla_v100_32gb(synthetic_uuid);
         synth.gpu_id = 0;
@@ -3738,8 +3914,49 @@ mod tests {
         let live_zero_uuid = [0x22u8; 16];
         let mut live0 = UvmGpuDescriptor::tesla_v100_32gb(live_zero_uuid);
         live0.gpu_id = 0;
-        live0.bar0_vaddr = 0xffff_8880_1000_0000;
+        live0.bar0_vaddr = 0;
+        live0.live_probe = true;
         reg.add_probed_gpu(live0).unwrap();
         assert_eq!(reg.gpu_id_for_uuid(&live_zero_uuid), Some(0));
+
+        // Channel GPFIFO VA retention across failed teardown and release on confirmed quiescence.
+        let (s, _) = reg.session_create().unwrap();
+        let d = reg.device_create(s, &live_zero_uuid).unwrap();
+        let (vas, _) = reg
+            .address_space_create(d, 0x1000_0000, 0x1_0000_0000, false)
+            .unwrap();
+        let tsg = reg
+            .tsg_allocate(
+                vas,
+                UvmGpuTsgAllocParams {
+                    engine_type: 1,
+                    engine_index: 2,
+                },
+            )
+            .unwrap();
+        let ch = reg
+            .channel_allocate(
+                tsg,
+                UvmGpuChannelAllocParams {
+                    num_gp_fifo_entries: 64,
+                    gp_fifo_loc: 1,
+                    gp_put_loc: 1,
+                },
+            )
+            .unwrap();
+        let gp_va = reg.alloc_internal_gpu_va(0x1000, 0x1000).unwrap();
+        reg.channel_set_hw(ch, 0, 6, 32, 0x20_0000, 0x90_0000);
+        reg.channel_set_hw_gpfifo(ch, gp_va, 0x1000, 0x10_0000, 0x11_0000);
+        reg.channel_mark_teardown_failed(ch);
+        let mut rl = [(0u16, 0u16, 0u64, 0u64); 4];
+        assert_eq!(reg.collect_runlist_channels(0, 6, &mut rl), 0);
+        assert_eq!(reg.next_channel_in_device(d), None);
+        // Cannot reuse the full 512 MiB window while gp_va is held by the failed channel.
+        assert_eq!(reg.alloc_internal_gpu_va(0x2000_0000, 0x1000), None);
+        assert_eq!(reg.purge_teardown_failed_channels(0), 1);
+        assert_eq!(
+            reg.alloc_internal_gpu_va(0x2000_0000, 0x1000),
+            Some(0x1_0000_0000)
+        );
     }
 }

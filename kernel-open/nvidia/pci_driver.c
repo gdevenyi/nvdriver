@@ -26,6 +26,11 @@ extern int nv_rs_gpu_pm_runtime_resume(void *storage, u32 *out_flags);
 extern int nv_rs_gpu_pm_verify_alive(void *storage);
 extern void nv_rs_modeset_notify_suspend(u32 gpu_id);
 extern void nv_rs_modeset_notify_resume(u32 gpu_id);
+#ifndef NV_RS_PCI_TEST_EDU
+extern bool nv_rs_uvm_bridge_gpu_uuid_by_id(u32 gpu_id, u8 *uuid_out);
+extern bool nv_rs_rmapi_mark_gpu_quiesced(u32 gpu_id);
+extern void nv_rs_uvm_release_retained_backing_uuid(const u8 *uuid);
+#endif
 
 #define NV_RS_PM_ACTION_HIBERNATE 0u
 #define NV_RS_PM_ACTION_STANDBY   1u
@@ -134,13 +139,35 @@ fail_lease:
 static void nv_rs_remove(struct pci_dev *pdev)
 {
     struct nv_rs_gpu_owner *owner = pci_get_drvdata(pdev);
+#ifndef NV_RS_PCI_TEST_EDU
+    struct nv_rs_pci *pci = NULL;
+    u32 gpu_id = U32_MAX;
+    u8 gpu_uuid[16];
+    bool has_uuid = false;
+    bool pci_dma_safe = false;
+#endif
     if (!owner) return;
+#ifndef NV_RS_PCI_TEST_EDU
+    pci = nv_rs_gpu_owner_pci_get(owner);
+    if (pci) {
+        gpu_id = nv_rs_pci_gpu_id(pci);
+        if (gpu_id != U32_MAX)
+            has_uuid = nv_rs_uvm_bridge_gpu_uuid_by_id(gpu_id, gpu_uuid);
+        nv_rs_pci_put(pci);
+    }
+#endif
     /* No engines/IRQs are active during current preparation. Future runtime
      * must quiesce them before this final driver-reference handoff. */
     nv_rs_hwmon_unregister(pdev);
     nv_rs_rmapi_node_gpu_remove(pdev);
     pci_set_drvdata(pdev, NULL);
+#ifndef NV_RS_PCI_TEST_EDU
+    pci_dma_safe = nv_rs_gpu_owner_remove_quiesce(owner, has_uuid);
+    if (pci_dma_safe && has_uuid && nv_rs_rmapi_mark_gpu_quiesced(gpu_id))
+        nv_rs_uvm_release_retained_backing_uuid(gpu_uuid);
+#else
     nv_rs_gpu_owner_remove(owner);
+#endif
 }
 
 #ifdef CONFIG_PM

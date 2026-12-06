@@ -21,6 +21,7 @@ int nv_rs_gpu_owner_register_open(struct nv_rs_gpu_owner *);
  * waiting for a sequence mutex. Caller holds no lock a sequence needs.
  * No owner access after return. Hardware must already be quiescent. */
 void nv_rs_gpu_owner_remove(struct nv_rs_gpu_owner *);
+bool nv_rs_gpu_owner_remove_quiesce(struct nv_rs_gpu_owner *, bool check_pci_dma);
 /* Caller holds registry/removal serialization until acquiring its Rust lease. */
 void *nv_rs_gpu_owner_state(struct nv_rs_gpu_owner *);
 struct nv_rs_pci *nv_rs_gpu_owner_pci_get(struct nv_rs_gpu_owner *);

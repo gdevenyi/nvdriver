@@ -39,6 +39,7 @@ use nv_rs_core::uvm::replayable_faults::{
 unsafe extern "C" {
     fn nv_rs_pci_read32(pci: *mut c_void, offset: u64, value: *mut u32) -> i32;
     fn nv_rs_pci_write32(pci: *mut c_void, offset: u64, value: u32) -> i32;
+    fn nv_rs_pci_is_disconnected(pci: *mut c_void) -> bool;
     fn nv_rs_pci_read32_irq(pci: *mut c_void, offset: u64, value: *mut u32) -> i32;
     fn nv_rs_pci_write32_irq(pci: *mut c_void, offset: u64, value: u32) -> i32;
     fn nv_rs_pci_bar1_map(pci: *mut c_void, offset: u64, bytes: u64) -> i32;
@@ -605,10 +606,13 @@ pub struct LiveEngine {
     /// retains `gpu_id`, `used_runlists`, `tracked_tsgs`, `tracked_channels`, and `rm_default_pdb`
     /// so a later `deactivate_gpu()` retry can re-drive the drain before releasing quarantine.
     pub teardown_retry_pending: bool,
-    /// Hardware channel IDs left disabled after an unconfirmed page-directory switch/rollback
-    /// (`u32::MAX` marks cleared slots); never re-enabled on retry until a switch or rollback
-    /// confirms a known PDB + TLB flush.
-    pub unconfirmed_pdb_channels: KernelVec<u32>,
+    /// Non-zero when GV100 `activate()` bound a FECS scratch instance and failed before golden
+    /// context creation completed, so `deactivate()` unloads FECS and drains PGRAPH before reuse.
+    pub fecs_scratch_inst: u64,
+    /// Hardware channel IDs left unconfirmed after a page-directory switch/rollback, together
+    /// with each channel's original pre-switch CCSR enabled intent (`chid == u32::MAX` marks
+    /// cleared slots) so retries preserve original run state without re-enabling disabled channels.
+    pub unconfirmed_pdb_channels: KernelVec<(u32, bool)>,
     /// Storm-guarded PGRAPH-only (`0x1000`) IRQ servicer (armed only when `live_pci_irq=1`).
     pub irq_servicer: StormGuardedServicer,
     pub irq_armed: bool,
@@ -689,6 +693,7 @@ impl LiveEngine {
             tracked_tsgs: KernelVec::new(),
             tracked_channels: KernelVec::new(),
             teardown_retry_pending: false,
+            fecs_scratch_inst: 0,
             unconfirmed_pdb_channels: KernelVec::new(),
             irq_servicer: StormGuardedServicer::new(PMC_BIT_PGRAPH),
             irq_armed: false,
@@ -798,13 +803,33 @@ impl LiveEngine {
             .copied()
     }
 
+    #[inline]
+    fn bit_get(bits: &[u64; 4], idx: usize) -> bool {
+        idx < 256 && ((bits[idx >> 6] >> (idx & 63)) & 1) != 0
+    }
+
+    #[inline]
+    fn bit_set(bits: &mut [u64; 4], idx: usize) {
+        if idx < 256 {
+            bits[idx >> 6] |= 1u64 << (idx & 63);
+        }
+    }
+
+    fn unconfirmed_pdb_resume(&self, chid: u32) -> Option<bool> {
+        self.unconfirmed_pdb_channels
+            .as_slice()
+            .iter()
+            .find(|&&(id, _)| id == chid)
+            .map(|&(_, resume)| resume)
+    }
+
     fn is_pdb_unconfirmed(&self, chid: u32) -> bool {
-        self.unconfirmed_pdb_channels.as_slice().contains(&chid)
+        self.unconfirmed_pdb_resume(chid).is_some()
     }
 
     /// Pre-reserves enough free slots in `unconfirmed_pdb_channels` to record every channel
     /// in `channels` (with `inst != 0`) without allocating during or after PDB writes.
-    /// Preserves all existing markers from earlier attempts.
+    /// Preserves all existing markers and their original resume intents from earlier attempts.
     fn reserve_pdb_unconfirmed(&mut self, channels: &[(u32, u32, u64)]) -> bool {
         let mut needed = 0usize;
         for (idx, &(_, chid, inst)) in channels.iter().enumerate() {
@@ -823,33 +848,34 @@ impl LiveEngine {
             .unconfirmed_pdb_channels
             .as_slice()
             .iter()
-            .filter(|&&slot| slot == u32::MAX)
+            .filter(|&&(id, _)| id == u32::MAX)
             .count();
         for _ in free_slots..needed {
-            if self.unconfirmed_pdb_channels.push(u32::MAX).is_none() {
+            if self.unconfirmed_pdb_channels.push((u32::MAX, false)).is_none() {
                 return false;
             }
         }
         true
     }
 
-    fn mark_pdb_unconfirmed(&mut self, chid: u32) {
+    fn mark_pdb_unconfirmed(&mut self, chid: u32, resume_enabled: bool) {
+        // Never overwrite an already-recorded channel's original pre-switch resume intent.
         if self.is_pdb_unconfirmed(chid) {
             return;
         }
         for slot in self.unconfirmed_pdb_channels.iter_mut() {
-            if *slot == u32::MAX {
-                *slot = chid;
+            if slot.0 == u32::MAX {
+                *slot = (chid, resume_enabled);
                 return;
             }
         }
-        let _ = self.unconfirmed_pdb_channels.push(chid);
+        let _ = self.unconfirmed_pdb_channels.push((chid, resume_enabled));
     }
 
     fn clear_pdb_unconfirmed(&mut self, chid: u32) {
         for slot in self.unconfirmed_pdb_channels.iter_mut() {
-            if *slot == chid {
-                *slot = u32::MAX;
+            if slot.0 == chid {
+                *slot = (u32::MAX, false);
             }
         }
     }
@@ -880,7 +906,7 @@ impl LiveEngine {
     fn resume_confirmed_channels(
         &mut self,
         channels: &[(u32, u32, u64)],
-        was_enabled: &[bool],
+        was_enabled: &[u64; 4],
     ) -> bool {
         let mut all_ok = true;
         for (idx, &(_, hw_chid, inst)) in channels.iter().enumerate() {
@@ -891,7 +917,7 @@ impl LiveEngine {
                 all_ok = false;
                 continue;
             }
-            if was_enabled.get(idx).copied().unwrap_or(false) {
+            if Self::bit_get(was_enabled, idx) {
                 if !self.enable_channel_checked(hw_chid) {
                     all_ok = false;
                 }
@@ -2629,7 +2655,7 @@ impl LiveEngine {
         old_word_204: u32,
         old_va_limit_208: u64,
         channels: &[(u32, u32, u64)],
-        was_enabled: &[bool],
+        was_enabled: &[u64; 4],
     ) -> SetPageDirOutcome {
         let mut restored_ok = true;
         for &(_, _, inst) in channels {
@@ -2654,6 +2680,13 @@ impl LiveEngine {
             }
             if self.resume_confirmed_channels(channels, was_enabled) {
                 return SetPageDirOutcome::FailedRolledBack;
+            }
+            // Resume verification failed: preserve original pre-switch resume intent for
+            // every channel so a subsequent retry can recover cleanly.
+            for (i, &(_, hw_chid, inst)) in channels.iter().enumerate() {
+                if inst != 0 {
+                    self.mark_pdb_unconfirmed(hw_chid, Self::bit_get(was_enabled, i));
+                }
             }
         }
         SetPageDirOutcome::FailedUnconfirmed
@@ -2695,7 +2728,7 @@ impl LiveEngine {
             let any_prior_unconfirmed = channels
                 .iter()
                 .any(|&(_, ch, inst)| inst != 0 && self.is_pdb_unconfirmed(ch));
-            if channels.len() > 64 {
+            if channels.len() > 256 {
                 return if any_prior_unconfirmed {
                     SetPageDirOutcome::FailedUnconfirmed
                 } else {
@@ -2711,9 +2744,11 @@ impl LiveEngine {
                     SetPageDirOutcome::FailedRolledBack
                 };
             }
-            // Snapshot each bound channel's original CCSR enabled state before disabling any
-            // channel so neither rollback nor success enables a channel that entered disabled.
-            let mut was_enabled = [false; 64];
+            // Snapshot each bound channel's desired resume intent (preserving any earlier
+            // unconfirmed attempt's original pre-switch run state!) and its current live CCSR
+            // enabled state in compact 32-byte bitsets covering all 256 UVM channels.
+            let mut was_enabled = [0u64; 4];
+            let mut currently_enabled = [0u64; 4];
             for (i, &(_, hw_chid, inst)) in channels.iter().enumerate() {
                 if inst == 0 {
                     continue;
@@ -2726,7 +2761,14 @@ impl LiveEngine {
                         SetPageDirOutcome::FailedRolledBack
                     };
                 };
-                was_enabled[i] = (cur & 1) != 0;
+                let cur_on = (cur & 1) != 0;
+                if cur_on {
+                    Self::bit_set(&mut currently_enabled, i);
+                }
+                let desired_resume = self.unconfirmed_pdb_resume(hw_chid).unwrap_or(cur_on);
+                if desired_resume {
+                    Self::bit_set(&mut was_enabled, i);
+                }
             }
             // 1. Quiesce all affected channels BEFORE modifying live PDBs.
             let mut disabled_any = false;
@@ -2734,27 +2776,30 @@ impl LiveEngine {
                 if inst == 0 {
                     continue;
                 }
-                if was_enabled[i] && !self.disable_channel_checked(hw_chid) {
+                if Self::bit_get(&currently_enabled, i) && !self.disable_channel_checked(hw_chid) {
                     // Include the current channel (`..=i`) because its CCSR disable write may
                     // have succeeded even though readback failed; only report confirmed rollback
                     // after every originally-enabled channel's state is restored and verified.
-                    let resumed =
-                        self.resume_confirmed_channels(&channels[..=i], &was_enabled[..=i]);
-                    return if !any_prior_unconfirmed && resumed {
-                        SetPageDirOutcome::FailedRolledBack
-                    } else {
-                        SetPageDirOutcome::FailedUnconfirmed
-                    };
+                    let resumed = self.resume_confirmed_channels(&channels[..=i], &was_enabled);
+                    if !any_prior_unconfirmed && resumed {
+                        return SetPageDirOutcome::FailedRolledBack;
+                    }
+                    for (j, &(_, ch, ch_inst)) in channels[..=i].iter().enumerate() {
+                        if ch_inst != 0 {
+                            self.mark_pdb_unconfirmed(ch, Self::bit_get(&was_enabled, j));
+                        }
+                    }
+                    return SetPageDirOutcome::FailedUnconfirmed;
                 }
-                if was_enabled[i] {
+                if Self::bit_get(&currently_enabled, i) {
                     disabled_any = true;
                 }
                 if self.preempt_group(gpu_id, hw_tsg_id, true, None) != status::OK {
-                    // Leave affected channels disabled and marked unconfirmed until a later
-                    // switch or rollback confirms a known PDB + TLB flush.
-                    for &(_, ch, ch_inst) in &channels[..=i] {
+                    // Leave affected channels disabled and preserve each channel's original
+                    // resume intent until a later switch or rollback confirms a known PDB + TLB.
+                    for (j, &(_, ch, ch_inst)) in channels[..=i].iter().enumerate() {
                         if ch_inst != 0 {
-                            self.mark_pdb_unconfirmed(ch);
+                            self.mark_pdb_unconfirmed(ch, Self::bit_get(&was_enabled, j));
                         }
                     }
                     self.flush_bus();
@@ -2771,23 +2816,31 @@ impl LiveEngine {
                     self.pramin_read32_checked(old_pde3 + off),
                     self.pramin_read32_checked(old_pde3 + off + 4),
                 ) else {
-                    let resumed = self.resume_confirmed_channels(channels, &was_enabled[..channels.len()]);
-                    return if !any_prior_unconfirmed && resumed {
-                        SetPageDirOutcome::FailedRolledBack
-                    } else {
-                        SetPageDirOutcome::FailedUnconfirmed
-                    };
+                    let resumed = self.resume_confirmed_channels(channels, &was_enabled);
+                    if !any_prior_unconfirmed && resumed {
+                        return SetPageDirOutcome::FailedRolledBack;
+                    }
+                    for (j, &(_, ch, ch_inst)) in channels.iter().enumerate() {
+                        if ch_inst != 0 {
+                            self.mark_pdb_unconfirmed(ch, Self::bit_get(&was_enabled, j));
+                        }
+                    }
+                    return SetPageDirOutcome::FailedUnconfirmed;
                 };
                 if (lo != 0 || hi != 0)
                     && (!self.pramin_write32_checked(new_pde3 + off, lo)
                         || !self.pramin_write32_checked(new_pde3 + off + 4, hi))
                 {
-                    let resumed = self.resume_confirmed_channels(channels, &was_enabled[..channels.len()]);
-                    return if !any_prior_unconfirmed && resumed {
-                        SetPageDirOutcome::FailedRolledBack
-                    } else {
-                        SetPageDirOutcome::FailedUnconfirmed
-                    };
+                    let resumed = self.resume_confirmed_channels(channels, &was_enabled);
+                    if !any_prior_unconfirmed && resumed {
+                        return SetPageDirOutcome::FailedRolledBack;
+                    }
+                    for (j, &(_, ch, ch_inst)) in channels.iter().enumerate() {
+                        if ch_inst != 0 {
+                            self.mark_pdb_unconfirmed(ch, Self::bit_get(&was_enabled, j));
+                        }
+                    }
+                    return SetPageDirOutcome::FailedUnconfirmed;
                 }
                 off += 8;
             }
@@ -2810,9 +2863,9 @@ impl LiveEngine {
                 0,
                 (1u64 << 40) - 1,
             );
-            for &(_, hw_chid, inst) in channels {
+            for (i, &(_, hw_chid, inst)) in channels.iter().enumerate() {
                 if inst != 0 {
-                    self.mark_pdb_unconfirmed(hw_chid);
+                    self.mark_pdb_unconfirmed(hw_chid, Self::bit_get(&was_enabled, i));
                 }
             }
             let mut updated_ok = true;
@@ -2838,18 +2891,18 @@ impl LiveEngine {
                     old_pdb.word_204,
                     old_pdb.va_limit_208,
                     channels,
-                    &was_enabled[..channels.len()],
+                    &was_enabled,
                 );
             }
             // All channel PDBs and TLB invalidations are confirmed on `new_pde3`; verify
-            // every channel that entered enabled resumes via checked CCSR enable before returning `Ok`.
+            // every channel that originally entered enabled resumes via checked CCSR enable.
             for &(_, hw_chid, inst) in channels {
                 if inst != 0 {
                     self.clear_pdb_unconfirmed(hw_chid);
                 }
             }
             for (i, &(_, hw_chid, inst)) in channels.iter().enumerate() {
-                if inst == 0 || !was_enabled[i] {
+                if inst == 0 || !Self::bit_get(&was_enabled, i) {
                     continue;
                 }
                 if !self.enable_channel_checked(hw_chid) {
@@ -2859,16 +2912,16 @@ impl LiveEngine {
                     let mut quiesced = true;
                     for (j, &(prev_tsg, prev_ch, prev_inst)) in channels[..=i].iter().enumerate() {
                         if prev_inst != 0
-                            && was_enabled[j]
+                            && Self::bit_get(&was_enabled, j)
                             && (!self.disable_channel_checked(prev_ch)
                                 || self.preempt_group(gpu_id, prev_tsg, true, None) != status::OK)
                         {
                             quiesced = false;
                         }
                     }
-                    for &(_, ch, ch_inst) in channels {
+                    for (j, &(_, ch, ch_inst)) in channels.iter().enumerate() {
                         if ch_inst != 0 {
-                            self.mark_pdb_unconfirmed(ch);
+                            self.mark_pdb_unconfirmed(ch, Self::bit_get(&was_enabled, j));
                         }
                     }
                     self.flush_bus();
@@ -2882,7 +2935,7 @@ impl LiveEngine {
                         old_pdb.word_204,
                         old_pdb.va_limit_208,
                         channels,
-                        &was_enabled[..channels.len()],
+                        &was_enabled,
                     );
                 }
             }
@@ -3224,6 +3277,7 @@ impl LiveEngine {
         };
         self.gr_ctx_count = 2;
         let mut golden_ok = false;
+        let mut fecs_bound_inst = 0u64;
         if let Some(ctx_vram) = self.alloc_vram(main_sz, 0x1000) {
             self.pramin_zero(ctx_vram, main_sz);
             // `_nv033210rm`: golden header word at +0x1c = 1 before FECS method 0x09.
@@ -3235,6 +3289,7 @@ impl LiveEngine {
                     self.setup_golden_instance_block(scratch_inst, ctx_vram, main_sz)
                 {
                     GOLDEN_SCRATCH_INST.store(scratch_inst, Ordering::Release);
+                    fecs_bound_inst = scratch_inst;
                     let out = nv_rs_core::gpu::gr_golden::create_golden_diag(
                         self,
                         scratch_inst,
@@ -3255,10 +3310,22 @@ impl LiveEngine {
         // Fail-closed: only expose live channel scheduling if golden context creation succeeded.
         self.active = golden_ok;
         if self.active {
+            self.fecs_scratch_inst = 0;
+            self.teardown_retry_pending = false;
             self.arm_pgraph_irq();
             self.enable_replayable_fault_buffer();
             self.init_scrub_ce(runlists);
             self.extend_bar1_identity_map(vram_usable);
+        } else if fecs_bound_inst != 0 {
+            // `create_golden_diag` bound `scratch_inst` into FECS before failing: retain the
+            // engine slot, `fecs_scratch_inst`, and VRAM allocations under `teardown_retry_pending`
+            // so the next start runs `deactivate()` (`fecs_unload_ctx` + `wait_gr_idle`) first.
+            self.fecs_scratch_inst = fecs_bound_inst;
+            self.teardown_retry_pending = true;
+            self.pci = core::ptr::null_mut();
+        } else {
+            self.pci = core::ptr::null_mut();
+            self.gpu_id = 0;
         }
     }
 
@@ -4179,6 +4246,14 @@ impl LiveEngine {
                     unsafe { nv_rs_os_busy_us(us) };
                 }
             }
+            if self.fecs_scratch_inst != 0
+                && nv_rs_core::gpu::gr_golden::fecs_unload_ctx(
+                    &mut CheckedGrIo(self),
+                    self.fecs_scratch_inst,
+                ) != status::OK
+            {
+                quiesced = false;
+            }
             if nv_rs_core::gpu::gr_golden::wait_gr_idle(&mut CheckedGrIo(self)) != status::OK {
                 quiesced = false;
             }
@@ -4228,8 +4303,13 @@ impl LiveEngine {
             quiesced = false;
         }
         self.active = false;
+        if !quiesced && !self.pci.is_null() && unsafe { nv_rs_pci_is_disconnected(self.pci) } {
+            quiesced = true;
+            self.pascal_userd_bar1 = None;
+        }
         if quiesced {
             self.teardown_retry_pending = false;
+            self.fecs_scratch_inst = 0;
             self.used_runlists = 0;
             self.clear_and_free();
             self.gr_ctx_vram = 0;
@@ -5132,6 +5212,8 @@ impl LiveEngine {
                     self.pci = core::ptr::null_mut();
                     if self.pascal_userd_bar1.is_none() {
                         self.gpu_id = 0;
+                    } else {
+                        self.teardown_retry_pending = true;
                     }
                     return Err(error);
                 }
@@ -6609,11 +6691,38 @@ impl LiveEnginePool {
             && self.quiesced_gpus.contains(&Some(gpu_id))
     }
 
-    /// Returns `true` when `gpu_id` retains an unconfirmed teardown that must be retried.
+    /// Returns `true` when `gpu_id` retains an unconfirmed teardown or BAR1 rollback that must be retried.
     pub fn has_pending_teardown(&self, gpu_id: u32) -> bool {
-        self.engines
-            .iter()
-            .any(|e| e.gpu_id == gpu_id && e.teardown_retry_pending)
+        self.engines.iter().any(|e| {
+            e.gpu_id == gpu_id && (e.teardown_retry_pending || e.has_pascal_userd_bar1())
+        })
+    }
+
+    /// Marks `gpu_id` confirmed quiesced after permanent PCI disconnect or verified PCI DMA drain
+    /// on removal, provided no live engine is currently active for `gpu_id`.
+    pub fn mark_pci_quiesced(&mut self, gpu_id: u32) -> bool {
+        if self.by_gpu(gpu_id).is_some() {
+            return false;
+        }
+        for eng in self.engines.iter_mut() {
+            if !eng.active && eng.gpu_id == gpu_id {
+                eng.pci = core::ptr::null_mut();
+                eng.teardown_retry_pending = false;
+                eng.fecs_scratch_inst = 0;
+                eng.pascal_userd_bar1 = None;
+                eng.used_runlists = 0;
+                eng.clear_and_free();
+                eng.gr_ctx_vram = 0;
+                eng.bundle_cb_phys = 0;
+                eng.pagepool_phys = 0;
+                eng.attrib_cb_phys = 0;
+                eng.bar1_identity_base = 0;
+                eng.rm_default_pdb = 0;
+                eng.gpu_id = 0;
+            }
+        }
+        self.record_quiesced(gpu_id);
+        true
     }
 
     pub fn by_gpu(&self, gpu_id: u32) -> Option<&LiveEngine> {
@@ -6761,18 +6870,16 @@ impl LiveEnginePool {
             engine.pascal_userd_bar1 = None;
             engine.gpu_id = 0;
         }
-        let res = {
-            let engine = self
-                .engines
-                .iter_mut()
-                .find(|e| !e.active && !e.has_pascal_userd_bar1() && !e.teardown_retry_pending)
-                .ok_or(-28)?;
-            engine.activate_legacy(gpu_id, pci, profile, main_ctx_size, vram_bytes, vram_probed)
-        };
-        if res.is_ok() {
-            self.clear_quiesced(gpu_id);
-        }
-        res
+        // Invalidate any prior quiescence confirmation BEFORE `activate_legacy` can touch
+        // hardware (e.g. BAR1 USERD registers), so a failed activation with unconfirmed BAR1
+        // rollback never reuses an earlier stop confirmation.
+        self.clear_quiesced(gpu_id);
+        let engine = self
+            .engines
+            .iter_mut()
+            .find(|e| !e.active && !e.has_pascal_userd_bar1() && !e.teardown_retry_pending)
+            .ok_or(-28)?;
+        engine.activate_legacy(gpu_id, pci, profile, main_ctx_size, vram_bytes, vram_probed)
     }
 
     /// Runs one dynamic PMU thermal/fan/power/P-state control tick across all active GPUs.
@@ -6866,7 +6973,11 @@ impl LiveEnginePool {
         let mut found_any = false;
         let mut all_quiesced = true;
         for eng in self.engines.iter_mut() {
-            if eng.gpu_id == gpu_id && (eng.active || !eng.pci.is_null() || eng.teardown_retry_pending)
+            if eng.gpu_id == gpu_id
+                && (eng.active
+                    || !eng.pci.is_null()
+                    || eng.teardown_retry_pending
+                    || eng.has_pascal_userd_bar1())
             {
                 found_any = true;
                 if eng.pci.is_null() && !pci.is_null() {

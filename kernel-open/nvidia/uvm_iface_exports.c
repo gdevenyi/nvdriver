@@ -20,6 +20,7 @@ extern void nv_rs_uvm_iface_deregister_uvm_ops(void);
 extern u32 nv_rs_uvm_iface_register_gpu(const u8 *uuid, void *out_info);
 extern void nv_rs_uvm_iface_unregister_gpu(const u8 *uuid);
 extern bool nv_rs_uvm_bridge_gpu_is_quiesced(const u8 *uuid);
+extern bool nv_rs_uvm_bridge_purge_quiesced_channels(const u8 *uuid);
 extern u64 nv_rs_uvm_bridge_pop_reclaimed_vas(void);
 extern u64 nv_rs_uvm_bridge_pop_unconfirmed_vas(void);
 extern bool nv_rs_uvm_bridge_vas_gpu_uuid(u64 va_space, u8 *uuid_out);
@@ -107,6 +108,7 @@ EXPORT_SYMBOL(nv_rs_uvm_iface_deregister_uvm_ops);
 EXPORT_SYMBOL(nv_rs_uvm_iface_register_gpu);
 EXPORT_SYMBOL(nv_rs_uvm_iface_unregister_gpu);
 EXPORT_SYMBOL(nv_rs_uvm_bridge_gpu_is_quiesced);
+EXPORT_SYMBOL(nv_rs_uvm_bridge_purge_quiesced_channels);
 EXPORT_SYMBOL(nv_rs_uvm_bridge_pop_reclaimed_vas);
 EXPORT_SYMBOL(nv_rs_uvm_bridge_pop_unconfirmed_vas);
 EXPORT_SYMBOL(nv_rs_uvm_bridge_vas_gpu_uuid);
@@ -239,10 +241,15 @@ static void nv_rs_uvm_release_retained_list_uuid(const u8 *uuid)
 
 	if (!uuid)
 		return;
+	/* Hold nv_rs_retained_uvm_lock continuously across the quiescence check and
+	 * list detach so no record committed by a newly activated runtime can enter
+	 * the list and be detached by an earlier quiescence notification. */
 	mutex_lock(&nv_rs_retained_uvm_lock);
-	list_for_each_entry_safe(entry, tmp, &nv_rs_retained_uvm_list, node) {
-		if (entry->has_uuid && memcmp(entry->uuid, uuid, sizeof(entry->uuid)) == 0)
-			list_move_tail(&entry->node, &to_free);
+	if (nv_rs_uvm_bridge_gpu_is_quiesced(uuid)) {
+		list_for_each_entry_safe(entry, tmp, &nv_rs_retained_uvm_list, node) {
+			if (entry->has_uuid && memcmp(entry->uuid, uuid, sizeof(entry->uuid)) == 0)
+				list_move_tail(&entry->node, &to_free);
+		}
 	}
 	mutex_unlock(&nv_rs_retained_uvm_lock);
 	list_for_each_entry_safe(entry, tmp, &to_free, node) {
@@ -265,8 +272,9 @@ static void nv_rs_uvm_release_retained_list_uuid(const u8 *uuid)
 void nv_rs_uvm_release_retained_backing_uuid(const u8 *uuid);
 void nv_rs_uvm_release_retained_backing_uuid(const u8 *uuid)
 {
-	if (!uuid || !nv_rs_uvm_bridge_gpu_is_quiesced(uuid))
+	if (!uuid)
 		return;
+	(void)nv_rs_uvm_bridge_purge_quiesced_channels(uuid);
 	nv_rs_uvm_release_retained_list_uuid(uuid);
 	mutex_lock(&nv_rs_quiesce_cb_lock);
 	if (nv_rs_uvm_quiesce_cb)
@@ -280,39 +288,39 @@ void nv_rs_uvm_retain_commit(void *handle, const u8 *uuid, void *cpu_ptr, size_t
 			     bool pages_exact)
 {
 	struct nv_rs_retained_uvm_backing *entry = handle;
+	bool quiesced = false;
 
 	if (!cpu_ptr) {
 		kfree(entry);
 		return;
 	}
+	mutex_lock(&nv_rs_retained_uvm_lock);
 	if (uuid && nv_rs_uvm_bridge_gpu_is_quiesced(uuid)) {
+		quiesced = true;
+	} else if (entry) {
+		if (uuid) {
+			memcpy(entry->uuid, uuid, sizeof(entry->uuid));
+			entry->has_uuid = true;
+		} else {
+			memset(entry->uuid, 0, sizeof(entry->uuid));
+			entry->has_uuid = false;
+		}
+		entry->cpu_ptr = cpu_ptr;
+		entry->alloc_size = alloc_size;
+		entry->pages_exact = pages_exact;
+		/* Pin nvidia_rs.ko while unconfirmed host DMA backing remains retained so
+		 * rmmod returns -EBUSY instead of unloading and leaking DMA-visible pages
+		 * before RM confirms quiescence or PCI disconnect/drain. */
+		__module_get(THIS_MODULE);
+		list_add_tail(&entry->node, &nv_rs_retained_uvm_list);
+	}
+	mutex_unlock(&nv_rs_retained_uvm_lock);
+	if (quiesced) {
 		if (pages_exact)
 			free_pages_exact(cpu_ptr, alloc_size);
 		else
 			kvfree(cpu_ptr);
 		kfree(entry);
-		return;
 	}
-	if (!entry)
-		return;
-	if (uuid) {
-		memcpy(entry->uuid, uuid, sizeof(entry->uuid));
-		entry->has_uuid = true;
-	} else {
-		memset(entry->uuid, 0, sizeof(entry->uuid));
-		entry->has_uuid = false;
-	}
-	entry->cpu_ptr = cpu_ptr;
-	entry->alloc_size = alloc_size;
-	entry->pages_exact = pages_exact;
-	/* Pin nvidia_rs.ko while unconfirmed host DMA backing remains retained so
-	 * rmmod returns -EBUSY instead of unloading and leaking DMA-visible pages
-	 * before RM confirms quiescence (matching pci_adapter.c devinit retention). */
-	__module_get(THIS_MODULE);
-	mutex_lock(&nv_rs_retained_uvm_lock);
-	list_add_tail(&entry->node, &nv_rs_retained_uvm_list);
-	mutex_unlock(&nv_rs_retained_uvm_lock);
-	if (uuid && nv_rs_uvm_bridge_gpu_is_quiesced(uuid))
-		nv_rs_uvm_release_retained_list_uuid(uuid);
 }
 EXPORT_SYMBOL(nv_rs_uvm_retain_commit);

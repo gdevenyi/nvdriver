@@ -85,6 +85,7 @@ pub(crate) unsafe fn register_live_gv100(
     unsafe {
         let mut desc = UvmGpuDescriptor::tesla_v100(uuid, pci_device_id, fb_size_bytes);
         desc.gpu_id = gpu_id;
+        desc.live_probe = true;
         desc.pci_dev_cookie = pci_dev_cookie;
         desc.bar0_vaddr = bar0_vaddr;
         desc.fault_ring_cpu = fault_ring_cpu;
@@ -176,8 +177,8 @@ pub(crate) unsafe fn gpu_uuid_for_id(gpu_id: u32) -> Option<[u8; 16]> {
 }
 
 /// Returns `true` ONLY when `uuid` maps to a known GPU whose latest `deactivate_runtime`
-/// confirmed full hardware quiescence. Acquires `nv_rs_rm_api_lock` only to resolve the UUID
-/// and drops it before acquiring `nv_rs_rmapi_node_lock`.
+/// or PCI disconnect/drain confirmed full hardware quiescence. Acquires `nv_rs_rm_api_lock`
+/// before `nv_rs_rmapi_node_lock` (strict lock order) so no concurrent activation can interleave.
 #[unsafe(no_mangle)]
 #[inline(never)]
 pub unsafe extern "C" fn nv_rs_uvm_bridge_gpu_is_quiesced(uuid: *const [u8; 16]) -> bool {
@@ -185,14 +186,57 @@ pub unsafe extern "C" fn nv_rs_uvm_bridge_gpu_is_quiesced(uuid: *const [u8; 16])
         if uuid.is_null() {
             return false;
         }
-        let gpu_id = {
-            let _guard = LockGuard::acquire();
-            iface_mut().gpu_id_for_uuid(&*uuid)
-        };
-        match gpu_id {
+        let _guard = LockGuard::acquire();
+        match iface_mut().gpu_id_for_uuid(&*uuid) {
             Some(gid) => crate::rmapi_node::is_gpu_confirmed_quiesced(gid),
             None => false,
         }
+    }
+}
+
+/// Resolves the 16-byte GPU UUID for `gpu_id` (from the UVM registry or RM node facts).
+#[unsafe(no_mangle)]
+#[inline(never)]
+pub unsafe extern "C" fn nv_rs_uvm_bridge_gpu_uuid_by_id(
+    gpu_id: u32,
+    uuid_out: *mut [u8; 16],
+) -> bool {
+    unsafe {
+        if uuid_out.is_null() {
+            return false;
+        }
+        let _guard = LockGuard::acquire();
+        let uvm_uuid = iface_mut().gpu_uuid_by_id(gpu_id);
+        if let Some(uuid) = uvm_uuid.or_else(|| crate::rmapi_node::gpu_facts_uuid(gpu_id)) {
+            *uuid_out = uuid;
+            true
+        } else {
+            false
+        }
+    }
+}
+
+/// Atomically verifies confirmed quiescence under `nv_rs_rm_api_lock`, purges stale
+/// `teardown_failed` channels and GPU-scoped quarantined allocs BEFORE quarantined
+/// USERD/GPFIFO/sysmem backing is freed.
+#[unsafe(no_mangle)]
+#[inline(never)]
+pub unsafe extern "C" fn nv_rs_uvm_bridge_purge_quiesced_channels(uuid: *const [u8; 16]) -> bool {
+    unsafe {
+        if uuid.is_null() {
+            return false;
+        }
+        let _guard = LockGuard::acquire();
+        let Some(gid) = iface_mut().gpu_id_for_uuid(&*uuid) else {
+            return false;
+        };
+        if !crate::rmapi_node::is_gpu_confirmed_quiesced(gid) {
+            return false;
+        }
+        let iface = iface_mut();
+        let _ = iface.purge_teardown_failed_channels(gid);
+        iface.reclaim_quarantined_allocs_for_gpu(gid);
+        true
     }
 }
 
@@ -286,6 +330,9 @@ unsafe fn unmap_and_free_alloc(
             }
         }
         iface.memory_free(va_space, gpu_va);
+        if !hw_mapped {
+            iface.release_internal_gpu_va(gpu_va, length);
+        }
         return NvStatus::OK.0;
     }
     iface.memory_free(va_space, gpu_va).0
@@ -390,10 +437,10 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_session_destroy(session: u64) -> u32 {
         let _guard = LockGuard::acquire();
         let iface = iface_mut();
         while let Some(ch) = iface.next_channel_in_session(session) {
-            let st = destroy_channel_hw(iface, ch);
-            if st != NvStatus::OK.0 {
-                return st;
-            }
+            // `destroy_channel_hw` marks failed channels `teardown_failed` (excluding them from
+            // `next_channel_in_session` and future runlists) and taints their VAS unconfirmed so
+            // session teardown can proceed without leaking remaining devices/VAS/channels.
+            let _ = destroy_channel_hw(iface, ch);
         }
         while let Some((dev1, dev2)) = iface.take_p2p_object_for_session(session) {
             teardown_p2p_devices(iface, dev1, dev2);
@@ -445,10 +492,10 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_device_destroy(device: u64) -> u32 {
         let _guard = LockGuard::acquire();
         let iface = iface_mut();
         while let Some(ch) = iface.next_channel_in_device(device) {
-            let st = destroy_channel_hw(iface, ch);
-            if st != NvStatus::OK.0 {
-                return st;
-            }
+            // `destroy_channel_hw` marks failed channels `teardown_failed` (excluding them from
+            // `next_channel_in_device` and future runlists) and taints their VAS unconfirmed so
+            // void-returning `nvUvmInterfaceDeviceDestroy` never leaks device/paging/VAS state.
+            let _ = destroy_channel_hw(iface, ch);
         }
         while let Some((dev1, dev2)) = iface.take_p2p_object_for_device(device) {
             teardown_p2p_devices(iface, dev1, dev2);
@@ -1007,58 +1054,81 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_channel_allocate(
                         iface.tsg_hw_info(tsg)
                     {
                         if gpu_id != 0 && pde3 != 0 && pde0 != 0 {
-                            if let (Some(gpfifo_va), Some(hw_chid)) = (
+                            let (Some(gpfifo_va), Some(hw_chid)) = (
                                 iface.alloc_internal_gpu_va(gpfifo_bytes, 0x1000),
                                 iface.channel_hw_chid(h),
+                            ) else {
+                                let _ = iface.channel_destroy(h);
+                                return nv_rs_core::uvm::interface_dispatch::NV_ERR_INSUFFICIENT_RESOURCES
+                                    .0;
+                            };
+                            match crate::rmapi_node::uvm_hw_map_range(
+                                gpu_id,
+                                pde3,
+                                pde0,
+                                gpfifo_va,
+                                gpfifo_phys,
+                                gpfifo_bytes,
+                                false,
                             ) {
-                                match crate::rmapi_node::uvm_hw_map_range(
+                                crate::rmapi_node::UvmMapOutcome::Ok => {}
+                                crate::rmapi_node::UvmMapOutcome::FailedRolledBack => {
+                                    iface.release_internal_gpu_va(gpfifo_va, gpfifo_bytes);
+                                    let _ = iface.channel_destroy(h);
+                                    return NvStatus(0x33).0;
+                                }
+                                crate::rmapi_node::UvmMapOutcome::FailedUnconfirmedRollback {
+                                    ..
+                                } => {
+                                    // Release the unpublished, unbound channel slot while
+                                    // keeping `gpfifo_va` un-reclaimed and returning 0x65 so
+                                    // the C bridge quarantines `gpfifo_cpu` until quiescence.
+                                    let _ = iface.channel_destroy(h);
+                                    return NvStatus(0x65).0;
+                                }
+                            }
+                            if let Some(inst_phys) = crate::rmapi_node::uvm_hw_bind_ce_channel(
+                                gpu_id,
+                                u32::from(hw_chid),
+                                pde3,
+                                gpfifo_va,
+                                p.num_gp_fifo_entries,
+                                userd_phys,
+                            ) {
+                                let _ = iface.channel_set_hw(
+                                    h, gpu_id, runlist, hw_tsg_id, inst_phys, userd_phys,
+                                );
+                                iface.channel_set_hw_gpfifo(h, gpfifo_va, gpfifo_bytes, pde3, pde0);
+                                let scratch = &mut *ptr::addr_of_mut!(UVM_RUNLIST_SCRATCH);
+                                let n = iface.collect_runlist_channels(gpu_id, runlist, scratch);
+                                let _ = crate::rmapi_node::uvm_hw_submit_ce_runlist(
+                                    gpu_id,
+                                    runlist,
+                                    &scratch[..n],
+                                );
+                                out_runlist = runlist;
+                                out_chid = u32::from(hw_chid);
+                                out_bar0 = bar0 as u64;
+                            } else {
+                                let unmap = crate::rmapi_node::uvm_hw_unmap_range(
                                     gpu_id,
                                     pde3,
                                     pde0,
                                     gpfifo_va,
-                                    gpfifo_phys,
                                     gpfifo_bytes,
-                                    false,
-                                ) {
-                                    crate::rmapi_node::UvmMapOutcome::Ok => {}
-                                    crate::rmapi_node::UvmMapOutcome::FailedRolledBack => {
+                                );
+                                let _ = iface.channel_destroy(h);
+                                return match unmap {
+                                    crate::rmapi_node::UvmMapOutcome::Ok => {
                                         iface.release_internal_gpu_va(gpfifo_va, gpfifo_bytes);
-                                        let _ = iface.channel_destroy(h);
-                                        return NvStatus(0x33).0;
+                                        nv_rs_core::uvm::interface_dispatch::NV_ERR_INSUFFICIENT_RESOURCES
+                                            .0
                                     }
-                                    crate::rmapi_node::UvmMapOutcome::FailedUnconfirmedRollback {
+                                    crate::rmapi_node::UvmMapOutcome::FailedRolledBack
+                                    | crate::rmapi_node::UvmMapOutcome::FailedUnconfirmedRollback {
                                         ..
-                                    } => {
-                                        // Release the unpublished, unbound channel slot while
-                                        // keeping `gpfifo_va` un-reclaimed and returning 0x65 so
-                                        // the C bridge quarantines `gpfifo_cpu` until quiescence.
-                                        let _ = iface.channel_destroy(h);
-                                        return NvStatus(0x65).0;
-                                    }
-                                }
-                                if let Some(inst_phys) = crate::rmapi_node::uvm_hw_bind_ce_channel(
-                                    gpu_id,
-                                    u32::from(hw_chid),
-                                    pde3,
-                                    gpfifo_va,
-                                    p.num_gp_fifo_entries,
-                                    userd_phys,
-                                ) {
-                                    let _ = iface.channel_set_hw(
-                                        h, gpu_id, runlist, hw_tsg_id, inst_phys, userd_phys,
-                                    );
-                                    let scratch = &mut *ptr::addr_of_mut!(UVM_RUNLIST_SCRATCH);
-                                    let n =
-                                        iface.collect_runlist_channels(gpu_id, runlist, scratch);
-                                    let _ = crate::rmapi_node::uvm_hw_submit_ce_runlist(
-                                        gpu_id,
-                                        runlist,
-                                        &scratch[..n],
-                                    );
-                                    out_runlist = runlist;
-                                    out_chid = u32::from(hw_chid);
-                                    out_bar0 = bar0 as u64;
-                                }
+                                    } => NvStatus(0x65).0,
+                                };
                             }
                         }
                     }
@@ -1077,6 +1147,8 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_channel_allocate(
 #[inline(never)]
 unsafe fn destroy_channel_hw(iface: &mut UvmInterfaceRegistry, channel: u64) -> u32 {
     unsafe {
+        let vas = iface.channel_va_space(channel);
+        let gpfifo_info = iface.channel_hw_gpfifo_info(channel);
         if let Some((gpu_id, runlist, hw_tsg_id, hw_chid)) = iface.channel_hw_info(channel) {
             let st = crate::rmapi_node::uvm_hw_disable_preempt_ce_channel(
                 gpu_id,
@@ -1084,17 +1156,47 @@ unsafe fn destroy_channel_hw(iface: &mut UvmInterfaceRegistry, channel: u64) -> 
                 u32::from(hw_chid),
             );
             if st != NvStatus::OK {
+                iface.channel_mark_teardown_failed(channel);
+                if let Some(v) = vas {
+                    iface.mark_vas_quarantine_overflow(v);
+                }
                 return st.0;
             }
             let scratch = &mut *ptr::addr_of_mut!(UVM_RUNLIST_SCRATCH);
             let n = iface.collect_runlist_channels_excluding(gpu_id, runlist, channel, scratch);
             let st = crate::rmapi_node::uvm_hw_submit_ce_runlist(gpu_id, runlist, &scratch[..n]);
             if st != NvStatus::OK {
+                iface.channel_mark_teardown_failed(channel);
+                if let Some(v) = vas {
+                    iface.mark_vas_quarantine_overflow(v);
+                }
                 return st.0;
             }
             let st = crate::rmapi_node::uvm_hw_finish_unbind_ce_channel(gpu_id, u32::from(hw_chid));
             if st != NvStatus::OK {
+                iface.channel_mark_teardown_failed(channel);
+                if let Some(v) = vas {
+                    iface.mark_vas_quarantine_overflow(v);
+                }
                 return st.0;
+            }
+        }
+        if let Some((gpu_id, pde3, pde0, gpfifo_va, gpfifo_len)) = gpfifo_info {
+            match crate::rmapi_node::uvm_hw_unmap_range(gpu_id, pde3, pde0, gpfifo_va, gpfifo_len) {
+                crate::rmapi_node::UvmMapOutcome::Ok => {
+                    iface.release_internal_gpu_va(gpfifo_va, gpfifo_len);
+                    iface.channel_clear_hw_gpfifo(channel);
+                }
+                crate::rmapi_node::UvmMapOutcome::FailedRolledBack
+                | crate::rmapi_node::UvmMapOutcome::FailedUnconfirmedRollback { .. } => {
+                    // Keep GPFIFO VA reserved and mark channel teardown_failed so GPU quiescence
+                    // reclaims it only after hardware stops.
+                    iface.channel_mark_teardown_failed(channel);
+                    if let Some(v) = vas {
+                        iface.mark_vas_quarantine_overflow(v);
+                    }
+                    return NvStatus(0x65).0;
+                }
             }
         }
         iface.channel_destroy(channel).0
