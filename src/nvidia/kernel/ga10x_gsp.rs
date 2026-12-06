@@ -3357,18 +3357,27 @@ impl Ga10xGsp {
         }
     }
 
-    /// Ends GSP-RM and frees what can be freed: system memory only once the falcons are stopped (otherwise it is
-    /// kept: a leak rather than a device writing into reused pages), then bus mastering and the DMA context.
+    /// Ends GSP-RM and frees what can be freed: system memory only once the falcons are stopped and
+    /// PCI bus-master shutdown is verified (otherwise `bus_master` and DMA backing are preserved: a
+    /// leak rather than a device writing into reused pages), then the flush register and DMA context.
     /// Reports both DMA closure and any unrestored GA100 HBM baseline so callers quarantine the slot rather
     /// than silently dropping an unrestored clock state.
     #[inline(never)]
     pub fn fini(&mut self) -> FiniStatus {
         let mut quiesced = self.unload();
         if quiesced && self.bus_master {
-            if unsafe { nv_rs_pci_bus_master(self.pci, false) } == 0 {
+            let rc = unsafe { nv_rs_pci_bus_master(self.pci, false) };
+            if rc == 0 {
                 self.bus_master = false;
             } else {
                 quiesced = false;
+                self.error(
+                    b"fini: PCI bus-master disable failed (errno): system memory kept\0",
+                    rc as u64,
+                    0,
+                    0,
+                    0,
+                );
             }
         }
         if quiesced {
@@ -3392,7 +3401,7 @@ impl Ga10xGsp {
         }
         self.release_os();
         FiniStatus {
-            dma_closed: !self.dma_open,
+            dma_closed: quiesced && !self.dma_open,
             pending_hbm_baseline: self.ga100_hbm_baseline,
         }
     }

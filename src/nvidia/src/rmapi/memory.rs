@@ -2357,12 +2357,51 @@ pub enum Backing {
         page_size: u64,
         sparse: bool,
     },
+    /// A sparse virtual range whose hardware retirement could not be confirmed while `dma_maps`
+    /// could not allocate a retry record; quarantined by GPU + hardware-root identity
+    /// `(space_pdb, space_id)` so no client sharing that root can reuse the VA range.
+    QuarantinedVirtual {
+        space_pdb: u64,
+        space_id: u64,
+        range: Extent,
+    },
     /// Pinned user pages.
     UserPages {
         lock: OsToken,
         pages: OsToken,
         writable: bool,
     },
+}
+
+/// Returns `true` if a quarantined range keyed by `(obj_gpu, obj_pdb, obj_sid)` applies to a
+/// target allocation on `(gpu, space_pdb, space_id)`.
+///
+/// On a shared native default root (`space_pdb == 0`), all clients on the same GPU share one
+/// hardware page directory regardless of their per-Device software `space_id`. For distinct
+/// explicit/SplitVAS roots (`space_pdb != 0`), matching requires the same root (and matching
+/// nonzero `space_id` when both are known so recycled root addresses stay isolated).
+pub fn hw_space_matches(
+    obj_gpu: u32,
+    obj_pdb: u64,
+    obj_sid: u64,
+    gpu: u32,
+    space_pdb: u64,
+    space_id: u64,
+) -> bool {
+    if obj_gpu != gpu {
+        return false;
+    }
+    if obj_sid != 0 && space_id != 0 && obj_sid == space_id {
+        return true;
+    }
+    if obj_pdb != space_pdb {
+        return false;
+    }
+    if space_pdb != 0 && space_id != 0 && obj_sid != 0 {
+        obj_sid == space_id
+    } else {
+        true
+    }
 }
 
 /// One memory object (the resource server holds its handle).
@@ -2705,6 +2744,11 @@ impl<A: RmAlloc> Table<A> {
                 self.video_cache_on_remove(pin_gpu, pin_backing);
             }
         }
+    }
+
+    #[cfg(test)]
+    pub fn export_pin_count(&self) -> usize {
+        self.export_pins.iter().flatten().count()
     }
 
     fn video_cache_add_extent(&mut self, ext: Extent) {
@@ -3245,7 +3289,8 @@ impl<A: RmAlloc> Table<A> {
             reserved,
             extra_reserved,
             turing_plus,
-            same_space,
+            None,
+            |client, _handle, gpu, space| same_space(client, gpu, space),
             |_| true,
         )
     }
@@ -3258,7 +3303,8 @@ impl<A: RmAlloc> Table<A> {
         reserved: Option<Extent>,
         extra_reserved: Option<Extent>,
         turing_plus: bool,
-        same_space: impl Fn(u32, u32, u32) -> bool,
+        hw_space: Option<(u32, u64, u64)>,
+        same_space: impl Fn(u32, u32, u32, u32) -> bool,
         mut push_pending: impl FnMut(&mut dyn FnMut(Extent) -> bool) -> bool,
     ) -> Result<Option<Extent>, NvStatus> {
         self.scratch.clear();
@@ -3277,20 +3323,35 @@ impl<A: RmAlloc> Table<A> {
             return Err(status::INSUFFICIENT_RESOURCES);
         }
         for object in self.objects.iter().flatten() {
-            if let Backing::Virtual {
-                space: owner,
-                range: Some(ext),
-                ..
-            } = object.backing
-            {
-                if same_space(object.client, object.gpu, owner) && !self.scratch.try_push(ext) {
+            let ext = match object.backing {
+                Backing::Virtual {
+                    space: owner,
+                    range: Some(ext),
+                    ..
+                } if same_space(object.client, object.handle, object.gpu, owner) => Some(ext),
+                Backing::QuarantinedVirtual {
+                    space_pdb,
+                    space_id,
+                    range: ext,
+                } if hw_space.is_some_and(|(gpu, t_pdb, t_sid)| {
+                    hw_space_matches(object.gpu, space_pdb, space_id, gpu, t_pdb, t_sid)
+                }) =>
+                {
+                    Some(ext)
+                }
+                _ => None,
+            };
+            if let Some(ext) = ext {
+                if !self.scratch.try_push(ext) {
                     return Err(status::INSUFFICIENT_RESOURCES);
                 }
             }
         }
         for mapping in self.dma_mappings.iter().flatten() {
             let dma_gpu = self.find(mapping.client, mapping.dma).map_or(0, |o| o.gpu);
-            if mapping.reserves_va && same_space(mapping.client, dma_gpu, mapping.space) {
+            if mapping.reserves_va
+                && same_space(mapping.client, mapping.dma, dma_gpu, mapping.space)
+            {
                 let ext = Extent {
                     base: mapping.base,
                     last: mapping.last,
@@ -3326,6 +3387,36 @@ impl<A: RmAlloc> Table<A> {
         mapped_size: u64,
         mut same_space: impl FnMut(u32, u32) -> bool,
     ) -> Option<(u64, usize)> {
+        self.alloc_dma_va_in_space_with_extra(
+            client,
+            space,
+            dma,
+            memory,
+            size,
+            mapped_size,
+            None,
+            |c, _h, _g, s| same_space(c, s),
+            |_| true,
+        )
+    }
+
+    /// Like [`Self::alloc_dma_va_in_space`], additionally excluding extra occupied extents pushed
+    /// by `push_extra` (such as live cross-client mappings sharing the same `(gpu, space_pdb)`
+    /// root and pending-cleanup DMA ranges whose hardware unmaps have not yet completed) as well
+    /// as quarantined orphan virtual ranges matching `hw_space`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn alloc_dma_va_in_space_with_extra(
+        &mut self,
+        client: u32,
+        space: u32,
+        dma: u32,
+        memory: u32,
+        size: u64,
+        mapped_size: u64,
+        hw_space: Option<(u32, u64, u64)>,
+        mut same_space: impl FnMut(u32, u32, u32, u32) -> bool,
+        mut push_extra: impl FnMut(&mut dyn FnMut(Extent) -> bool) -> bool,
+    ) -> Option<(u64, usize)> {
         const DYN_VA_BASE: u64 = 0x1_2000_0000;
         const DYN_VA_LIMIT: u64 = 0x0000_7fff_ffff_ffff;
         let align: u64 = if size >= 0x20_0000 {
@@ -3336,19 +3427,35 @@ impl<A: RmAlloc> Table<A> {
         let span = size.max(0x1000).checked_add(align - 1)? & !(align - 1);
         self.scratch.clear();
         for object in self.objects.iter().flatten() {
-            if let Backing::Virtual {
-                space: owner,
-                range: Some(ext),
-                ..
-            } = object.backing
-            {
-                if same_space(object.client, owner) && !self.scratch.try_push(ext) {
+            let ext = match object.backing {
+                Backing::Virtual {
+                    space: owner,
+                    range: Some(ext),
+                    ..
+                } if same_space(object.client, object.handle, object.gpu, owner) => Some(ext),
+                Backing::QuarantinedVirtual {
+                    space_pdb,
+                    space_id,
+                    range: ext,
+                } if hw_space.is_some_and(|(gpu, t_pdb, t_sid)| {
+                    hw_space_matches(object.gpu, space_pdb, space_id, gpu, t_pdb, t_sid)
+                }) =>
+                {
+                    Some(ext)
+                }
+                _ => None,
+            };
+            if let Some(ext) = ext {
+                if !self.scratch.try_push(ext) {
                     return None;
                 }
             }
         }
         for mapping in self.dma_mappings.iter().flatten() {
-            if mapping.reserves_va && same_space(mapping.client, mapping.space) {
+            let dma_gpu = self.find(mapping.client, mapping.dma).map_or(0, |o| o.gpu);
+            if mapping.reserves_va
+                && same_space(mapping.client, mapping.dma, dma_gpu, mapping.space)
+            {
                 let ext = Extent {
                     base: mapping.base,
                     last: mapping.last,
@@ -3356,6 +3463,12 @@ impl<A: RmAlloc> Table<A> {
                 if !self.scratch.try_push(ext) {
                     return None;
                 }
+            }
+        }
+        {
+            let scratch = &mut self.scratch;
+            if !push_extra(&mut |ext| scratch.try_push(ext)) {
+                return None;
             }
         }
         sort_extents_by_base(self.scratch.as_mut_slice());
@@ -3692,6 +3805,34 @@ impl<A: RmAlloc> Table<A> {
                 .flatten()
                 .any(|&(g, b)| backing_shares_resource(g, b, gpu, backing))
     }
+    /// Returns `Some((other.client, other.handle))` for another live (non-orphan) memory handle
+    /// besides `(client, handle)` holding a `FLAG_SPARSE` `Backing::Virtual` reservation on `gpu`
+    /// with exact range `ext` whose `(other.client, other.handle, other_space, other.duped)`
+    /// satisfies `same_space`.
+    pub fn has_other_sparse_virtual(
+        &self,
+        client: u32,
+        handle: u32,
+        gpu: u32,
+        ext: Extent,
+        mut same_space: impl FnMut(u32, u32, u32, bool) -> bool,
+    ) -> Option<(u32, u32)> {
+        self.objects.iter().flatten().find_map(|obj| {
+            (obj.handle != 0
+                && (obj.client != client || obj.handle != handle)
+                && obj.gpu == gpu
+                && matches!(
+                    obj.backing,
+                    Backing::Virtual {
+                        space,
+                        range: Some(other_ext),
+                        sparse: true,
+                        ..
+                    } if other_ext == ext && same_space(obj.client, obj.handle, space, obj.duped)
+                ))
+            .then_some((obj.client, obj.handle))
+        })
+    }
     /// Forgets the ranges of the address space `space` that no object holds (a space
     /// that is being destroyed).
     pub fn drop_orphans(&mut self, client: u32, space: u32) {
@@ -4010,7 +4151,10 @@ impl<A: RmAlloc> Table<A> {
 /// Releases what an object holds, in the order the original calls the operating system.
 pub fn release(object: &Object, os: &mut dyn OsMemory) {
     match object.backing {
-        Backing::Video { .. } | Backing::Virtual { .. } | Backing::Register { .. } => {}
+        Backing::Video { .. }
+        | Backing::Virtual { .. }
+        | Backing::QuarantinedVirtual { .. }
+        | Backing::Register { .. } => {}
         Backing::System {
             pages,
             contiguous,

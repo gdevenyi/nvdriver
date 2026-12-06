@@ -100,6 +100,7 @@ pub mod gsp_gmc;
 pub mod gsp_hs_falcon;
 pub mod gsp_image;
 pub mod gsp_live;
+pub mod gsp_msgq;
 pub mod gsp_pointer_controls;
 pub mod gsp_rpc;
 pub mod gsp_rpc_codec;

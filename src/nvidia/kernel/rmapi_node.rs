@@ -1228,6 +1228,7 @@ pub(crate) unsafe fn on_gsp_legacy_object_alloc(
     parent: u32,
     object: u32,
     class: u32,
+    h_client_share: u32,
 ) {
     if client == 0 || object == 0 || object == client {
         return;
@@ -1250,6 +1251,18 @@ pub(crate) unsafe fn on_gsp_legacy_object_alloc(
         } else {
             class
         };
+        let (default_space_id, default_pdb) = if class == 0x0080 {
+            if h_client_share != 0 && h_client_share != client {
+                (&*ptr)
+                    .classes
+                    .shared_device_default_space(h_client_share, gpu_id)
+                    .unwrap_or_else(|| ((&mut *ptr).classes.alloc_space_id(), None))
+            } else {
+                ((&mut *ptr).classes.alloc_space_id(), None)
+            }
+        } else {
+            (0, None)
+        };
         let _ = (&mut *ptr)
             .classes
             .insert_entry(nv_rs_core::rmapi::gpu::Entry {
@@ -1263,6 +1276,10 @@ pub(crate) unsafe fn on_gsp_legacy_object_alloc(
                 watchdog: nv_rs_core::rmapi::providers::kernel_rc::Requests::default(),
                 va_mode: 0,
                 va_plain: false,
+                dma_offset: 0,
+                dma_limit: 0,
+                default_pdb,
+                default_space_id,
                 ctxdma_flags: 0,
                 ctxdma_offset: 0,
                 ctxdma_limit: 0,
@@ -5011,6 +5028,7 @@ pub(crate) unsafe fn execute_kernel_rmapi_op(ops_cmd: *mut core::ffi::c_void) {
             crate::gsp_route::post(
                 &mut *node,
                 &mut KernelOs,
+                &mut *ptr::addr_of_mut!(LIVE_ENGINES),
                 escape,
                 top,
                 params,
@@ -5319,6 +5337,7 @@ pub unsafe extern "C" fn nv_rs_rmapi_execute(
             crate::gsp_route::post(
                 &mut *node,
                 &mut KernelOs,
+                &mut *ptr::addr_of_mut!(LIVE_ENGINES),
                 escape,
                 top,
                 block(params, params_length),

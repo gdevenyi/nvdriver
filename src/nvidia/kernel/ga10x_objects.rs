@@ -12,6 +12,7 @@ use core::ffi::c_void;
 use crate::dma::LinuxDma;
 use crate::ga10x::Ga10xGpu;
 use crate::ga10x_gsp::{self, DmaBuf, EINVAL, ENOMEM, ENOSPC};
+use crate::kernel_vec::KernelVec;
 use nv_rs_core::gpu::ga10x_gsp as fw;
 use nv_rs_core::uvm::channel_stop::{self, ChannelStop};
 
@@ -179,6 +180,10 @@ struct Vas {
     /// `0x5b00_0000 | slot` handle when backing a `Device`'s implicit default VA space).
     gsp_handle: u32,
     root: u64,
+    /// Monotonic RM VA-space identity (`SpaceEntry::space_id` or `Entry::default_space_id`,
+    /// `0` for internal golden/untracked spaces), preventing stale pending cleanups from acting
+    /// on a recycled root page owned by another client.
+    space_id: u64,
 }
 
 /// The kernel-side object tables of one GA10x GPU. Valid all-zero.
@@ -187,6 +192,13 @@ pub(crate) struct Objects {
     chan: [Chan; MAX_CHAN],
     share: [Share; MAX_SHARE],
     vas: [Vas; MAX_VAS],
+    /// Quarantined `(root, space_id)` VA spaces whose `vas_release` TLB invalidation failed:
+    /// dynamically backed so every unretired root retains an owned recovery record until a
+    /// subsequent flush + TLB invalidate confirms retirement and frees its page tables.
+    unretired_vas: KernelVec<(u64, u64)>,
+    /// Defensive fallback set only if kernel-heap growth fails when quarantining a root;
+    /// forces global TLB invalidation on retry.
+    unretired_vas_oom: bool,
     chids: [u64; CHIDS / 64],
     /// Cached `NV2080_CTRL_CMD_GPU_GET_CONSTRUCTED_FALCON_INFO` (`engDesc`, `ctxBufferSize`).
     flcn_loaded: bool,
@@ -368,13 +380,36 @@ pub(crate) fn vas_kernel_side(
     g: &mut Ga10xGpu,
     client: u32,
     object: u32,
+    space_id: u64,
 ) -> Result<(u32, u64), i32> {
     let slot = g
         .objs
         .vas
         .iter()
-        .position(|v| v.handle == 0)
+        .position(|v| v.handle == 0 && v.root == 0)
         .ok_or(ENOSPC)?;
+    // Pre-reserve enough quarantine slots for every live root (plus this new one) so
+    // `vas_release` can always record an unretired root without risking OOM later.
+    let mut live_roots = 0usize;
+    for i in 0..MAX_VAS {
+        let r = g.objs.vas[i].root;
+        if g.objs.vas[i].handle != 0
+            && r != 0
+            && !g.objs.vas[..i].iter().any(|p| p.handle != 0 && p.root == r)
+        {
+            live_roots += 1;
+        }
+    }
+    let free_unretired = g
+        .objs
+        .unretired_vas
+        .iter()
+        .filter(|&&(r, _)| r == 0)
+        .count();
+    let needed = (live_roots + 1).saturating_sub(free_unretired);
+    if needed != 0 && !g.objs.unretired_vas.reserve(needed) {
+        return Err(ENOMEM);
+    }
     let mut p = crate::ga10x_mem::params(0xb8)?;
     let root = g.mem.vas_server_pdes(&mut p.get()[..0xb8])?;
     let st = match g.rm_control(client, object, 0x90f1_0106, &mut p.get()[..0xb8]) {
@@ -393,6 +428,7 @@ pub(crate) fn vas_kernel_side(
         handle: object,
         gsp_handle: object,
         root,
+        space_id,
     };
     Ok((0, root))
 }
@@ -409,6 +445,131 @@ pub(crate) fn vas_root(g: &Ga10xGpu, client: u32, handle: u32) -> Option<u64> {
         .find(|v| v.client == client && v.handle == handle && v.root != 0)
         .map(|v| v.root)
 }
+
+/// Returns `(root, space_id)` for a kernel-managed VA space (`FERMI_VASPACE_A` or `Device`).
+pub(crate) fn vas_root_and_space_id(g: &Ga10xGpu, client: u32, handle: u32) -> Option<(u64, u64)> {
+    if handle == 0 {
+        return None;
+    }
+    g.objs
+        .vas
+        .iter()
+        .find(|v| v.client == client && v.handle == handle && v.root != 0)
+        .map(|v| (v.root, v.space_id))
+}
+
+/// Binds a monotonic RM `space_id` onto an existing kernel-managed `Vas` entry if it was created
+/// before its RM `space_id` was supplied (e.g. standalone channel alloc before first DMA map).
+pub(crate) fn bind_vas_space_id(g: &mut Ga10xGpu, client: u32, handle: u32, space_id: u64) {
+    if handle == 0 || space_id == 0 {
+        return;
+    }
+    if let Some(v) = g
+        .objs
+        .vas
+        .iter_mut()
+        .find(|v| v.client == client && v.handle == handle && v.root != 0)
+    {
+        if v.space_id == 0 {
+            v.space_id = space_id;
+        }
+    }
+}
+
+/// Returns `true` if `root` is a live kernel-managed VA-space PD3 root on `g`.
+pub(crate) fn has_vas_root(g: &Ga10xGpu, root: u64) -> bool {
+    root != 0 && g.objs.vas.iter().any(|v| v.handle != 0 && v.root == root)
+}
+
+/// Returns `true` if `root` is a live kernel-managed VA-space PD3 root belonging to `space_id`
+/// (or any live VA space when `space_id == 0`).
+pub(crate) fn has_vas_root_for_space(g: &Ga10xGpu, root: u64, space_id: u64) -> bool {
+    if root == 0 {
+        return false;
+    }
+    g.objs.vas.iter().any(|v| {
+        v.handle != 0 && v.root == root && (space_id == 0 || v.space_id == space_id)
+    })
+}
+
+/// Returns `true` if `(root, space_id)` is still quarantined awaiting TLB invalidation after
+/// `vas_release`.
+pub(crate) fn is_vas_space_unretired(g: &Ga10xGpu, root: u64, space_id: u64) -> bool {
+    if g.objs.unretired_vas_oom {
+        return true;
+    }
+    g.objs.unretired_vas.iter().any(|&(r, sid)| {
+        r != 0 && (root == 0 || r == root) && (space_id == 0 || sid == space_id)
+    })
+}
+
+/// Returns `true` if `g` has any live implicit device default VA space or quarantined unretired
+/// VA space awaiting TLB invalidation.
+pub(crate) fn has_any_device_default_vas(g: &Ga10xGpu) -> bool {
+    if g.objs.unretired_vas_oom || g.objs.unretired_vas.iter().any(|&(r, _)| r != 0) {
+        return true;
+    }
+    g.objs
+        .vas
+        .iter()
+        .any(|v| v.handle != 0 && v.root != 0 && v.gsp_handle != v.handle)
+}
+
+/// Retries FB flush + TLB invalidation for a quarantined `(root, space_id)` whose `vas_release`
+/// invalidation previously failed. Returns `None` if not quarantined, `Some(true)` once retired
+/// (and its page tables freed), or `Some(false)` if invalidation failed again.
+#[inline(never)]
+pub(crate) fn retry_unretired_vas(g: &mut Ga10xGpu, root: u64, space_id: u64) -> Option<bool> {
+    if !is_vas_space_unretired(g, root, space_id) {
+        return None;
+    }
+    let global = g.objs.unretired_vas_oom || root == 0;
+    let inv_root = if global { 0 } else { root };
+    if g.mem.fb_flush().is_err() || g.mem.tlb_invalidate(inv_root).is_err() {
+        return Some(false);
+    }
+    let n = g.objs.unretired_vas.len();
+    let mut remaining = false;
+    for i in 0..n {
+        let (r, sid) = g.objs.unretired_vas.as_slice()[i];
+        if r == 0 {
+            continue;
+        }
+        let matches = global || ((root == 0 || r == root) && (space_id == 0 || sid == space_id));
+        if matches {
+            g.objs.unretired_vas.as_mut_slice()[i] = (0, 0);
+            free_space(g, r);
+        } else {
+            remaining = true;
+        }
+    }
+    if global {
+        g.objs.unretired_vas_oom = false;
+    }
+    if !remaining && !g.objs.unretired_vas_oom {
+        // Keep pre-reserved quarantine capacity while VA roots may still be live so a later
+        // failed invalidation never needs a heap allocation; `release_all` frees the buffer.
+        g.objs.unretired_vas.clear();
+    }
+    Some(true)
+}
+
+#[inline(never)]
+fn record_unretired_vas(g: &mut Ga10xGpu, root: u64, space_id: u64) {
+    if root == 0 {
+        return;
+    }
+    for slot in g.objs.unretired_vas.iter_mut() {
+        if slot.0 == 0 {
+            *slot = (root, space_id);
+            return;
+        }
+    }
+    if g.objs.unretired_vas.push((root, space_id)).is_none() {
+        g.objs.unretired_vas_oom = true;
+    }
+}
+
 /// Base of kernel-internal `FERMI_VASPACE_A` handles backing each `Device`'s implicit default VA
 /// space (`hVASpace == 0`, used by standalone RM channels such as NVENC/NVDEC). Each slot uses a
 /// distinct `DEV_DEFAULT_VAS_BASE + slot + 1` handle so clients with multiple devices never collide.
@@ -417,23 +578,60 @@ const DEV_DEFAULT_VAS_BASE: u32 = 0x5b00_0000;
 /// Ensures a `Device`'s implicit default VA space (`hVASpace == 0`) has a live kernel-managed
 /// `FERMI_VASPACE_A` on GSP-RM with its split-VAS server-reserved PDEs installed, tracked under
 /// `(client, device)` so freeing the `Device` releases the page tables cleanly.
+/// When another Device already owns a live root for the same nonzero `space_id` (`hClientShare`),
+/// reuses that existing root and duplicates the GSP-RM `FERMI_VASPACE_A` handle so each Device
+/// retains its own reference and the root is only retired/freed when the last Device releases it.
 /// Returns `Ok((0, gsp_vas_handle))` on success.
 #[inline(never)]
 pub(crate) fn ensure_device_vas_kernel_side(
     g: &mut Ga10xGpu,
     client: u32,
     device: u32,
+    space_id: u64,
 ) -> Result<(u32, u32), i32> {
     if let Some(v) = g
         .objs
         .vas
-        .iter()
+        .iter_mut()
         .find(|v| v.client == client && v.handle == device && v.root != 0)
     {
+        if v.space_id == 0 && space_id != 0 {
+            v.space_id = space_id;
+        }
         return Ok((0, v.gsp_handle));
     }
-    let slot = g.objs.vas.iter().position(|v| v.root == 0).ok_or(ENOSPC)?;
+    let slot = g
+        .objs
+        .vas
+        .iter()
+        .position(|v| v.handle == 0 && v.root == 0)
+        .ok_or(ENOSPC)?;
     let gsp_handle = DEV_DEFAULT_VAS_BASE | ((slot as u32) + 1);
+    // Reuse the existing PD3 root when another Device shares the same default-space identity
+    // (`hClientShare`), duplicating the GSP-RM `0x90f1` handle under `(client, device)` so each
+    // Device retains its own reference to the shared root.
+    if space_id != 0 {
+        if let Some((src_client, src_gsp_handle, existing_root)) = g
+            .objs
+            .vas
+            .iter()
+            .find(|v| v.handle != 0 && v.root != 0 && v.space_id == space_id)
+            .map(|v| (v.client, v.gsp_handle, v.root))
+        {
+            let st = g.rm_dup_object(client, device, gsp_handle, src_client, src_gsp_handle, 0)?;
+            if st != 0 {
+                return Ok((st, 0));
+            }
+            g.objs.vas[slot] = Vas {
+                client,
+                handle: device,
+                gsp_handle,
+                root: existing_root,
+                space_id,
+            };
+            return Ok((0, gsp_handle));
+        }
+    }
     let mut pb = crate::ga10x_mem::params(0x38)?;
     let va = &mut pb.get()[..0x38];
     fw::zero(va);
@@ -442,7 +640,7 @@ pub(crate) fn ensure_device_vas_kernel_side(
     if st != 0 {
         return Ok((st, 0));
     }
-    match vas_kernel_side(g, client, gsp_handle) {
+    match vas_kernel_side(g, client, gsp_handle, space_id) {
         Ok((0, _root)) => {
             if let Some(v) = g
                 .objs
@@ -452,6 +650,7 @@ pub(crate) fn ensure_device_vas_kernel_side(
             {
                 v.handle = device;
                 v.gsp_handle = gsp_handle;
+                v.space_id = space_id;
             }
             Ok((0, gsp_handle))
         }
@@ -512,12 +711,12 @@ pub(crate) fn vas_dup(
     dst_client: u32,
     dst_object: u32,
 ) -> Result<(), i32> {
-    let Some(root) = g
+    let Some((root, space_id)) = g
         .objs
         .vas
         .iter()
         .find(|v| v.handle == src_object && v.client == src_client)
-        .map(|v| v.root)
+        .map(|v| (v.root, v.space_id))
     else {
         return Ok(());
     };
@@ -532,6 +731,7 @@ pub(crate) fn vas_dup(
         handle: dst_object,
         gsp_handle: dst_object,
         root,
+        space_id,
     };
     Ok(())
 }
@@ -539,15 +739,24 @@ pub(crate) fn vas_dup(
 #[inline(never)]
 fn vas_release(g: &mut Ga10xGpu, i: usize) {
     let root = g.objs.vas[i].root;
+    let space_id = g.objs.vas[i].space_id;
     g.objs.vas[i] = Vas {
         client: 0,
         handle: 0,
         gsp_handle: 0,
         root: 0,
+        space_id: 0,
     };
     if root != 0 && !g.objs.vas.iter().any(|v| v.handle != 0 && v.root == root) {
         g.mem.invalidate_pd0_cache_root(root);
-        free_space(g, root);
+        // Only recycle `root` back into `g.mem`'s first-fit pool after confirming FB flush and
+        // TLB invalidation; otherwise quarantine `(root, space_id)` so hardware cannot walk
+        // stale PTEs in a reused root page.
+        if g.mem.fb_flush().is_ok() && g.mem.tlb_invalidate(root).is_ok() {
+            free_space(g, root);
+        } else {
+            record_unretired_vas(g, root, space_id);
+        }
     }
 }
 
@@ -873,6 +1082,7 @@ pub(crate) fn channel_alloc(
     err_size: u64,
     err_vram: bool,
     err_mem: u32,
+    dev_space_id: u64,
 ) -> Result<u32, i32> {
     if err_pa != 0 && err_size < 32 {
         return Ok(0x1f); // NV_ERR_INVALID_ARGUMENT: notifier backing too small for slot 1 (32 B)
@@ -905,7 +1115,7 @@ pub(crate) fn channel_alloc(
     }
     let mut chan_vas_key = fw::rd32(p, 0x1c).unwrap_or(0);
     if tsg_idx.is_none() && chan_vas_key == 0 {
-        let (st, gsp_vas) = ensure_device_vas_kernel_side(g, client, parent)?;
+        let (st, gsp_vas) = ensure_device_vas_kernel_side(g, client, parent, dev_space_id)?;
         if st != 0 {
             return Ok(st);
         }
@@ -1276,7 +1486,7 @@ fn golden_run(
             return fail(g, b"golden: device / subdevice / VA space (status)\0", st);
         }
     }
-    let (st, root) = vas_kernel_side(g, GOLD_CLIENT, GOLD_VAS)?;
+    let (st, root) = vas_kernel_side(g, GOLD_CLIENT, GOLD_VAS, 0)?;
     if st != 0 {
         return fail(g, b"golden: VA space directories (status)\0", st);
     }
@@ -2324,6 +2534,16 @@ pub(crate) fn release_all(g: &mut Ga10xGpu) {
             vas_release(g, i);
         }
     }
+    let unretired_n = g.objs.unretired_vas.len();
+    for i in 0..unretired_n {
+        let r = g.objs.unretired_vas.as_slice()[i].0;
+        if r != 0 {
+            g.objs.unretired_vas.as_mut_slice()[i] = (0, 0);
+            free_space(g, r);
+        }
+    }
+    g.objs.unretired_vas.clear_and_free();
+    g.objs.unretired_vas_oom = false;
     let fecs = g.gr_global_pa[9];
     g.sys.free(fecs, g.gr_global_size[9]);
     g.gr_global_pa[9] = 0;
