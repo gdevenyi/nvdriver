@@ -297,16 +297,26 @@ impl PmState {
         Ok(RuntimeSuspendDecision::Perform)
     }
 
-    /// Mirrors 580.178.04 `rm_transition_dynamic_power(enter=false)` (`0x6ee4ee0`).
-    pub fn runtime_resume(&self) -> RuntimeResumeDecision {
+    /// Begin RTD3 dynamic runtime resume (`nv_pmops_runtime_resume`), preserving
+    /// `PM_FLAG_RUNTIME_SUSPENDED` until `finish_resume()` commits success so a failed
+    /// resume attempt remains retryable instead of stranding the PCI device.
+    pub fn begin_runtime_resume(&self) -> RuntimeResumeDecision {
         let cur = self.flags.load(Ordering::Acquire);
         if cur & PM_FLAG_SUSPENDED != 0 || cur & PM_FLAG_RUNTIME_SUSPENDED == 0 {
             return RuntimeResumeDecision::Noop;
         }
         let restart_runtime = cur & PM_FLAG_RUNTIME_ENGINES_SAVED != 0;
-        self.flags.store(0, Ordering::Release);
-        self.transitions.fetch_add(1, Ordering::AcqRel);
         RuntimeResumeDecision::Perform { restart_runtime }
+    }
+
+    /// Mirrors 580.178.04 `rm_transition_dynamic_power(enter=false)` (`0x6ee4ee0`).
+    #[allow(dead_code)]
+    pub fn runtime_resume(&self) -> RuntimeResumeDecision {
+        let decision = self.begin_runtime_resume();
+        if matches!(decision, RuntimeResumeDecision::Perform { .. }) {
+            self.finish_resume();
+        }
+        decision
     }
 }
 /// Linear private per-device CPU graph. Finish releases the instance only AFTER
@@ -1636,9 +1646,11 @@ pub unsafe extern "C" fn nv_rs_gpu_pm_runtime_suspend(
     }
 }
 
-/// RTD3 dynamic runtime resume (`nv_pmops_runtime_resume`).
-/// Returns `1` when caller must restore D0 and restart runtime engines if
-/// `out_flags & PM_RESUME_FLAG_RESTART_RUNTIME`, `0` for no-op, or `< 0`.
+/// Begin RTD3 dynamic runtime resume (`nv_pmops_runtime_resume`).
+/// Returns `1` when caller must restore D0, restart runtime engines if
+/// `out_flags & PM_RESUME_FLAG_RESTART_RUNTIME`, and call `nv_rs_gpu_pm_resume_finish`
+/// on success; `0` for no-op, or `< 0`. Retaining `PM_FLAG_RUNTIME_SUSPENDED` until
+/// `finish_resume` allows a failed resume attempt to be retried cleanly.
 /// # Safety
 /// `storage` is a live `KernelGpu` owned by the PCI driver.
 #[unsafe(no_mangle)]
@@ -1654,7 +1666,7 @@ pub unsafe extern "C" fn nv_rs_gpu_pm_runtime_resume(
         if state & (REMOVED | CLOSED) != 0 {
             return -19;
         }
-        match (&*ptr::addr_of!((*storage).pm)).runtime_resume() {
+        match (&*ptr::addr_of!((*storage).pm)).begin_runtime_resume() {
             RuntimeResumeDecision::Noop => {
                 if !out_flags.is_null() {
                     ptr::write(out_flags, 0);
@@ -1845,13 +1857,23 @@ mod pm_tests {
             pm.runtime_suspend(1, false),
             Ok(RuntimeSuspendDecision::Perform)
         );
+        // Failed runtime resume leaves PM_FLAG_RUNTIME_SUSPENDED set so a retry still runs.
         assert_eq!(
-            pm.runtime_resume(),
+            pm.begin_runtime_resume(),
             RuntimeResumeDecision::Perform {
                 restart_runtime: false,
             }
         );
+        assert!(pm.is_runtime_suspended());
+        assert_eq!(
+            pm.begin_runtime_resume(),
+            RuntimeResumeDecision::Perform {
+                restart_runtime: false,
+            }
+        );
+        pm.finish_resume();
         assert!(!pm.is_runtime_suspended());
+        assert_eq!(pm.begin_runtime_resume(), RuntimeResumeDecision::Noop);
     }
 
     #[test]
