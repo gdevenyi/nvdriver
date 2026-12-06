@@ -2905,21 +2905,43 @@ fn boot_fermi_pre_gsp(
             fn nv_rs_runtime_park_wait(pci: *mut core::ffi::c_void) -> i32;
             fn nv_rs_runtime_gr_reset_complete(pci: *mut core::ffi::c_void, rc: i32);
             fn nv_rs_runtime_hshub_complete(pci: *mut core::ffi::c_void, rc: i32);
+            fn nv_rs_rmapi_node_lock();
+            fn nv_rs_rmapi_node_unlock();
         }
         unsafe {
-            let _api = ApiGuard::acquire();
-            crate::rmapi_node::activate_fermi_telemetry_runtime(pci, vram_bytes)?;
-            crate::rmapi_node::update_live_telemetry(pci, 0, None, None, None);
+            // Establish Fermi telemetry facts and initial sensor snapshot strictly under
+            // `nv_rs_rmapi_node_lock` while `nv_rs_rm_api_lock` is NOT held (matching
+            // `ga10x::open` / `deactivate_runtime` lock ordering).
+            nv_rs_rmapi_node_lock();
+            let activated = crate::rmapi_node::activate_fermi_telemetry_runtime(pci, vram_bytes);
+            if activated.is_ok() {
+                crate::rmapi_node::update_live_telemetry(pci, 0, None, None, None);
+            }
+            nv_rs_rmapi_node_unlock();
+            activated?;
             nv_rs_bringup_note(pci, NOTE_FERMI_STAGE, 3);
-            loop {
-                match nv_rs_runtime_park_wait(pci) {
-                    0 => break,
-                    1 => nv_rs_runtime_gr_reset_complete(pci, -95),
-                    2 => crate::rmapi_node::update_live_telemetry(pci, 0, None, None, None),
-                    3 => nv_rs_runtime_hshub_complete(pci, -95),
-                    _ => break,
+            {
+                let _api = ApiGuard::acquire();
+                loop {
+                    match nv_rs_runtime_park_wait(pci) {
+                        0 => break,
+                        1 => nv_rs_runtime_gr_reset_complete(pci, -95),
+                        2 => {
+                            // `nv_rs_runtime_park_wait` returns `2` with `nv_rs_rm_api_lock`
+                            // released; acquire `nv_rs_rmapi_node_lock` around each refresh
+                            // to serialize `RMAPI_NODE_PTR` against concurrent RM ioctls.
+                            nv_rs_rmapi_node_lock();
+                            crate::rmapi_node::update_live_telemetry(pci, 0, None, None, None);
+                            nv_rs_rmapi_node_unlock();
+                        }
+                        3 => nv_rs_runtime_hshub_complete(pci, -95),
+                        _ => break,
+                    }
                 }
             }
+            nv_rs_rmapi_node_lock();
+            crate::rmapi_node::deactivate_fermi_telemetry_runtime(pci);
+            nv_rs_rmapi_node_unlock();
             return Ok(());
         }
     }
@@ -2960,6 +2982,10 @@ pub unsafe extern "C" fn nv_rs_gpu_first_open(key: *const gpu_registry::Key) -> 
                 // - Maxwell (GM107-GM206) / Pascal (GP100-GP108) -> pre-GSP legacy_hal bring-up & runtime.
                 // - Volta (GV100) -> existing pre-GSP faithful first-open path (100% unchanged).
                 let boot = lease.boot()?;
+                if lease.is_fermi_telemetry_admitted()? {
+                    let (runtime, level) = resolve_bringup_mode();
+                    return boot_fermi_pre_gsp(&lease, boot.boot0, level, runtime);
+                }
                 let boot_id =
                     nv_rs_core::gpu::chip_arch::BootId::from_pmc_boot(boot.boot0, boot.boot42);
                 if crate::gsp_bringup::is_gsp_rm_arch(&boot_id) {
@@ -2981,10 +3007,6 @@ pub unsafe extern "C" fn nv_rs_gpu_first_open(key: *const gpu_registry::Key) -> 
                 {
                     let (runtime, level) = resolve_bringup_mode();
                     return boot_maxwell_pascal_pre_gsp(&lease, legacy_profile, level, runtime);
-                }
-                if boot_id.arch_family() == Some(nv_rs_core::gpu::chip_arch::ArchFamily::Fermi) {
-                    let (runtime, level) = resolve_bringup_mode();
-                    return boot_fermi_pre_gsp(&lease, boot.boot0, level, runtime);
                 }
                 let (pci_token, _irq) = {
                     let mut guard = lease.lock_register_io()?;

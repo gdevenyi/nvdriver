@@ -1033,7 +1033,10 @@ impl UvmInterfaceRegistry {
         device: u64,
         params: UvmGpuPagingChannelAllocParams,
     ) -> Result<u64, NvStatus> {
-        let _ = self.device_gpu(device)?;
+        let g = *self.device_gpu(device)?;
+        if g.family == ArchFamily::Fermi {
+            return Err(NV_ERR_NOT_SUPPORTED);
+        }
         let handle = self.alloc_handle();
         for slot in self.paging_channels.iter_mut() {
             if slot.is_none() {
@@ -1093,7 +1096,7 @@ impl UvmInterfaceRegistry {
             Err(st) => return st,
         };
         let num_ces = match g.family {
-            ArchFamily::Fermi => 2,
+            ArchFamily::Fermi => 0,
             ArchFamily::Maxwell1 | ArchFamily::Maxwell2 => 3,
             ArchFamily::Pascal => 6,
             ArchFamily::Volta => 9,
@@ -3058,5 +3061,27 @@ mod tests {
             NvStatus::OK
         );
         assert!(ok_pages[1] > ok_pages[0]);
+    }
+
+    #[test]
+    fn fermi_exposes_no_copy_engines_and_rejects_paging_channels() {
+        let mut reg = UvmInterfaceRegistry::new(false, false);
+        let mut desc = UvmGpuDescriptor::tesla_v100_32gb([0xc4; 16]);
+        desc.family = ArchFamily::Fermi;
+        desc.gpu_arch = 0xc0;
+        desc.gpu_implementation = 3;
+        reg.add_probed_gpu(desc).unwrap();
+        let (sess, _) = reg.session_create().unwrap();
+        let dev = reg.device_create(sess, &[0xc4; 16]).unwrap();
+
+        let caps = reg.query_copy_engines_caps(dev).unwrap();
+        assert!(caps
+            .copy_engine_caps
+            .iter()
+            .all(|c| c.flags == 0 && c.ce_pce_mask == 0));
+        assert_eq!(
+            reg.paging_channel_allocate(dev, UvmGpuPagingChannelAllocParams { engine_index: 0 }),
+            Err(NV_ERR_NOT_SUPPORTED)
+        );
     }
 }

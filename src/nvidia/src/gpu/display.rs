@@ -312,6 +312,7 @@ impl DisplayProfile {
             rm_class,
             0x0073
                 | 0xc372
+                | 0x9070
                 | 0x9470
                 | 0x9471
                 | 0x9570

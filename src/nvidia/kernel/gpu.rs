@@ -82,6 +82,7 @@ pub struct KernelGpu {
     device: u16,
     architecture: u32,
     implementation: u32,
+    fermi_telemetry_admitted: bool,
     pci_identity: Option<PciIdentity>,
     // Only the actual operation mutex grants mutable access while leases live.
     // The opaque CPU graph contains no GpuLease back to its own containing GPU.
@@ -431,6 +432,14 @@ impl GpuLease {
             return Err(-19);
         }
         unsafe { Ok((*self.raw.as_ptr()).boot) }
+    }
+    /// True when this device was explicitly admitted via the opt-in supplemental
+    /// legacy Fermi telemetry path during [`KernelGpu::prepare`].
+    pub fn is_fermi_telemetry_admitted(&self) -> Result<bool, i32> {
+        if self.removed() {
+            return Err(-19);
+        }
+        unsafe { Ok((*self.raw.as_ptr()).fermi_telemetry_admitted) }
     }
     /// Returns any retained GP100 HBMPLL baseline still awaiting verified restore.
     pub(crate) fn gp100_hbm_baseline(&self) -> Option<nv_rs_core::gpu::hbm_clock::HbmCoeff> {
@@ -855,55 +864,85 @@ pub(crate) fn allow_legacy_fermi_enabled() -> bool {
     }
 }
 
+/// Admission classification computed in [`KernelGpu::prepare`] so probe and first-open
+/// use one consistent decision: supplemental legacy Fermi products require a Fermi boot
+/// identity and can never fall through to non-Fermi bring-up.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ProbeAdmission {
+    pub architecture: u32,
+    pub implementation: u32,
+    pub fermi_telemetry_admitted: bool,
+}
+
+pub(crate) fn classify_probe_admission(
+    info: ProbeInfo,
+    allow_fermi: bool,
+) -> Result<ProbeAdmission, i32> {
+    if info.vendor != 0x10de {
+        return Err(-19);
+    }
+    let standard_product =
+        hardware::product(info.device, info.subvendor, info.subdevice).is_some();
+    let supplemental_fermi_product = !standard_product
+        && allow_fermi
+        && hardware::fermi_legacy_product(info.device, info.subvendor, info.subdevice).is_some();
+    if !standard_product && !supplemental_fermi_product {
+        return Err(-19);
+    }
+    if info.boot0 == u32::MAX || info.boot42 == u32::MAX {
+        return Err(-19);
+    }
+    let boot_id = nv_rs_core::gpu::chip_arch::BootId::decode(info.boot0, info.boot42);
+    if supplemental_fermi_product {
+        if boot_id.arch_family() != Some(nv_rs_core::gpu::chip_arch::ArchFamily::Fermi) {
+            return Err(-95);
+        }
+        let (architecture, implementation) = if info.boot42 != 0 {
+            ((info.boot42 >> 24) & 63, (info.boot42 >> 20) & 15)
+        } else {
+            (boot_id.boot0_arch >> 4, boot_id.boot0_impl)
+        };
+        return Ok(ProbeAdmission {
+            architecture,
+            implementation,
+            fermi_telemetry_admitted: true,
+        });
+    }
+    let architecture = (info.boot42 >> 24) & 63;
+    let implementation = (info.boot42 >> 20) & 15;
+    let soc = hardware::soc_key(info.boot0);
+    // Tuple admission does not establish a live HAL factory or hardware
+    // state. Never fabricate factory slots/readiness from this match.
+    let tuple_admitted = hardware::CHIPS.iter().any(|t| {
+        if t.soc == 0 {
+            info.boot42 != 0
+                && t.architecture != 0
+                && t.architecture == architecture
+                && t.implementation == implementation
+        } else {
+            t.soc == soc
+        }
+    });
+    if !tuple_admitted {
+        return Err(-95);
+    }
+    Ok(ProbeAdmission {
+        architecture,
+        implementation,
+        fermi_telemetry_admitted: false,
+    })
+}
+
 impl KernelGpu {
     /// # Safety
     /// pci is an owning Linux nv_rs_pci lease for the device described by info.
     /// The caller serializes probe/remove and has not enabled engine DMA/IRQs.
     pub unsafe fn prepare(pci: *mut c_void, info: ProbeInfo) -> Result<Self, i32> {
         unsafe {
-            let allow_fermi = allow_legacy_fermi_enabled();
-            if pci.is_null()
-                || info.vendor != 0x10de
-                || hardware::product_with_legacy(
-                    info.device,
-                    info.subvendor,
-                    info.subdevice,
-                    allow_fermi,
-                )
-                .is_none()
-            {
+            if pci.is_null() {
                 return Err(-19);
             }
-            if info.boot0 == u32::MAX || (info.boot0 & info.boot42 == u32::MAX) {
-                return Err(-19);
-            }
-            let mut architecture = (info.boot42 >> 24) & 63;
-            let mut implementation = (info.boot42 >> 20) & 15;
-            let soc = hardware::soc_key(info.boot0);
-            let boot_id = nv_rs_core::gpu::chip_arch::BootId::decode(info.boot0, info.boot42);
-            let fermi_admitted = allow_fermi
-                && boot_id.arch_family() == Some(nv_rs_core::gpu::chip_arch::ArchFamily::Fermi)
-                && hardware::fermi_legacy_product(info.device, info.subvendor, info.subdevice)
-                    .is_some();
-            // Tuple admission does not establish a live HAL factory or hardware
-            // state. Never fabricate factory slots/readiness from this match.
-            let tuple_admitted = hardware::CHIPS.iter().any(|t| {
-                if t.soc == 0 {
-                    info.boot42 != 0
-                        && t.architecture != 0
-                        && t.architecture == architecture
-                        && t.implementation == implementation
-                } else {
-                    t.soc == soc
-                }
-            });
-            if !tuple_admitted && !fermi_admitted {
-                return Err(-95);
-            }
-            if !tuple_admitted && fermi_admitted {
-                architecture = boot_id.boot0_arch >> 4;
-                implementation = boot_id.boot0_impl;
-            }
+            let admission = classify_probe_admission(info, allow_legacy_fermi_enabled())?;
             // Original PCI probe begins with a conservative 32-bit DMA mask. A
             // verified chip/platform capability must widen it before wider use.
             let dma = LinuxDma::from_owned_pci(pci, 32).map_err(|e| e.0)?;
@@ -921,8 +960,9 @@ impl KernelGpu {
                     boot42: info.boot42,
                 },
                 device: info.device,
-                architecture,
-                implementation,
+                architecture: admission.architecture,
+                implementation: admission.implementation,
+                fermi_telemetry_admitted: admission.fermi_telemetry_admitted,
                 pci_identity: None,
                 software: UnsafeCell::new(None),
                 gp100_hbm_baseline: AtomicU32::new(0),
@@ -1812,5 +1852,56 @@ mod pm_tests {
             assert!(!pm.is_suspended());
             assert_eq!(pm.transitions(), cycle);
         }
+    }
+
+    #[test]
+    fn fermi_probe_admission_enforces_identity_and_rejects_all_ones_boot42() {
+        let gf106_valid = ProbeInfo {
+            vendor: 0x10de,
+            device: 0x0dc4,
+            subvendor: 0x3842,
+            subdevice: 0x1351,
+            boot0: 0x0c32_00a1,
+            boot1: 0,
+            boot42: 0x0c3a_1004,
+        };
+        // Opt-in disabled -> rejected.
+        assert_eq!(classify_probe_admission(gf106_valid, false), Err(-19));
+        // Opt-in enabled with Fermi boot registers -> admitted for Fermi telemetry.
+        assert_eq!(
+            classify_probe_admission(gf106_valid, true),
+            Ok(ProbeAdmission {
+                architecture: 0x0c,
+                implementation: 0x3,
+                fermi_telemetry_admitted: true,
+            })
+        );
+        // Zero boot42 fallback still works for Fermi boot0.
+        let gf106_zero_b42 = ProbeInfo {
+            boot42: 0,
+            ..gf106_valid
+        };
+        assert_eq!(
+            classify_probe_admission(gf106_zero_b42, true),
+            Ok(ProbeAdmission {
+                architecture: 0x0c,
+                implementation: 0x3,
+                fermi_telemetry_admitted: true,
+            })
+        );
+        // All-ones boot42 (bus lost) is rejected consistently with probe.
+        let gf106_all_ones = ProbeInfo {
+            boot42: u32::MAX,
+            ..gf106_valid
+        };
+        assert_eq!(classify_probe_admission(gf106_all_ones, true), Err(-19));
+        // Supplemental Fermi product with conflicting modern boot42 (e.g. GV100) must NOT
+        // fall through to standard non-Fermi tuple admission.
+        let gf106_spoofed_volta = ProbeInfo {
+            boot0: 0x1400_00a1,
+            boot42: 0x1400_00a1,
+            ..gf106_valid
+        };
+        assert_eq!(classify_probe_admission(gf106_spoofed_volta, true), Err(-95));
     }
 }

@@ -1970,17 +1970,19 @@ pub(crate) unsafe fn update_live_telemetry(
                 None
             }
         };
-        if let Some(khz) = read_nafll_khz(0x13_2a58) {
-            f.live_gpc_khz = khz;
-        }
-        if let Some(khz) = read_nafll_khz(0x13_6458) {
-            f.live_xbar_khz = khz;
-        }
-        if let Some(khz) = read_nafll_khz(0x13_6e58) {
-            f.live_sys_khz = khz;
-        }
-        if let Some(khz) = read_nafll_khz(0x13_6658) {
-            f.live_nvd_khz = khz;
+        if !f.is_fermi() {
+            if let Some(khz) = read_nafll_khz(0x13_2a58) {
+                f.live_gpc_khz = khz;
+            }
+            if let Some(khz) = read_nafll_khz(0x13_6458) {
+                f.live_xbar_khz = khz;
+            }
+            if let Some(khz) = read_nafll_khz(0x13_6e58) {
+                f.live_sys_khz = khz;
+            }
+            if let Some(khz) = read_nafll_khz(0x13_6658) {
+                f.live_nvd_khz = khz;
+            }
         }
         if mclk_khz >= 400_000 {
             f.live_mclk_khz = mclk_khz;
@@ -2056,6 +2058,9 @@ pub(crate) unsafe fn update_live_telemetry(
 /// read-only telemetry mode (VRAM size from R390.157 `_nv018827rm` + `_nv015518rm`,
 /// PROM VBIOS version, fuse UUID, and cache flush) without activating unsupported
 /// Maxwell/Pascal/Volta channel execution engines.
+///
+/// # Safety
+/// Caller holds `nv_rs_rmapi_node_lock` (and does NOT hold `nv_rs_rm_api_lock`).
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
 pub(crate) unsafe fn activate_fermi_telemetry_runtime(
@@ -2097,18 +2102,59 @@ pub(crate) unsafe fn activate_fermi_telemetry_runtime(
             if let Some((bver, oem)) = nv_rs_core::rmapi::nvml_ctrl::read_prom_bios_version(&rd) {
                 facts.bios_version = bver;
                 facts.bios_oem_version = oem;
+                facts.bios_version_valid = true;
+            } else {
+                facts.bios_version = 0;
+                facts.bios_oem_version = 0;
+                facts.bios_version_valid = false;
             }
-            // Clear GV100-shaped default clocks/voltage so /sys/class/hwmon only publishes
-            // live Fermi hardware readings (PTHERM 0x20400) rather than synthetic defaults.
+            // Clear all GV100-shaped default clocks/voltage so neither /sys/class/hwmon nor
+            // RMAPI clock queries publish synthetic defaults for unmeasured Fermi domains.
             facts.live_gpc_khz = 0;
+            facts.live_xbar_khz = 0;
+            facts.live_sys_khz = 0;
+            facts.live_nvd_khz = 0;
             facts.live_mclk_khz = 0;
+            facts.live_mclk_observed = false;
             facts.live_volt_uv = 0;
-            facts.gpu_initialized = true;
+            // Keep `gpu_initialized` false: Fermi telemetry mode has no initialized execution
+            // engines, so `0x208001b2` recovery state must stay distinct from telemetry readiness.
+            facts.telemetry_only = true;
         }
         if let Some(instance) = node.gpus.instance_of(gpu_id) {
             node.cache.flush(instance as u8);
         }
         Ok(())
+    }
+}
+
+/// Clears read-only Fermi telemetry availability on runtime teardown.
+///
+/// # Safety
+/// Caller holds `nv_rs_rmapi_node_lock` (and does NOT hold `nv_rs_rm_api_lock`).
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+pub(crate) unsafe fn deactivate_fermi_telemetry_runtime(pci: *mut core::ffi::c_void) {
+    unsafe {
+        unsafe extern "C" {
+            fn nv_rs_pci_gpu_id(pci: *mut core::ffi::c_void) -> u32;
+        }
+        let node_ptr = RMAPI_NODE_PTR;
+        if node_ptr.is_null() || pci.is_null() {
+            return;
+        }
+        let gpu_id = nv_rs_pci_gpu_id(pci);
+        if gpu_id == u32::MAX {
+            return;
+        }
+        let node = &mut *node_ptr;
+        if let Some(facts) = node.gpus.facts_mut(gpu_id) {
+            facts.telemetry_only = false;
+            facts.temp_celsius = 0;
+        }
+        if let Some(instance) = node.gpus.instance_of(gpu_id) {
+            node.cache.flush(instance as u8);
+        }
     }
 }
 

@@ -74,10 +74,13 @@ impl BootId {
     }
 
     /// Resolves the static [`ChipProfile`] for this decoded `BootId`.
+    ///
+    /// Matches [`Self::arch_family`] on the legacy `boot42 == 0` fallback: only
+    /// Fermi `boot0_arch` values (`0xc0`/`0xd0`) fall back to `PMC_BOOT_0`.
     pub fn profile(&self) -> Option<ChipProfile> {
         if let Some(profile) = profile_for(self.boot42_arch(), self.implementation) {
             Some(profile)
-        } else if self.architecture == 0 {
+        } else if self.architecture == 0 && matches!(self.boot0_arch, 0xc0 | 0xd0) {
             profile_for(self.boot0_arch >> 4, self.boot0_impl)
         } else {
             None
@@ -627,5 +630,16 @@ mod tests {
         assert_eq!(zero_b42.profile(), Some(prof));
         let gf119 = BootId::decode(0x0d90_00a1, 0x0d9a_1000);
         assert_eq!(gf119.arch_family(), Some(ArchFamily::Fermi));
+
+        // Legacy boot42 == 0 fallback must stay restricted to Fermi (0xc0/0xd0):
+        // modern boot0 architectures with boot42 == 0 return None from BOTH methods.
+        let modern_zero_b42 = BootId::decode(0x1400_00a1, 0);
+        assert_eq!(modern_zero_b42.arch_family(), None);
+        assert_eq!(modern_zero_b42.profile(), None);
+
+        // All-ones boot42 (bus lost) must return None from BOTH methods even for Fermi boot0.
+        let all_ones_b42 = BootId::decode(0x0c32_00a1, u32::MAX);
+        assert_eq!(all_ones_b42.arch_family(), None);
+        assert_eq!(all_ones_b42.profile(), None);
     }
 }

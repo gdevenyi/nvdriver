@@ -9064,3 +9064,105 @@ fn fb_info_v2_uses_attached_fb_geometry_and_vpstate_mclk_ignores_idle_p8_drop() 
     }
     assert_eq!(query_vp(&mut node, 0x0001_0000), (1_607_000, 1_107_000));
 }
+
+#[test]
+fn fermi_telemetry_rmapi_reports_absent_vbios_unmeasured_clocks_zero_nvlink_and_uninitialized_state(
+) {
+    let mut node = Box::new(Node::new());
+    let mut g = v100(0);
+    g.card.pci_info.device_id = 0x0dc4;
+    let mut facts = GpuFacts::new(0x0c32_00a1, 0x0dc4_10de, 0, 0xa1);
+    facts.vram_total_bytes = 1u64 << 30;
+    facts.bios_version = 0;
+    facts.bios_oem_version = 0;
+    facts.bios_version_valid = false;
+    facts.live_gpc_khz = 0;
+    facts.live_xbar_khz = 0;
+    facts.live_sys_khz = 0;
+    facts.live_nvd_khz = 0;
+    facts.live_mclk_khz = 0;
+    facts.live_volt_uv = 0;
+    facts.telemetry_only = true;
+    facts.gpu_initialized = false;
+    g.facts = Some(facts);
+    let gpu_id = g.card.gpu_id;
+    node.gpus.add(g).unwrap();
+    node.gpu_open(0).unwrap();
+
+    let who = caller(0, true, 1);
+    let client = root(&mut node, &who);
+    let block = device_block(client);
+    let (st, device) = alloc(&mut node, &who, client, CLASS_DEVICE, &block);
+    assert_eq!(st, 0);
+    let (st, subdevice) = alloc(&mut node, &who, device, CLASS_SUBDEVICE, &[0; 4]);
+    assert_eq!(st, 0);
+
+    let run_ctrl = |node: &mut Node, cmd: u32, params: &mut Vec<u8>| -> u32 {
+        let mut req = [0u8; 32];
+        req[0..4].copy_from_slice(&client.to_le_bytes());
+        req[4..8].copy_from_slice(&subdevice.to_le_bytes());
+        req[8..12].copy_from_slice(&cmd.to_le_bytes());
+        req[16..24].copy_from_slice(&0x2000u64.to_le_bytes());
+        req[24..28].copy_from_slice(&(params.len() as u32).to_le_bytes());
+        let call = Call {
+            caller: who,
+            escape: escape::RM_CONTROL,
+            control_node: true,
+        };
+        let (rc, top) = escape_call(node, &call, &req, params);
+        assert_eq!(rc, 0);
+        u32::from_le_bytes(top[28..32].try_into().unwrap())
+    };
+
+    // 1. Failed PROM VBIOS read returns NOT_SUPPORTED instead of GV100 default 88.00.43.00.03.
+    let mut bios_params = std::vec![0u8; 16];
+    bios_params[0..4].copy_from_slice(&1u32.to_le_bytes());
+    bios_params[8..16].copy_from_slice(&0x3000u64.to_le_bytes());
+    assert_eq!(
+        run_ctrl(&mut node, CMD_BIOS_INFO, &mut bios_params),
+        status::NOT_SUPPORTED.0
+    );
+
+    // 2. Unmeasured Fermi clock domains return NOT_SUPPORTED (single and multi-domain).
+    for dom in [
+        0x0000_0001u32, // GPCCLK
+        0x0000_0002,    // XBARCLK
+        0x0000_0004,    // SYSCLK
+        0x0000_0010,    // MCLK
+        0x0010_0000,    // NVDCLK (VIDEO)
+        0x0000_0020,    // HOSTCLK
+    ] {
+        let mut clk = std::vec![0u8; 1544];
+        clk[4..8].copy_from_slice(&1u32.to_le_bytes());
+        clk[12..16].copy_from_slice(&dom.to_le_bytes());
+        assert_eq!(
+            run_ctrl(&mut node, CMD_CLK_GET_INFO_V2, &mut clk),
+            status::NOT_SUPPORTED.0
+        );
+    }
+    let mut multi_clk = std::vec![0u8; 1544];
+    multi_clk[4..8].copy_from_slice(&2u32.to_le_bytes());
+    multi_clk[12..16].copy_from_slice(&0x0000_0001u32.to_le_bytes());
+    multi_clk[60..64].copy_from_slice(&0x0010_0000u32.to_le_bytes());
+    assert_eq!(
+        run_ctrl(&mut node, CMD_CLK_GET_INFO_V2, &mut multi_clk),
+        status::NOT_SUPPORTED.0
+    );
+
+    // 3. NVLink caps reports zero discovered/enabled links (not Volta's 6-link fallback).
+    let mut nvlink = std::vec![0xffu8; crate::gpu::nvlink::CAPS_PARAMS_BYTES];
+    assert_eq!(
+        run_ctrl(&mut node, CMD_NVLINK_CAPS, &mut nvlink),
+        status::OK.0
+    );
+    assert_eq!(u32::from_le_bytes(nvlink[8..12].try_into().unwrap()), 0);
+    assert_eq!(u32::from_le_bytes(nvlink[12..16].try_into().unwrap()), 0);
+
+    // 4. Recovery query stays GPU_IS_LOST (0xf) while telemetry_only is true and engines are not live.
+    let mut state_p = std::vec![0u8; 4];
+    assert_eq!(
+        run_ctrl(&mut node, CMD_GPU_QUERY_STATE_01B2, &mut state_p),
+        0xf
+    );
+    assert!(node.gpus.facts_mut(gpu_id).unwrap().telemetry_only);
+}

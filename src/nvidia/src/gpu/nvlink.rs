@@ -174,7 +174,9 @@ pub fn encode_status(enabled_mask: u64, out: &mut [u8]) -> NvStatus {
 pub const fn pre_gsp_kernel_nvlink_present(architecture: u32, implementation: u32) -> Option<bool> {
     match (architecture, implementation) {
         (0x130, 0) | (0x140, 0) => Some(true),
-        (0x110, 7 | 8) | (0x120, 0 | 4 | 6) | (0x130, 2 | 4 | 6 | 7 | 8) => Some(false),
+        (0xc0 | 0xd0, _) | (0x110, 7 | 8) | (0x120, 0 | 4 | 6) | (0x130, 2 | 4 | 6 | 7 | 8) => {
+            Some(false)
+        }
         _ => None,
     }
 }
@@ -825,5 +827,14 @@ mod tests {
             rt.alloc_sharp_group(u64::MAX - 0x100, 0x1000, 1, 1),
             Err(NvStatus(0x1f))
         );
+    }
+
+    #[test]
+    fn fermi_has_no_kernel_nvlink_child() {
+        assert_eq!(pre_gsp_kernel_nvlink_present(0xc0, 3), Some(false));
+        assert_eq!(pre_gsp_kernel_nvlink_present(0xd0, 9), Some(false));
+        // GV100 / GP100 keep KernelNvlink present.
+        assert_eq!(pre_gsp_kernel_nvlink_present(0x140, 0), Some(true));
+        assert_eq!(pre_gsp_kernel_nvlink_present(0x130, 0), Some(true));
     }
 }

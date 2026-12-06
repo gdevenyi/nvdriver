@@ -2667,11 +2667,17 @@ pub struct GpuFacts {
     pub temp_celsius: i32,
     /// `gpu+0x915` (GPU initialized / attached on hardware, used by `0x208001b2` `_nv057839rm`).
     pub gpu_initialized: bool,
+    /// Read-only telemetry availability (e.g. opt-in legacy Fermi bring-up) kept separate from
+    /// `gpu_initialized` so recovery queries (`0x208001b2`) do not misreport uninitialized engines.
+    pub telemetry_only: bool,
     /// Hardware SHA-1 GPU UUID computed from `0x2125c..0x21274` + `0x0` + `0xa00` (`_nv048788rm`).
     pub uuid: [u8; 16],
     /// Live VBIOS revision from PROM BIT `'B'` (`BIOSDATA`) token (e.g. `0x8800_8000` + `0x01`).
     pub bios_version: u32,
     pub bios_oem_version: u8,
+    /// True when `bios_version`/`bios_oem_version` holds a valid VBIOS version (`CMD_BIOS_INFO`
+    /// returns `NV_ERR_NOT_SUPPORTED` when `false`, e.g. after a failed PROM read on Fermi).
+    pub bios_version_valid: bool,
     /// Per-board P0 / Boost clock ratings parsed from PROM VBIOS (`BIT 'C'` + `BIT 'P'`).
     pub vbios_clocks: Option<crate::rmapi::nvml_ctrl::VbiosP0Clocks>,
     /// The VBIOS ECC gate (OBJVBIOS+0x2c2 / +0x53c bit 0 in 580.178.04): `Some(bit)` from
@@ -2935,9 +2941,11 @@ impl GpuFacts {
             // never report a synthetic healthy temperature to chassis fan daemons).
             temp_celsius: 0,
             gpu_initialized: false,
+            telemetry_only: false,
             uuid: [0; 16],
             bios_version: 0x8800_4300,
             bios_oem_version: 0x03,
+            bios_version_valid: true,
             vbios_clocks: None,
             vbios_ecc_capable: None,
             live_gpc_khz: base_gpc_khz,
@@ -7650,12 +7658,18 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             }
             CMD_BUS_INFO => bus_info_v1(entry.gpu_id, params, self.nested),
             CMD_BUS_INFO_V2 => bus_info_v2(entry.gpu_id, params),
-            CMD_BIOS_INFO => crate::rmapi::nvml_ctrl::bios_info_v1_with_version(
-                gpu.bios_version,
-                gpu.bios_oem_version,
-                params,
-                self.nested,
-            ),
+            CMD_BIOS_INFO => {
+                if !gpu.bios_version_valid {
+                    status::NOT_SUPPORTED
+                } else {
+                    crate::rmapi::nvml_ctrl::bios_info_v1_with_version(
+                        gpu.bios_version,
+                        gpu.bios_oem_version,
+                        params,
+                        self.nested,
+                    )
+                }
+            }
             CMD_GPU_QUERY_ECC_CONFIGURATION => {
                 crate::rmapi::nvml_ctrl::gpu_query_ecc_configuration(gpu.ecc_enabled, params)
             }
@@ -8059,6 +8073,26 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 }
                 if count == 1 && get(params, 12) == 0x0000_0010 && gpu.live_mclk_khz == 0 {
                     return status::NOT_SUPPORTED;
+                }
+                if gpu.is_fermi() || gpu.telemetry_only {
+                    // Never report seeded or zero frequencies as successful readings on
+                    // Fermi / telemetry-only GPUs: require a live non-zero measurement for
+                    // every requested domain.
+                    for i in 0..count {
+                        let base = 8 + i * 48;
+                        let dom = get(params, base + 4);
+                        let measured = match dom {
+                            0x0000_0001 => gpu.live_gpc_khz,
+                            0x0000_0002 => gpu.live_xbar_khz,
+                            0x0000_0004 => gpu.live_sys_khz,
+                            0x0000_0010 => gpu.live_mclk_khz,
+                            0x0010_0000 => gpu.live_nvd_khz,
+                            _ => 0,
+                        };
+                        if measured == 0 {
+                            return status::NOT_SUPPORTED;
+                        }
+                    }
                 }
                 for i in 0..count {
                     let base = 8 + i * 48;

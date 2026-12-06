@@ -104,14 +104,14 @@ impl DispChannelClass {
     /// with exact parity to `_nv040104rm` in `nv-kernel.o_binary` (580.178.04).
     pub const fn from_rm_class(rm_class: u32) -> Result<Self, u32> {
         match rm_class {
-            0x917a | 0xc37a | 0xc57a | 0xc67a | 0xc97a | 0xca7a | 0xcb7a | 0xcc7a => {
+            0x907a | 0x917a | 0xc37a | 0xc57a | 0xc67a | 0xc97a | 0xca7a | 0xcb7a | 0xcc7a => {
                 Ok(Self::CursorImm)
             }
-            0x917b => Ok(Self::OverlayImm),
-            0x927c => Ok(Self::Base),
-            0x947d | 0x957d | 0x977d | 0x987d | 0xc37d | 0xc57d | 0xc67d | 0xc77d | 0xc97d
-            | 0xca7d | 0xcb7d | 0xcc7d => Ok(Self::Core),
-            0x917e => Ok(Self::Overlay),
+            0x907b | 0x917b => Ok(Self::OverlayImm),
+            0x907c | 0x927c => Ok(Self::Base),
+            0x907d | 0x947d | 0x957d | 0x977d | 0x987d | 0xc37d | 0xc57d | 0xc67d | 0xc77d
+            | 0xc97d | 0xca7d | 0xcb7d | 0xcc7d => Ok(Self::Core),
+            0x907e | 0x917e => Ok(Self::Overlay),
             0xc37b | 0xc57b | 0xc67b | 0xc97b | 0xca7b | 0xcb7b | 0xcc7b => Ok(Self::WindowImm),
             0xc37e | 0xc57e | 0xc67e | 0xc97e | 0xca7e | 0xcb7e | 0xcc7e => Ok(Self::Window),
             0xc77f => Ok(Self::Any),
@@ -2792,5 +2792,44 @@ mod tests {
         assert_eq!(disp.export_dmabuf(meta), Err(NV_ERR_INVALID_STATE));
         assert!(disp.release_dmabuf(42));
         assert_eq!(disp.export_dmabuf(meta), Ok(0));
+    }
+
+    #[test]
+    fn fermi_display_profile_classes_recognize_and_allocate_nonzero_areas() {
+        let prof = crate::gpu::display::DisplayProfile::for_family(ArchFamily::Fermi);
+        assert!(crate::gpu::display::DisplayProfile::is_display_rm_class(
+            prof.disp_class
+        ));
+        let channel_classes = [
+            (prof.core_channel_class, DispChannelClass::Core, 0u32),
+            (prof.window_channel_class, DispChannelClass::Base, 1u32),
+            (prof.overlay_channel_class, DispChannelClass::Overlay, 5u32),
+            (
+                prof.window_imm_channel_class,
+                DispChannelClass::OverlayImm,
+                0x0du32,
+            ),
+            (
+                prof.cursor_channel_class,
+                DispChannelClass::CursorImm,
+                0x11u32,
+            ),
+        ];
+        let mut disp = DisplayEngineState::new_headless();
+        disp.family = ArchFamily::Fermi;
+        for (idx, &(rm_cls, expected_cls, expected_ch)) in channel_classes.iter().enumerate() {
+            assert!(crate::gpu::display::DisplayProfile::is_display_rm_class(
+                rm_cls
+            ));
+            assert_eq!(DispChannelClass::from_rm_class(rm_cls), Ok(expected_cls));
+            let slot = disp
+                .alloc_object(0x8000 + idx as u32, rm_cls, 0, 0)
+                .expect("Fermi display channel alloc");
+            assert_eq!(slot.channel_num, expected_ch);
+            assert!(
+                slot.user_area_size > 0,
+                "Fermi class 0x{rm_cls:x} must allocate a nonzero user area"
+            );
+        }
     }
 }
