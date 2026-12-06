@@ -1,11 +1,14 @@
 // SPDX-License-Identifier: MIT
 /* Opt-in ownership path. A bound PCI device is not a CUDA-ready GPU. */
 #include <linux/pci.h>
+#include <linux/atomic.h>
 #include <linux/delay.h>
 #include <linux/pm.h>
 #include <linux/module.h>
+#include <linux/moduleparam.h>
 #include <linux/mutex.h>
 #include <linux/slab.h>
+#include <linux/spinlock.h>
 #include <linux/string.h>
 #include "pci_adapter.h"
 #include "pci_driver.h"
@@ -31,6 +34,290 @@ extern bool nv_rs_uvm_bridge_gpu_uuid_by_id(u32 gpu_id, u8 *uuid_out);
 extern bool nv_rs_rmapi_mark_gpu_quiesced(u32 gpu_id);
 extern void nv_rs_uvm_notify_gpu_remove_uuid(const u8 *uuid);
 extern void nv_rs_uvm_release_retained_backing_uuid(const u8 *uuid);
+extern bool nv_rs_uvm_has_retained_backing_uuid(const u8 *uuid);
+extern bool nv_rs_uvm_has_unscoped_retained_backing(void);
+
+static struct pci_driver nv_rs_driver;
+static bool nv_rs_driver_registered;
+
+/* Kernel-enforced open-admission drain gate & retained-pin accounting so
+ * uninstall can prove zero open clients/holders exist without TOCTOU races. */
+static atomic_t nv_rs_draining = ATOMIC_INIT(0);
+static DEFINE_SPINLOCK(nv_rs_retained_pin_lock);
+static int nv_rs_retained_pin_count;
+
+#define NV_RS_MAX_PENDING_UVM_PCI 32
+struct nv_rs_pending_uvm_pci_entry {
+    bool used;
+    struct pci_dev *pdev;
+    u32 gpu_id;
+    u8 uuid[16];
+};
+static DEFINE_MUTEX(nv_rs_pending_uvm_lock);
+static struct nv_rs_pending_uvm_pci_entry nv_rs_pending_uvm_pci[NV_RS_MAX_PENDING_UVM_PCI];
+
+bool nv_rs_module_is_draining(void)
+{
+    smp_mb();
+    return atomic_read(&nv_rs_draining) != 0;
+}
+
+void nv_rs_retained_pin_get(void)
+{
+    unsigned long flags;
+
+    spin_lock_irqsave(&nv_rs_retained_pin_lock, flags);
+    __module_get(THIS_MODULE);
+    nv_rs_retained_pin_count++;
+    spin_unlock_irqrestore(&nv_rs_retained_pin_lock, flags);
+}
+
+void nv_rs_retained_pin_put(void)
+{
+    unsigned long flags;
+
+    spin_lock_irqsave(&nv_rs_retained_pin_lock, flags);
+    if (!WARN_ON_ONCE(nv_rs_retained_pin_count <= 0))
+        nv_rs_retained_pin_count--;
+    module_put(THIS_MODULE);
+    spin_unlock_irqrestore(&nv_rs_retained_pin_lock, flags);
+}
+
+static void nv_rs_pci_record_pending_uvm(struct pci_dev *pdev, u32 gpu_id, const u8 *uuid)
+{
+    int i, free_idx = -1;
+
+    if (!pdev || !uuid)
+        return;
+    mutex_lock(&nv_rs_pending_uvm_lock);
+    for (i = 0; i < NV_RS_MAX_PENDING_UVM_PCI; i++) {
+        if (nv_rs_pending_uvm_pci[i].used && nv_rs_pending_uvm_pci[i].pdev == pdev) {
+            nv_rs_pending_uvm_pci[i].gpu_id = gpu_id;
+            memcpy(nv_rs_pending_uvm_pci[i].uuid, uuid, 16);
+            mutex_unlock(&nv_rs_pending_uvm_lock);
+            return;
+        }
+        if (!nv_rs_pending_uvm_pci[i].used && free_idx < 0)
+            free_idx = i;
+    }
+    if (free_idx >= 0) {
+        nv_rs_pending_uvm_pci[free_idx].used = true;
+        nv_rs_pending_uvm_pci[free_idx].pdev = pci_dev_get(pdev);
+        nv_rs_pending_uvm_pci[free_idx].gpu_id = gpu_id;
+        memcpy(nv_rs_pending_uvm_pci[free_idx].uuid, uuid, 16);
+    }
+    mutex_unlock(&nv_rs_pending_uvm_lock);
+}
+
+void nv_rs_pci_clear_pending_uvm_uuid(const u8 *uuid)
+{
+    int i;
+
+    if (!uuid)
+        return;
+    for (i = 0; i < NV_RS_MAX_PENDING_UVM_PCI; i++) {
+        struct pci_dev *put_dev = NULL;
+
+        mutex_lock(&nv_rs_pending_uvm_lock);
+        if (nv_rs_pending_uvm_pci[i].used &&
+            memcmp(nv_rs_pending_uvm_pci[i].uuid, uuid, 16) == 0) {
+            put_dev = nv_rs_pending_uvm_pci[i].pdev;
+            memset(&nv_rs_pending_uvm_pci[i], 0, sizeof(nv_rs_pending_uvm_pci[i]));
+        }
+        mutex_unlock(&nv_rs_pending_uvm_lock);
+        if (put_dev)
+            pci_dev_put(put_dev);
+    }
+}
+
+static void nv_rs_pci_clear_all_pending_uvm(void)
+{
+    int i;
+
+    for (i = 0; i < NV_RS_MAX_PENDING_UVM_PCI; i++) {
+        struct pci_dev *put_dev = NULL;
+
+        mutex_lock(&nv_rs_pending_uvm_lock);
+        if (nv_rs_pending_uvm_pci[i].used) {
+            put_dev = nv_rs_pending_uvm_pci[i].pdev;
+            memset(&nv_rs_pending_uvm_pci[i], 0, sizeof(nv_rs_pending_uvm_pci[i]));
+        }
+        mutex_unlock(&nv_rs_pending_uvm_lock);
+        if (put_dev)
+            pci_dev_put(put_dev);
+    }
+}
+
+static int nv_rs_pci_recover_pending_uvm(struct pci_dev *pdev)
+{
+    int i;
+    bool found = false;
+    u32 gpu_id = U32_MAX;
+    u8 uuid[16];
+
+    mutex_lock(&nv_rs_pending_uvm_lock);
+    for (i = 0; i < NV_RS_MAX_PENDING_UVM_PCI; i++) {
+        if (nv_rs_pending_uvm_pci[i].used && nv_rs_pending_uvm_pci[i].pdev == pdev) {
+            found = true;
+            gpu_id = nv_rs_pending_uvm_pci[i].gpu_id;
+            memcpy(uuid, nv_rs_pending_uvm_pci[i].uuid, sizeof(uuid));
+            break;
+        }
+    }
+    mutex_unlock(&nv_rs_pending_uvm_lock);
+    if (!found)
+        return 0;
+    if (nv_rs_pci_quiesce_dma_pdev_locked(pdev) != 0)
+        return -EAGAIN;
+    if (!nv_rs_rmapi_mark_gpu_quiesced(gpu_id))
+        return -EAGAIN;
+    nv_rs_uvm_release_retained_backing_uuid(uuid);
+    nv_rs_pci_clear_pending_uvm_uuid(uuid);
+    return 0;
+}
+
+static void nv_rs_pci_retry_pending_uvm_drain(void)
+{
+    int i;
+
+    for (i = 0; i < NV_RS_MAX_PENDING_UVM_PCI; i++) {
+        struct pci_dev *pdev = NULL;
+        u32 gpu_id = U32_MAX;
+        u8 uuid[16];
+
+        mutex_lock(&nv_rs_pending_uvm_lock);
+        if (nv_rs_pending_uvm_pci[i].used && nv_rs_pending_uvm_pci[i].pdev) {
+            pdev = pci_dev_get(nv_rs_pending_uvm_pci[i].pdev);
+            gpu_id = nv_rs_pending_uvm_pci[i].gpu_id;
+            memcpy(uuid, nv_rs_pending_uvm_pci[i].uuid, sizeof(uuid));
+        }
+        mutex_unlock(&nv_rs_pending_uvm_lock);
+        if (!pdev)
+            continue;
+        if (nv_rs_pci_try_drain_unbound_pdev(pdev) == 0 &&
+            nv_rs_rmapi_mark_gpu_quiesced(gpu_id)) {
+            nv_rs_uvm_release_retained_backing_uuid(uuid);
+            nv_rs_pci_clear_pending_uvm_uuid(uuid);
+        }
+        pci_dev_put(pdev);
+    }
+}
+
+static int nv_rs_draining_set(const char *val, const struct kernel_param *kp)
+{
+    bool v = false;
+    int rc = kstrtobool(val, &v);
+
+    (void)kp;
+    if (rc)
+        return rc;
+    atomic_set(&nv_rs_draining, v ? 1 : 0);
+    smp_mb();
+    return 0;
+}
+
+static int nv_rs_draining_get(char *buf, const struct kernel_param *kp)
+{
+    (void)kp;
+    return scnprintf(buf, PAGE_SIZE, "%d\n", atomic_read(&nv_rs_draining) ? 1 : 0);
+}
+
+static const struct kernel_param_ops nv_rs_draining_ops = {
+    .set = nv_rs_draining_set,
+    .get = nv_rs_draining_get,
+};
+module_param_cb(draining, &nv_rs_draining_ops, NULL, 0644);
+MODULE_PARM_DESC(draining, "When 1, reject new device opens with -EBUSY while draining retained pins for unload");
+
+static int nv_rs_retained_only_get(char *buf, const struct kernel_param *kp)
+{
+    unsigned long flags;
+    int pins, refs;
+
+    (void)kp;
+    if (!nv_rs_module_is_draining())
+        return scnprintf(buf, PAGE_SIZE, "0\n");
+    spin_lock_irqsave(&nv_rs_retained_pin_lock, flags);
+    pins = nv_rs_retained_pin_count;
+    refs = module_refcount(THIS_MODULE);
+    spin_unlock_irqrestore(&nv_rs_retained_pin_lock, flags);
+    return scnprintf(buf, PAGE_SIZE, "%d\n", (pins > 0 && refs == pins) ? 1 : 0);
+}
+
+static const struct kernel_param_ops nv_rs_retained_only_ops = {
+    .get = nv_rs_retained_only_get,
+};
+module_param_cb(retained_only, &nv_rs_retained_only_ops, NULL, 0444);
+MODULE_PARM_DESC(retained_only, "1 iff draining=1, retained pins > 0, and every module refcount is accounted for by internal retained pins");
+
+struct nv_rs_retained_bdf_ctx {
+    char *buf;
+    int pos;
+    bool unscoped;
+};
+
+static int nv_rs_retained_bdf_cb(struct device *dev, void *data)
+{
+    struct nv_rs_retained_bdf_ctx *ctx = data;
+    struct pci_dev *pdev = to_pci_dev(dev);
+    u32 gpu_id;
+    u8 uuid[16];
+    bool match = ctx->unscoped || nv_rs_pci_has_retained_devinit(pdev);
+
+    if (!match) {
+        gpu_id = (((u32)pci_domain_nr(pdev->bus) & 0xffffu) << 16) |
+                 ((u32)pdev->bus->number << 8) |
+                 (u32)PCI_SLOT(pdev->devfn);
+        if (nv_rs_uvm_bridge_gpu_uuid_by_id(gpu_id, uuid) &&
+            nv_rs_uvm_has_retained_backing_uuid(uuid))
+            match = true;
+    }
+    if (match && ctx->pos < (int)PAGE_SIZE - 1)
+        ctx->pos += scnprintf(ctx->buf + ctx->pos, PAGE_SIZE - (size_t)ctx->pos,
+                              "%s\n", pci_name(pdev));
+    return 0;
+}
+
+static int nv_rs_retained_bdfs_get(char *buf, const struct kernel_param *kp)
+{
+    struct nv_rs_retained_bdf_ctx ctx = {
+        .buf = buf,
+        .pos = 0,
+        .unscoped = nv_rs_uvm_has_unscoped_retained_backing(),
+    };
+
+    (void)kp;
+    if (READ_ONCE(nv_rs_driver_registered))
+        (void)driver_for_each_device(&nv_rs_driver.driver, NULL, &ctx, nv_rs_retained_bdf_cb);
+    if (ctx.pos == 0)
+        buf[0] = '\0';
+    return ctx.pos;
+}
+
+static const struct kernel_param_ops nv_rs_retained_bdfs_ops = {
+    .get = nv_rs_retained_bdfs_get,
+};
+module_param_cb(retained_bdfs, &nv_rs_retained_bdfs_ops, NULL, 0444);
+MODULE_PARM_DESC(retained_bdfs, "Newline-separated PCI BDFs currently bound to nvidia_rs that hold retained devinit/UVM DMA pins");
+
+static int nv_rs_retry_retained_drain_set(const char *val, const struct kernel_param *kp)
+{
+    bool v = false;
+    int rc = kstrtobool(val, &v);
+
+    (void)kp;
+    if (rc)
+        return rc;
+    if (v)
+        nv_rs_pci_retry_pending_uvm_drain();
+    return 0;
+}
+
+static const struct kernel_param_ops nv_rs_retry_retained_drain_ops = {
+    .set = nv_rs_retry_retained_drain_set,
+};
+module_param_cb(retry_retained_drain, &nv_rs_retry_retained_drain_ops, NULL, 0200);
+MODULE_PARM_DESC(retry_retained_drain, "Write 1 to retry PCI DMA drain on previously unbound GPUs with retained UVM backing");
 #endif
 
 #define NV_RS_PM_ACTION_HIBERNATE 0u
@@ -94,6 +381,10 @@ static int nv_rs_probe(struct pci_dev *pdev, const struct pci_device_id *id)
                  pdev->subsystem_vendor, pdev->subsystem_device);
         return -ENODEV;
     }
+#ifndef NV_RS_PCI_TEST_EDU
+    error = nv_rs_pci_recover_pending_uvm(pdev);
+    if (error) return error;
+#endif
     error = nv_rs_pci_open(pdev, &lease);
     if (error) return error;
     error = nv_rs_pci_read32(lease, 0, &info.boot0);
@@ -170,6 +461,8 @@ static void nv_rs_remove(struct pci_dev *pdev)
     pci_dma_safe = nv_rs_gpu_owner_remove_quiesce(owner, has_uuid);
     if (pci_dma_safe && has_uuid && nv_rs_rmapi_mark_gpu_quiesced(gpu_id))
         nv_rs_uvm_release_retained_backing_uuid(gpu_uuid);
+    else if (has_uuid)
+        nv_rs_pci_record_pending_uvm(pdev, gpu_id, gpu_uuid);
 #else
     nv_rs_gpu_owner_remove(owner);
 #endif
@@ -491,8 +784,14 @@ int nv_rs_pci_driver_register(void)
         nv_rs_gpu_owner_queue_destroy();
         return error;
     }
+#ifndef NV_RS_PCI_TEST_EDU
+    WRITE_ONCE(nv_rs_driver_registered, true);
+#endif
     error = nv_rs_platform_driver_register();
     if (error) {
+#ifndef NV_RS_PCI_TEST_EDU
+        WRITE_ONCE(nv_rs_driver_registered, false);
+#endif
         pci_unregister_driver(&nv_rs_driver);
         nv_rs_gpu_owner_queue_destroy();
     }
@@ -501,8 +800,14 @@ int nv_rs_pci_driver_register(void)
 void nv_rs_pci_driver_unregister(void)
 {
     nv_rs_platform_driver_unregister();
+#ifndef NV_RS_PCI_TEST_EDU
+    WRITE_ONCE(nv_rs_driver_registered, false);
+#endif
     pci_unregister_driver(&nv_rs_driver);
     /* External GPU leases pin the module. Base-only removal may queue cleanup
      * during exit; the owner queue waits for every pending timer/worker owner. */
     nv_rs_gpu_owner_queue_destroy();
+#ifndef NV_RS_PCI_TEST_EDU
+    nv_rs_pci_clear_all_pending_uvm();
+#endif
 }

@@ -240,6 +240,28 @@ pub unsafe extern "C" fn nv_rs_uvm_bridge_purge_quiesced_channels(uuid: *const [
     }
 }
 
+/// Returns `true` if `channel` is still retained in the UVM registry (live or `teardown_failed`),
+/// so the C bridge knows per-channel whether host USERD/GPFIFO backing must be quarantined.
+#[unsafe(no_mangle)]
+#[inline(never)]
+pub unsafe extern "C" fn nv_rs_uvm_bridge_channel_is_retained(channel: u64) -> bool {
+    unsafe {
+        let _guard = LockGuard::acquire();
+        iface_mut().channel_exists(channel)
+    }
+}
+
+/// Returns `true` if `channel` is still live (not `teardown_failed`) under `tsg`, allowing
+/// `bridge_chan_commit` to reject publishing a channel whose TSG raced with destruction.
+#[unsafe(no_mangle)]
+#[inline(never)]
+pub unsafe extern "C" fn nv_rs_uvm_bridge_channel_is_live(channel: u64, tsg: u64) -> bool {
+    unsafe {
+        let _guard = LockGuard::acquire();
+        iface_mut().channel_is_live(channel, tsg)
+    }
+}
+
 #[unsafe(no_mangle)]
 #[inline(never)]
 pub unsafe extern "C" fn nv_rs_uvm_bridge_pop_reclaimed_vas() -> u64 {

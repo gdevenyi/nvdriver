@@ -21,6 +21,9 @@
 #include <linux/version.h>
 #include <linux/firmware.h>
 #include "pci_adapter.h"
+#ifndef NV_RS_PCI_TEST_EDU
+#include "pci_driver.h"
+#endif
 #include "gpu_owner.h"
 struct nv_rs_gpu_owner {
     struct nv_rs_pci *pci;
@@ -1168,6 +1171,10 @@ static int open_gpu(struct inode *inode, struct file *file)
     struct miscdevice *device = file->private_data;
     struct nv_rs_gpu_owner *owner;
 
+#ifndef NV_RS_PCI_TEST_EDU
+    if (nv_rs_module_is_draining())
+        return -EBUSY;
+#endif
     if (!device)
         return -ENODEV;
     owner = container_of(device, struct nv_rs_gpu_owner, open_device);

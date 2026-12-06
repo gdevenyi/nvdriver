@@ -64,6 +64,8 @@ static int nv_rs_open(struct inode *inode, struct file *file)
 {
     struct nv_rs_file *context;
     int result;
+    if (nv_rs_module_is_draining())
+        return -EBUSY;
     context = kzalloc(sizeof(*context), GFP_KERNEL);
     if (!context)
         return -ENOMEM;

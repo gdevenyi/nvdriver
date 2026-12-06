@@ -45,30 +45,40 @@ if [ "$UNLOAD" = "1" ]; then
   module_list=$(lsmod)
   if grep -q "^nvidia_rs " <<<"$module_list"; then
     if ! sudo rmmod nvidia_rs 2>/dev/null; then
-      # Only unbind PCI devices to drain retained devinit/UVM pins when no
-      # dependent module, kernel holder, or open /dev/nvidia* client remains
-      # attached (never tearing down BAR0 under nvidia_rs_uvm_bridge or
-      # interrupting active users).
-      holders=$(ls -A /sys/module/nvidia_rs/holders 2>/dev/null || true)
-      open_clients=$(sudo sh -c '
-        found=0
-        for fd in /proc/[0-9]*/fd/*; do
-          [ -L "$fd" ] || continue
-          target=$(readlink "$fd" 2>/dev/null || true)
-          case "$target" in
-            /dev/nvidia*|/dev/nvidiactl*) found=1; break ;;
-          esac
-        done
-        echo "$found"
-      ' 2>/dev/null || echo 1)
-      if [ "$deps_loaded" = "0" ] && [ -z "$holders" ] && [ "$open_clients" = "0" ] && [ -d /sys/bus/pci/drivers/nvidia_rs ]; then
-        for dev in /sys/bus/pci/drivers/nvidia_rs/*:*:*.*; do
-          [ -L "$dev" ] || continue
-          bdf=$(basename "$dev")
-          printf '%s' "$bdf" | sudo tee /sys/bus/pci/drivers/nvidia_rs/unbind >/dev/null 2>&1 || true
-        done
-        sudo rmmod nvidia_rs 2>/dev/null || echo "WARN: nvidia_rs is in use and stays loaded until the next boot (sudo fuser -v /dev/nvidia*)." >&2
-      else
+      # Kernel-enforced drain protocol: reject new opens on every nvidia_rs char
+      # device node while retrying previously unbound UVM DMA drains, and only
+      # unbind the exact PCI BDFs holding retained pins when zero external
+      # holders and zero open file descriptors remain (refcnt == retained pins).
+      unloaded=0
+      if [ "$deps_loaded" = "0" ] && [ -e /sys/module/nvidia_rs/parameters/draining ]; then
+        printf '1' | sudo tee /sys/module/nvidia_rs/parameters/draining >/dev/null 2>&1 || true
+        if [ -e /sys/module/nvidia_rs/parameters/retry_retained_drain ]; then
+          printf '1' | sudo tee /sys/module/nvidia_rs/parameters/retry_retained_drain >/dev/null 2>&1 || true
+        fi
+        if sudo rmmod nvidia_rs 2>/dev/null; then
+          unloaded=1
+        else
+          holders=$(ls -A /sys/module/nvidia_rs/holders 2>/dev/null || true)
+          retained_only=$(cat /sys/module/nvidia_rs/parameters/retained_only 2>/dev/null || echo 0)
+          if [ -z "$holders" ] && [ "$retained_only" = "1" ] && [ -d /sys/bus/pci/drivers/nvidia_rs ]; then
+            retained_bdfs=$(cat /sys/module/nvidia_rs/parameters/retained_bdfs 2>/dev/null || true)
+            for bdf in $retained_bdfs; do
+              [ -L "/sys/bus/pci/drivers/nvidia_rs/$bdf" ] || continue
+              printf '%s' "$bdf" | sudo tee /sys/bus/pci/drivers/nvidia_rs/unbind >/dev/null 2>&1 || true
+            done
+            if [ -e /sys/module/nvidia_rs/parameters/retry_retained_drain ]; then
+              printf '1' | sudo tee /sys/module/nvidia_rs/parameters/retry_retained_drain >/dev/null 2>&1 || true
+            fi
+            if sudo rmmod nvidia_rs 2>/dev/null; then
+              unloaded=1
+            fi
+          fi
+        fi
+        if [ "$unloaded" = "0" ] && [ -e /sys/module/nvidia_rs/parameters/draining ]; then
+          printf '0' | sudo tee /sys/module/nvidia_rs/parameters/draining >/dev/null 2>&1 || true
+        fi
+      fi
+      if [ "$unloaded" = "0" ]; then
         echo "WARN: nvidia_rs is in use and stays loaded until the next boot (sudo fuser -v /dev/nvidia*)." >&2
       fi
     fi

@@ -52,6 +52,9 @@
 #include "gpu_owner.h"
 #include "ioctl_policy.h"
 #include "pci_adapter.h"
+#ifndef NV_RS_PCI_TEST_EDU
+#include "pci_driver.h"
+#endif
 #include "registry_adapter.h"
 #include "rmapi_node.h"
 #include "uvm_node.h"
@@ -875,6 +878,10 @@ static int nv_rs_caps_open(struct inode *inode, struct file *file)
 {
     (void)inode;
     (void)file;
+#ifndef NV_RS_PCI_TEST_EDU
+    if (nv_rs_module_is_draining())
+        return -EBUSY;
+#endif
     return 0;
 }
 
@@ -3757,7 +3764,12 @@ u64 nv_rs_rmapi_os_ctl_fd_owner(s32 descriptor)
 
 static int nv_rs_rmapi_open(struct inode *inode, struct file *file)
 {
-    struct nv_rs_rmapi_file *context = nv_rs_rmapi_context(file, -1);
+    struct nv_rs_rmapi_file *context;
+#ifndef NV_RS_PCI_TEST_EDU
+    if (nv_rs_module_is_draining())
+        return -EBUSY;
+#endif
+    context = nv_rs_rmapi_context(file, -1);
     if (!context)
         return -ENOMEM;
     file->private_data = context;
@@ -3795,6 +3807,10 @@ static int nv_rs_rmapi_gpu_open_file(struct inode *inode, struct file *file)
     struct nv_rs_rmapi_file *context;
     struct nv_rs_gpu_owner *owner = NULL;
     int result;
+#ifndef NV_RS_PCI_TEST_EDU
+    if (nv_rs_module_is_draining())
+        return -EBUSY;
+#endif
     if (imajor(inode) == NV_RS_COMPAT_MAJOR) {
         gpu = iminor(inode);
         if (gpu < 0 || gpu >= NV_RS_RMAPI_MAX_GPUS)

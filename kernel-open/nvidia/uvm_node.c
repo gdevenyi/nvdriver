@@ -18,6 +18,9 @@
 #include <linux/compat.h>
 #endif
 #include "gpu_owner.h"
+#ifndef NV_RS_PCI_TEST_EDU
+#include "pci_driver.h"
+#endif
 #include "dmabuf_p2p.h"
 #include "rmapi_node.h"
 #include "uvm_node.h"
@@ -491,6 +494,10 @@ static int nv_rs_uvm_open(struct inode *inode, struct file *file)
     struct nv_rs_uvm_handle *handle;
     int err;
     (void)inode;
+#ifndef NV_RS_PCI_TEST_EDU
+    if (nv_rs_module_is_draining())
+        return -EBUSY;
+#endif
     if (nv_rs_uvm_file_align() > ARCH_KMALLOC_MINALIGN ||
         nv_rs_uvm_file_size() > 4 * 1024 * 1024)
         return -EINVAL;

@@ -606,6 +606,9 @@ pub struct LiveEngine {
     /// retains `gpu_id`, `used_runlists`, `tracked_tsgs`, `tracked_channels`, and `rm_default_pdb`
     /// so a later `deactivate_gpu()` retry can re-drive the drain before releasing quarantine.
     pub teardown_retry_pending: bool,
+    /// Previous `deactivate()` confirmed hardware quiescence, but recording `gpu_id` into
+    /// `quiesced_gpus` failed under OOM; retains `gpu_id` so a later stop retries confirmation.
+    pub quiesce_record_pending: bool,
     /// Non-zero when GV100 `activate()` bound a FECS scratch instance and failed before golden
     /// context creation completed, so `deactivate()` unloads FECS and drains PGRAPH before reuse.
     pub fecs_scratch_inst: u64,
@@ -693,6 +696,7 @@ impl LiveEngine {
             tracked_tsgs: KernelVec::new(),
             tracked_channels: KernelVec::new(),
             teardown_retry_pending: false,
+            quiesce_record_pending: false,
             fecs_scratch_inst: 0,
             unconfirmed_pdb_channels: KernelVec::new(),
             irq_servicer: StormGuardedServicer::new(PMC_BIT_PGRAPH),
@@ -4335,6 +4339,7 @@ impl LiveEngine {
         }
         if quiesced {
             self.teardown_retry_pending = false;
+            self.quiesce_record_pending = false;
             self.fecs_scratch_inst = 0;
             self.used_runlists = 0;
             self.clear_and_free();
@@ -6692,6 +6697,14 @@ impl LiveEnginePool {
 
     fn clear_quiesced(&mut self, gpu_id: u32) {
         self.quiesced_gpus.retain(|&id| id != gpu_id);
+        for eng in self.engines.iter_mut() {
+            if !eng.active && eng.gpu_id == gpu_id && eng.quiesce_record_pending {
+                eng.quiesce_record_pending = false;
+                if !eng.teardown_retry_pending && !eng.has_pascal_userd_bar1() {
+                    eng.gpu_id = 0;
+                }
+            }
+        }
     }
 
     fn record_quiesced(&mut self, gpu_id: u32) -> bool {
@@ -6701,11 +6714,17 @@ impl LiveEnginePool {
         self.quiesced_gpus.push(gpu_id).is_some()
     }
 
-    /// Returns `true` ONLY when `gpu_id` is inactive, has no pending teardown retry, and its
-    /// latest `deactivate_gpu()` or confirmed PCI disconnect/drain confirmed hardware quiescence.
+    /// Returns `true` ONLY when `gpu_id` is inactive, has no pending teardown retry or
+    /// unrecorded stop confirmation, and its latest `deactivate_gpu()` or confirmed PCI
+    /// disconnect/drain confirmed hardware quiescence.
     pub fn is_gpu_confirmed_quiesced(&self, gpu_id: u32) -> bool {
+        let has_unrecorded = self
+            .engines
+            .iter()
+            .any(|e| !e.active && e.gpu_id == gpu_id && e.quiesce_record_pending);
         self.by_gpu(gpu_id).is_none()
             && !self.has_pending_teardown(gpu_id)
+            && !has_unrecorded
             && self.quiesced_gpus.as_slice().contains(&gpu_id)
     }
 
@@ -6732,6 +6751,7 @@ impl LiveEnginePool {
             if !eng.active && eng.gpu_id == gpu_id {
                 eng.pci = core::ptr::null_mut();
                 eng.teardown_retry_pending = false;
+                eng.quiesce_record_pending = false;
                 eng.fecs_scratch_inst = 0;
                 eng.pascal_userd_bar1 = None;
                 eng.used_runlists = 0;
@@ -6843,9 +6863,12 @@ impl LiveEnginePool {
             .iter()
             .position(|e| e.active && e.gpu_id == gpu_id)
             .or_else(|| {
-                self.engines
-                    .iter()
-                    .position(|e| !e.active && !e.has_pascal_userd_bar1() && !e.teardown_retry_pending)
+                self.engines.iter().position(|e| {
+                    !e.active
+                        && !e.has_pascal_userd_bar1()
+                        && !e.teardown_retry_pending
+                        && (!e.quiesce_record_pending || e.gpu_id == gpu_id)
+                })
             });
         if let Some(idx) = slot {
             self.clear_quiesced(gpu_id);
@@ -6907,7 +6930,12 @@ impl LiveEnginePool {
         let slot = self
             .engines
             .iter()
-            .position(|e| !e.active && !e.has_pascal_userd_bar1() && !e.teardown_retry_pending)
+            .position(|e| {
+                !e.active
+                    && !e.has_pascal_userd_bar1()
+                    && !e.teardown_retry_pending
+                    && (!e.quiesce_record_pending || e.gpu_id == gpu_id)
+            })
             .ok_or(-28)?;
         self.clear_quiesced(gpu_id);
         self.engines[slot].activate_legacy(gpu_id, pci, profile, main_ctx_size, vram_bytes, vram_probed)
@@ -7001,9 +7029,14 @@ impl LiveEnginePool {
                 }
             }
         }
+        // Pre-reserve confirmation history capacity BEFORE tearing down hardware so a confirmed
+        // stop does not lose its confirmation to a transient allocation failure.
+        let _ = self.quiesced_gpus.reserve_one();
         let mut found_any = false;
         let mut all_quiesced = true;
-        for eng in self.engines.iter_mut() {
+        let mut last_idx = None;
+        let mut pending_record_idx = None;
+        for (idx, eng) in self.engines.iter_mut().enumerate() {
             if eng.gpu_id == gpu_id
                 && (eng.active
                     || !eng.pci.is_null()
@@ -7011,21 +7044,53 @@ impl LiveEnginePool {
                     || eng.has_pascal_userd_bar1())
             {
                 found_any = true;
+                last_idx = Some(idx);
                 if eng.pci.is_null() && !pci.is_null() {
                     eng.pci = pci;
                 }
                 if !eng.deactivate() {
                     all_quiesced = false;
                 }
+            } else if !eng.active && eng.gpu_id == gpu_id && eng.quiesce_record_pending {
+                pending_record_idx = Some(idx);
             }
         }
         if !found_any {
+            if let Some(idx) = pending_record_idx {
+                if self.record_quiesced(gpu_id) {
+                    let eng = &mut self.engines[idx];
+                    eng.quiesce_record_pending = false;
+                    if !eng.teardown_retry_pending && !eng.has_pascal_userd_bar1() {
+                        eng.gpu_id = 0;
+                    }
+                    return self.is_gpu_confirmed_quiesced(gpu_id);
+                }
+                return false;
+            }
             // A redundant stop when no active/pending engine remains for `gpu_id` must NOT
             // erase an already-confirmed quiescence record.
             return self.is_gpu_confirmed_quiesced(gpu_id);
         }
         if all_quiesced {
-            self.record_quiesced(gpu_id)
+            if self.record_quiesced(gpu_id) {
+                if let Some(idx) = pending_record_idx {
+                    let eng = &mut self.engines[idx];
+                    eng.quiesce_record_pending = false;
+                    if !eng.teardown_retry_pending && !eng.has_pascal_userd_bar1() {
+                        eng.gpu_id = 0;
+                    }
+                }
+                true
+            } else {
+                // Retain a retryable stopped-GPU marker on the deactivated slot so a later
+                // stop call can retry recording confirmation once memory is available.
+                if let Some(idx) = last_idx {
+                    let eng = &mut self.engines[idx];
+                    eng.gpu_id = gpu_id;
+                    eng.quiesce_record_pending = true;
+                }
+                false
+            }
         } else {
             self.clear_quiesced(gpu_id);
             false

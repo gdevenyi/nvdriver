@@ -24,6 +24,9 @@
 #endif
 #endif
 #include "pci_adapter.h"
+#if !defined(NV_RS_PCI_TEST_EDU) && !defined(NV_RS_PCI_HOST_FIXTURE)
+#include "pci_driver.h"
+#endif
 #if (!defined(NV_RS_PCI_HOST_FIXTURE) || defined(NV_RS_PCI_TEST_REBAR)) && !defined(NV_RS_PCI_TEST_EDU)
 static bool enable_resizable_bar = true;
 #ifndef NV_RS_PCI_HOST_FIXTURE
@@ -102,8 +105,13 @@ static void nv_rs_pci_release(struct kref *ref)
     }
     pci_dev_put(p->pdev);
     kfree(p);
-    if (retained)
+    if (retained) {
+#if !defined(NV_RS_PCI_TEST_EDU) && !defined(NV_RS_PCI_HOST_FIXTURE)
+        nv_rs_retained_pin_put();
+#else
         module_put(THIS_MODULE);
+#endif
+    }
 }
 bool nv_rs_pci_get(struct nv_rs_pci *p)
 {
@@ -493,7 +501,11 @@ void nv_rs_pci_retain_devinit_dma(struct nv_rs_pci *p)
         return;
     /* The first-open GPU lease already pins this module. Transfer an extra
      * pin to cleanup so rmmod reports busy before module_exit can wait. */
+#if !defined(NV_RS_PCI_TEST_EDU) && !defined(NV_RS_PCI_HOST_FIXTURE)
+    nv_rs_retained_pin_get();
+#else
     __module_get(THIS_MODULE);
+#endif
     p->devinit_dma_retained = true;
     mutex_lock(&retained_lock);
     p->next_retained = retained_pci;
@@ -524,6 +536,63 @@ int nv_rs_pci_drain_removed_dma(struct nv_rs_pci *p)
     }
     return error;
 }
+#ifndef NV_RS_PCI_HOST_FIXTURE
+int nv_rs_pci_quiesce_dma_pdev_locked(struct pci_dev *pdev)
+{
+    u16 command, status;
+
+    if (!pdev)
+        return -EINVAL;
+    if (pci_dev_is_disconnected(pdev))
+        return 0;
+    if (!pci_is_pcie(pdev))
+        return -ENODEV;
+    pci_clear_master(pdev);
+    if (pci_read_config_word(pdev, PCI_COMMAND, &command) ||
+        command == U16_MAX || (command & PCI_COMMAND_MASTER))
+        return -EIO;
+    if (!pci_wait_for_pending_transaction(pdev))
+        return -ETIMEDOUT;
+    if (pcie_capability_read_word(pdev, PCI_EXP_DEVSTA, &status) ||
+        status == U16_MAX || (status & PCI_EXP_DEVSTA_TRPND))
+        return -EIO;
+    return 0;
+}
+
+int nv_rs_pci_try_drain_unbound_pdev(struct pci_dev *pdev)
+{
+    int error = -EBUSY;
+
+    if (!pdev)
+        return -EINVAL;
+    if (pci_dev_is_disconnected(pdev))
+        return 0;
+    if (device_trylock(&pdev->dev)) {
+        if (!pdev->driver)
+            error = nv_rs_pci_quiesce_dma_pdev_locked(pdev);
+        device_unlock(&pdev->dev);
+    }
+    return error;
+}
+
+bool nv_rs_pci_has_retained_devinit(struct pci_dev *pdev)
+{
+    struct nv_rs_pci *cur;
+    bool found = false;
+
+    if (!pdev)
+        return false;
+    mutex_lock(&retained_lock);
+    for (cur = retained_pci; cur; cur = cur->next_retained) {
+        if (cur->pdev == pdev) {
+            found = true;
+            break;
+        }
+    }
+    mutex_unlock(&retained_lock);
+    return found;
+}
+#endif
 
 int nv_rs_pci_function_present(struct nv_rs_pci *p, u32 domain, u32 bus,
                                u32 slot, u32 function, bool *present)

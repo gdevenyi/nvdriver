@@ -36,6 +36,11 @@ int nv_rs_pci_bus_master(struct nv_rs_pci *pci, bool enable);
 int nv_rs_pci_quiesce_dma(struct nv_rs_pci *pci);
 void nv_rs_pci_retain_devinit_dma(struct nv_rs_pci *pci);
 int nv_rs_pci_drain_removed_dma(struct nv_rs_pci *pci);
+#ifndef NV_RS_PCI_HOST_FIXTURE
+int nv_rs_pci_quiesce_dma_pdev_locked(struct pci_dev *pdev);
+int nv_rs_pci_try_drain_unbound_pdev(struct pci_dev *pdev);
+bool nv_rs_pci_has_retained_devinit(struct pci_dev *pdev);
+#endif
 int nv_rs_pci_function_present(struct nv_rs_pci *pci, u32 domain, u32 bus,
                                u32 slot, u32 function, bool *present);
 /* Read-only target config access. Missing target is ENOENT, disconnected owner

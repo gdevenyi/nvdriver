@@ -1035,25 +1035,44 @@ impl UvmInterfaceRegistry {
         va_space: u64,
         params: UvmGpuTsgAllocParams,
     ) -> Result<u64, NvStatus> {
-        if !self
+        let Some(vas_slot) = self
             .address_spaces
             .iter()
             .flatten()
-            .any(|s| s.handle == va_space)
-        {
+            .find(|s| s.handle == va_space)
+            .copied()
+        else {
             return Err(NV_ERR_INVALID_OBJECT_HANDLE);
-        }
+        };
+        let gpu_id = self
+            .devices
+            .iter()
+            .flatten()
+            .find(|d| d.handle == vas_slot.device_handle)
+            .and_then(|d| self.gpus[d.gpu_index])
+            .map(|g| g.desc.gpu_id);
         let handle = self.alloc_handle();
-        for slot in self.tsgs.iter_mut() {
-            if slot.is_none() {
-                *slot = Some(TsgSlot {
-                    handle,
-                    va_space_handle: va_space,
-                    engine_type: params.engine_type,
-                    engine_index: params.engine_index,
-                });
-                return Ok(handle);
+        for idx in 0..self.tsgs.len() {
+            if self.tsgs[idx].is_some() {
+                continue;
             }
+            let hw_tsg_id = (32 + idx) as u16;
+            let reserved_by_failed_ch = gpu_id.is_some_and(|gid| {
+                self.channels
+                    .iter()
+                    .flatten()
+                    .any(|c| c.teardown_failed && c.hw_gpu_id == gid && c.hw_tsg_id == hw_tsg_id)
+            });
+            if reserved_by_failed_ch {
+                continue;
+            }
+            self.tsgs[idx] = Some(TsgSlot {
+                handle,
+                va_space_handle: va_space,
+                engine_type: params.engine_type,
+                engine_index: params.engine_index,
+            });
+            return Ok(handle);
         }
         Err(NV_ERR_INSUFFICIENT_RESOURCES)
     }
@@ -2549,6 +2568,23 @@ impl UvmInterfaceRegistry {
         purged
     }
 
+    /// Returns `true` if `channel` is still tracked in the registry (either live or
+    /// `teardown_failed`), so the C bridge must quarantine rather than free its backing.
+    pub fn channel_exists(&self, channel: u64) -> bool {
+        channel != 0 && self.channels.iter().flatten().any(|c| c.handle == channel)
+    }
+
+    /// Returns `true` if `channel` is still live (not `teardown_failed`) under `tsg`.
+    pub fn channel_is_live(&self, channel: u64, tsg: u64) -> bool {
+        channel != 0
+            && tsg != 0
+            && self
+                .channels
+                .iter()
+                .flatten()
+                .any(|c| c.handle == channel && c.tsg_handle == tsg && !c.teardown_failed)
+    }
+
     /// Returns the next live (non-`teardown_failed`) channel handle belonging to `tsg`.
     pub fn next_channel_in_tsg(&self, tsg: u64) -> Option<u64> {
         self.channels
@@ -3995,23 +4031,70 @@ mod tests {
         let gp_va = reg.alloc_internal_gpu_va(0x1000, 0x1000).unwrap();
         reg.channel_set_hw(ch, 0, 6, 32, 0x20_0000, 0x90_0000);
         reg.channel_set_hw_gpfifo(ch, gp_va, 0x1000, 0x10_0000, 0x11_0000);
+        assert!(reg.channel_is_live(ch, tsg));
+        assert!(reg.channel_exists(ch));
         reg.channel_mark_teardown_failed(ch);
+        assert!(!reg.channel_is_live(ch, tsg));
+        assert!(reg.channel_exists(ch));
         let mut rl = [(0u16, 0u16, 0u64, 0u64); 4];
         assert_eq!(reg.collect_runlist_channels(0, 6, &mut rl), 0);
         assert_eq!(reg.next_channel_in_device(d), None);
+
+        // Destroying the TSG must NOT let a newly allocated TSG on GPU 0 reuse hardware
+        // TSG ID 32 while the failed channel still references it.
+        assert_eq!(reg.tsg_destroy(tsg), NvStatus::OK);
+        assert!(reg.channel_exists(ch));
+        let tsg2 = reg
+            .tsg_allocate(
+                vas,
+                UvmGpuTsgAllocParams {
+                    engine_type: 1,
+                    engine_index: 2,
+                },
+            )
+            .unwrap();
+        let (_, _, _, _, _, _, hw_tsg_id2) = reg.tsg_hw_info(tsg2).unwrap();
+        assert_eq!(hw_tsg_id2, 33);
+
         // Cannot reuse the full 512 MiB window while gp_va is held by the failed channel.
         assert_eq!(reg.alloc_internal_gpu_va(0x2000_0000, 0x1000), None);
         assert_eq!(reg.purge_teardown_failed_channels(0), 1);
+        assert!(!reg.channel_exists(ch));
         assert_eq!(
             reg.alloc_internal_gpu_va(0x2000_0000, 0x1000),
             Some(0x1_0000_0000)
         );
         reg.release_internal_gpu_va(0x1_0000_0000, 0x2000_0000);
 
-        // Unpublished channel GPFIFO quarantine (normal + overflow) returns VA on GPU quiescence.
+        // After quiescence purge clears ch, hardware TSG ID 32 becomes reusable again.
+        let tsg3 = reg
+            .tsg_allocate(
+                vas,
+                UvmGpuTsgAllocParams {
+                    engine_type: 1,
+                    engine_index: 2,
+                },
+            )
+            .unwrap();
+        let (_, _, _, _, _, _, hw_tsg_id3) = reg.tsg_hw_info(tsg3).unwrap();
+        assert_eq!(hw_tsg_id3, 32);
+
+        // Unpublished channel GPFIFO quarantine: fill all `quarantined_allocs` slots so
+        // `quarantine_unpublished_gpfifo` takes the full-table overflow path (retaining the
+        // channel slot with `teardown_failed = true`), and verify ONLY purging the matching
+        // GPU returns its VA span.
+        for slot in reg.quarantined_allocs.iter_mut() {
+            *slot = Some(QuarantinedAllocSlot {
+                va_space_handle: 0,
+                gpu_id: 99,
+                gpu_va: 0,
+                length: 0,
+                ptes_cleared: false,
+            });
+        }
         let ch_q = reg
             .channel_allocate(
-                tsg,
+                tsg3,
                 UvmGpuChannelAllocParams {
                     num_gp_fifo_entries: 64,
                     gp_fifo_loc: 1,
@@ -4021,13 +4104,21 @@ mod tests {
             .unwrap();
         let gp_q = reg.alloc_internal_gpu_va(0x2000, 0x1000).unwrap();
         reg.quarantine_unpublished_gpfifo(ch_q, 7, gp_q, 0x2000);
+        assert!(reg.channel_exists(ch_q));
         assert_eq!(reg.alloc_internal_gpu_va(0x2000_0000, 0x1000), None);
-        reg.reclaim_quarantined_allocs_for_gpu(7);
+        // Purging a different GPU must NOT release ch_q's unpublished GPFIFO span.
+        assert_eq!(reg.purge_teardown_failed_channels(8), 0);
+        reg.reclaim_quarantined_allocs_for_gpu(8);
+        assert_eq!(reg.alloc_internal_gpu_va(0x2000_0000, 0x1000), None);
+        // Purging matching GPU 7 releases ch_q and restores the full 512 MiB window.
+        assert_eq!(reg.purge_teardown_failed_channels(7), 1);
+        assert!(!reg.channel_exists(ch_q));
         assert_eq!(
             reg.alloc_internal_gpu_va(0x2000_0000, 0x1000),
             Some(0x1_0000_0000)
         );
         reg.release_internal_gpu_va(0x1_0000_0000, 0x2000_0000);
+        reg.reclaim_quarantined_allocs_for_gpu(99);
 
         // Repeated 64 MiB unmapped FB alloc + address_space_destroy without memory_free must not
         // exhaust the 512 MiB internal VA window across >8 cycles.
