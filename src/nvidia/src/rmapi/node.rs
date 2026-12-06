@@ -1573,9 +1573,24 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 0
             };
             let hw_pdb = 0u64;
+            let installs_hw_ptes = matches!(
+                backing,
+                Backing::System { .. } | Backing::UserPages { .. } | Backing::Video { .. }
+            );
+            let record_mapped_size = if installs_hw_ptes { aligned_len } else { 0 };
             let mem_backing_ref = memory::DmaBackingRef::from_object(&mem);
             let (aligned_va, reply_va, dma_slot, prev_dma) = if let Some(va) = fixed_reply_va {
                 let aligned_va = va & !0xfff;
+                if !installs_hw_ptes
+                    && self.classes.memory.has_hw_dma_overlap(
+                        client,
+                        space,
+                        aligned_va,
+                        map_len_for_va,
+                    )
+                {
+                    return status::IN_USE;
+                }
                 if matches!(backing, Backing::Video { .. })
                     && aligned_len != 0
                     && aligned_va.checked_add(aligned_len - 1).is_none()
@@ -1591,7 +1606,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                     handle,
                     aligned_va,
                     map_len_for_va,
-                    aligned_len,
+                    record_mapped_size,
                     dma_range.is_none(),
                     mem_backing_ref,
                 ) else {
@@ -1605,14 +1620,14 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                     {
                         return NvStatus(0x65);
                     }
-                    if aligned_len > 0
+                    if record_mapped_size > 0
                         && self.classes.memory.has_conflicting_dma_overlap(
                             client,
                             space,
                             gpu,
                             hw_pdb,
                             aligned_va,
-                            aligned_len,
+                            record_mapped_size,
                         )
                     {
                         return status::IN_USE;
@@ -1633,7 +1648,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                     dma,
                     handle,
                     map_len_for_va,
-                    aligned_len,
+                    record_mapped_size,
                     mem_backing_ref,
                 ) else {
                     return status::NO_MEMORY;
@@ -1755,9 +1770,9 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                     // written range, clear the trailing tail so stale PTEs cannot linger;
                     // if that tail cleanup cannot be confirmed, quarantine the full span.
                     if let Some(old) = prev_dma {
-                        if old.mapped_size > aligned_len {
-                            let tail_va = aligned_va.saturating_add(aligned_len);
-                            let tail_len = old.mapped_size - aligned_len;
+                        if old.mapped_size > record_mapped_size {
+                            let tail_va = aligned_va.saturating_add(record_mapped_size);
+                            let tail_len = old.mapped_size - record_mapped_size;
                             if !engine.unmap_default_vram(old.gpu, tail_va, tail_len) {
                                 let old_span = old
                                     .last
@@ -1766,7 +1781,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                                     .max(old.mapped_size);
                                 self.classes.memory.quarantine_dma_va(
                                     dma_slot,
-                                    aligned_len.max(old_span),
+                                    record_mapped_size.max(old_span),
                                     Some(mem),
                                     prev_obj,
                                     pin_res,

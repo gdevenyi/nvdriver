@@ -11003,3 +11003,752 @@ fn gp100_utilization_v2_answers_the_domains_nvidia_smi_asks() {
     assert_eq!(entry(&util, 20), (0x10, 61, 0, 0));
     assert_eq!((word(&util, 0x488), word(&util, 0x48c)), (166_667, 1));
 }
+
+#[test]
+fn dma_map_dynamic_cross_client_avoids_live_shared_pdb_overlap() {
+    use super::memory;
+    let mut node = ControlNode::<8, 64>::new();
+    let mut g = v100(0);
+    let mut facts = GpuFacts::new(0x1400_00a1, 0x1db5_10de, 0x10de_1db5, 0xa1);
+    facts.video = Some(memory::VideoRegion {
+        base: 0x0100_0000,
+        last: 0x0fff_ffff,
+    });
+    g.facts = Some(facts);
+    node.gpus.add(g).unwrap();
+    node.gpus.open(0).unwrap();
+
+    let ca = caller(0x9201, false, 1);
+    let cb = caller(0x9202, false, 1);
+    let cl_a = root(&mut node, &ca);
+    let cl_b = root(&mut node, &cb);
+    let (dev_a, dev_b) = (0x7100_0001u32, 0x7100_0002u32);
+    let (virt_a, virt_b) = (0x7100_0010u32, 0x7100_0011u32);
+    let (mem_a, mem_b) = (0x7100_0020u32, 0x7100_0021u32);
+    let alloc_obj = |node: &mut ControlNode<8, 64>,
+                     who: Caller,
+                     cl: u32,
+                     parent: u32,
+                     handle: u32,
+                     class: u32,
+                     params: &[u8]|
+     -> u32 {
+        let mut req = [0u8; 48];
+        req[0..4].copy_from_slice(&cl.to_le_bytes());
+        req[4..8].copy_from_slice(&parent.to_le_bytes());
+        req[8..12].copy_from_slice(&handle.to_le_bytes());
+        req[12..16].copy_from_slice(&class.to_le_bytes());
+        let mut p = params.to_vec();
+        if !p.is_empty() {
+            req[16..24].copy_from_slice(&0x1000u64.to_le_bytes());
+            req[24..28].copy_from_slice(&(p.len() as u32).to_le_bytes());
+        }
+        let call = Call {
+            caller: who,
+            escape: escape::RM_ALLOC,
+            control_node: true,
+        };
+        let (rc, reply) = escape_call(node, &call, &req, &mut p);
+        assert_eq!(rc, 0);
+        word(&reply, 40)
+    };
+    let mut dev_p = [0u8; 56];
+    dev_p[4..8].copy_from_slice(&cl_a.to_le_bytes());
+    assert_eq!(
+        alloc_obj(&mut node, ca, cl_a, cl_a, dev_a, CLASS_DEVICE, &dev_p),
+        status::OK.0
+    );
+    dev_p[4..8].copy_from_slice(&cl_b.to_le_bytes());
+    assert_eq!(
+        alloc_obj(&mut node, cb, cl_b, cl_b, dev_b, CLASS_DEVICE, &dev_p),
+        status::OK.0
+    );
+    // Un-ranged `0x70` (`NV01_MEMORY_VIRTUAL`, 24 B) handles (dynamic DMA VA allocation).
+    let virt_p = [0u8; 24];
+    assert_eq!(
+        alloc_obj(&mut node, ca, cl_a, dev_a, virt_a, 0x70, &virt_p),
+        status::OK.0
+    );
+    assert_eq!(
+        alloc_obj(&mut node, cb, cl_b, dev_b, virt_b, 0x70, &virt_p),
+        status::OK.0
+    );
+    let mut vid_p = [0u8; memory::PARAMS];
+    vid_p[0..4].copy_from_slice(&1u32.to_le_bytes());
+    vid_p[64..72].copy_from_slice(&0x1_0000u64.to_le_bytes());
+    assert_eq!(
+        alloc_obj(
+            &mut node,
+            ca,
+            cl_a,
+            dev_a,
+            mem_a,
+            memory::CLASS_VIDEO,
+            &vid_p
+        ),
+        status::OK.0
+    );
+    assert_eq!(
+        alloc_obj(
+            &mut node,
+            cb,
+            cl_b,
+            dev_b,
+            mem_b,
+            memory::CLASS_VIDEO,
+            &vid_p
+        ),
+        status::OK.0
+    );
+
+    let mut eng = RecordVramMap::new();
+    let mut writes = UserWrites::default();
+    let map_dyn = |node: &mut ControlNode<8, 64>,
+                   eng: &mut RecordVramMap,
+                   writes: &mut UserWrites,
+                   who: Caller,
+                   cl: u32,
+                   dev: u32,
+                   dma: u32,
+                   mem: u32|
+     -> (u32, u64) {
+        let mut req = [0u8; 64];
+        req[0x00..0x04].copy_from_slice(&cl.to_le_bytes());
+        req[0x04..0x08].copy_from_slice(&dev.to_le_bytes());
+        req[0x08..0x0c].copy_from_slice(&dma.to_le_bytes());
+        req[0x0c..0x10].copy_from_slice(&mem.to_le_bytes());
+        req[0x18..0x20].copy_from_slice(&0x1_0000u64.to_le_bytes());
+        let call = Call {
+            caller: who,
+            escape: 0x57,
+            control_node: true,
+        };
+        assert_eq!(
+            node.execute_full(
+                &mut crate::rmapi::memory::NoOs,
+                eng,
+                &call,
+                &mut req,
+                &mut [],
+                &mut [],
+                writes,
+            ),
+            0
+        );
+        let va = u64::from_le_bytes(req[0x30..0x38].try_into().unwrap());
+        (word(&req, 0x38), va)
+    };
+    let (st_a, va_a) = map_dyn(
+        &mut node,
+        &mut eng,
+        &mut writes,
+        ca,
+        cl_a,
+        dev_a,
+        virt_a,
+        mem_a,
+    );
+    assert_eq!(st_a, status::OK.0);
+    let (st_b, va_b) = map_dyn(
+        &mut node,
+        &mut eng,
+        &mut writes,
+        cb,
+        cl_b,
+        dev_b,
+        virt_b,
+        mem_b,
+    );
+    assert_eq!(st_b, status::OK.0);
+    assert!(
+        va_b >= va_a + 0x1_0000 || va_a >= va_b + 0x1_0000,
+        "dynamic DMA VA allocation must not overlap another client's live mapping on shared (gpu, pdb): va_a=0x{va_a:x} va_b=0x{va_b:x}"
+    );
+}
+
+#[test]
+fn class_virtual_in_externally_owned_space_avoids_quarantined_native_dma_va() {
+    use super::memory;
+    let mut node = ControlNode::<8, 64>::new();
+    let mut g = v100(0);
+    let mut facts = GpuFacts::new(0x1400_00a1, 0x1db5_10de, 0x10de_1db5, 0xa1);
+    facts.video = Some(memory::VideoRegion {
+        base: 0x0100_0000,
+        last: 0x0fff_ffff,
+    });
+    g.facts = Some(facts);
+    node.gpus.add(g).unwrap();
+    node.gpus.open(0).unwrap();
+
+    let c = caller(0x9301, false, 1);
+    let cl = root(&mut node, &c);
+    let dev = 0x7200_0001u32;
+    let ext_vas = 0x7200_0002u32;
+    let rm_vas = 0x7200_0003u32;
+    let dma_ext = 0x7200_0004u32;
+    let v1 = 0x7200_0010u32;
+    let v2 = 0x7200_0011u32;
+    let mem1 = 0x7200_0020u32;
+    let alloc_obj = |node: &mut ControlNode<8, 64>,
+                     parent: u32,
+                     handle: u32,
+                     class: u32,
+                     params: &[u8]|
+     -> u32 {
+        let mut req = [0u8; 48];
+        req[0..4].copy_from_slice(&cl.to_le_bytes());
+        req[4..8].copy_from_slice(&parent.to_le_bytes());
+        req[8..12].copy_from_slice(&handle.to_le_bytes());
+        req[12..16].copy_from_slice(&class.to_le_bytes());
+        let mut p = params.to_vec();
+        if !p.is_empty() {
+            req[16..24].copy_from_slice(&0x1000u64.to_le_bytes());
+            req[24..28].copy_from_slice(&(p.len() as u32).to_le_bytes());
+        }
+        let call = Call {
+            caller: c,
+            escape: escape::RM_ALLOC,
+            control_node: true,
+        };
+        let (rc, reply) = escape_call(node, &call, &req, &mut p);
+        assert_eq!(rc, 0);
+        word(&reply, 40)
+    };
+    let mut dev_p = [0u8; 56];
+    dev_p[4..8].copy_from_slice(&cl.to_le_bytes());
+    assert_eq!(
+        alloc_obj(&mut node, cl, dev, CLASS_DEVICE, &dev_p),
+        status::OK.0
+    );
+    // Externally owned 0x90f1 VA space (`FLAG_EXTERNALLY_OWNED`) with a registered non-zero PDB.
+    let mut vas_p = [0u8; 0x38];
+    vas_p[4..8].copy_from_slice(&crate::rmapi::vaspace::FLAG_EXTERNALLY_OWNED.to_le_bytes());
+    vas_p[0x08..0x10].copy_from_slice(&0x1000_0000u64.to_le_bytes());
+    vas_p[0x28..0x30].copy_from_slice(&0x1000_0000u64.to_le_bytes());
+    assert_eq!(
+        alloc_obj(
+            &mut node,
+            dev,
+            ext_vas,
+            super::vaspace::CLASS_VASPACE,
+            &vas_p
+        ),
+        status::OK.0
+    );
+    assert_eq!(
+        node.classes.set_page_directory(
+            cl,
+            ext_vas,
+            Some(super::channel::PageDir {
+                address: 0x0000_0002_3400_0000,
+                entries: 512,
+                sysmem: false,
+            }),
+        ),
+        status::OK
+    );
+    // RM-managed 0x90f1 VA space over the exact same VA window `[0x1000_0000, 0x2000_0000)`.
+    let mut rm_vas_p = [0u8; 0x38];
+    rm_vas_p[0x08..0x10].copy_from_slice(&0x1000_0000u64.to_le_bytes());
+    rm_vas_p[0x28..0x30].copy_from_slice(&0x1000_0000u64.to_le_bytes());
+    assert_eq!(
+        alloc_obj(
+            &mut node,
+            dev,
+            rm_vas,
+            super::vaspace::CLASS_VASPACE,
+            &rm_vas_p
+        ),
+        status::OK.0
+    );
+    // `NV01_MEMORY_VIRTUAL` (0x70) referencing `ext_vas` (`hVASpace` at +16).
+    let mut dma_ext_p = [0u8; 24];
+    dma_ext_p[8..16].copy_from_slice(&0x0000_0001_ffff_ffffu64.to_le_bytes());
+    dma_ext_p[16..20].copy_from_slice(&ext_vas.to_le_bytes());
+    assert_eq!(
+        alloc_obj(&mut node, dev, dma_ext, 0x70, &dma_ext_p),
+        status::OK.0
+    );
+    let mut vid_p = [0u8; memory::PARAMS];
+    vid_p[0..4].copy_from_slice(&1u32.to_le_bytes());
+    vid_p[64..72].copy_from_slice(&0x1_0000u64.to_le_bytes());
+    assert_eq!(
+        alloc_obj(&mut node, dev, mem1, memory::CLASS_VIDEO, &vid_p),
+        status::OK.0
+    );
+
+    // Externally owned VA spaces reject RM-managed CLASS_VIRTUAL allocations directly.
+    let mut v_p = [0u8; memory::PARAMS];
+    v_p[0..4].copy_from_slice(&1u32.to_le_bytes());
+    v_p[8..12].copy_from_slice(&0x0008_0400u32.to_le_bytes());
+    v_p[64..72].copy_from_slice(&0x1_0000u64.to_le_bytes());
+    v_p[108..112].copy_from_slice(&ext_vas.to_le_bytes());
+    assert_eq!(
+        alloc_obj(&mut node, dev, v1, memory::CLASS_VIRTUAL, &v_p),
+        status::INSUFFICIENT_RESOURCES.0
+    );
+
+    // Fail a fixed native `0x57` map at `0x1000_0000` via `dma_ext` (in `ext_vas`) with
+    // `UnconfirmedRollback`: native `0x57` quarantines `[0x1000_0000, 0x1000_ffff]` under
+    // `(gpu, hw_pdb = 0)` (`rm_default_pdb`).
+    let mut eng = RecordVramMap::new();
+    eng.outcome = super::channel::DmaMapOutcome::UnconfirmedRollback;
+    let mut writes = UserWrites::default();
+    let quarantined_base = 0x1000_0000u64;
+    let quarantined_last = quarantined_base + 0x1_0000 - 1;
+    let mut map_req = [0u8; 64];
+    map_req[0x00..0x04].copy_from_slice(&cl.to_le_bytes());
+    map_req[0x04..0x08].copy_from_slice(&dev.to_le_bytes());
+    map_req[0x08..0x0c].copy_from_slice(&dma_ext.to_le_bytes());
+    map_req[0x0c..0x10].copy_from_slice(&mem1.to_le_bytes());
+    map_req[0x18..0x20].copy_from_slice(&0x1_0000u64.to_le_bytes());
+    map_req[0x20..0x24].copy_from_slice(&0x0000_8000u32.to_le_bytes());
+    map_req[0x30..0x38].copy_from_slice(&quarantined_base.to_le_bytes());
+    assert_eq!(
+        node.execute_full(
+            &mut crate::rmapi::memory::NoOs,
+            &mut eng,
+            &Call {
+                caller: c,
+                escape: 0x57,
+                control_node: true,
+            },
+            &mut map_req,
+            &mut [],
+            &mut [],
+            &mut writes,
+        ),
+        0
+    );
+    assert_eq!(word(&map_req, 0x38), 0x65);
+
+    // Allocate `CLASS_VIRTUAL` (`v2`) in `rm_vas`: because both `CLASS_VIRTUAL` and native
+    // `0x57` key quarantine on `rm_default_pdb` (`pdb = 0`), `v2` must skip the quarantined
+    // `[0x1000_0000, 0x1000_ffff]` range and a fixed `0x57` map at `r2.base` must succeed.
+    v_p[108..112].copy_from_slice(&rm_vas.to_le_bytes());
+    assert_eq!(
+        alloc_obj(&mut node, dev, v2, memory::CLASS_VIRTUAL, &v_p),
+        status::OK.0
+    );
+    let r2 = match node.classes.memory.find(cl, v2).unwrap().backing {
+        memory::Backing::Virtual { range: Some(r), .. } => r,
+        other => panic!("expected Virtual range, got {other:?}"),
+    };
+    assert!(
+        r2.base > quarantined_last || r2.last < quarantined_base,
+        "CLASS_VIRTUAL must skip quarantined native 0x57 range keyed on rm_default_pdb: quarantined=[{quarantined_base:#x}, {quarantined_last:#x}] r2={r2:?}"
+    );
+    eng.outcome = super::channel::DmaMapOutcome::Ok;
+    map_req[0x08..0x0c].copy_from_slice(&v2.to_le_bytes());
+    map_req[0x30..0x38].copy_from_slice(&r2.base.to_le_bytes());
+    map_req[0x38..0x3c].copy_from_slice(&0u32.to_le_bytes());
+    assert_eq!(
+        node.execute_full(
+            &mut crate::rmapi::memory::NoOs,
+            &mut eng,
+            &Call {
+                caller: c,
+                escape: 0x57,
+                control_node: true,
+            },
+            &mut map_req,
+            &mut [],
+            &mut [],
+            &mut writes,
+        ),
+        0
+    );
+    assert_eq!(word(&map_req, 0x38), status::OK.0);
+}
+
+#[test]
+fn software_only_dma_backing_keeps_zero_mapped_size_and_checks_hw_overlap() {
+    use super::memory;
+    let mut node = ControlNode::<8, 64>::new();
+    let mut g = v100(0);
+    let mut facts = GpuFacts::new(0x1400_00a1, 0x1db5_10de, 0x10de_1db5, 0xa1);
+    facts.video = Some(memory::VideoRegion {
+        base: 0x0100_0000,
+        last: 0x0fff_ffff,
+    });
+    g.facts = Some(facts);
+    node.gpus.add(g).unwrap();
+    node.gpus.open(0).unwrap();
+
+    let c = caller(0x9401, false, 1);
+    let cl = root(&mut node, &c);
+    let dev = 0x7300_0001u32;
+    let virt = 0x7300_0010u32;
+    let vid = 0x7300_0020u32;
+    let sw_mem = 0x7300_0021u32;
+    let alloc_obj = |node: &mut ControlNode<8, 64>,
+                     parent: u32,
+                     handle: u32,
+                     class: u32,
+                     params: &[u8]|
+     -> u32 {
+        let mut req = [0u8; 48];
+        req[0..4].copy_from_slice(&cl.to_le_bytes());
+        req[4..8].copy_from_slice(&parent.to_le_bytes());
+        req[8..12].copy_from_slice(&handle.to_le_bytes());
+        req[12..16].copy_from_slice(&class.to_le_bytes());
+        let mut p = params.to_vec();
+        if !p.is_empty() {
+            req[16..24].copy_from_slice(&0x1000u64.to_le_bytes());
+            req[24..28].copy_from_slice(&(p.len() as u32).to_le_bytes());
+        }
+        let (rc, reply) = escape_call(
+            node,
+            &Call {
+                caller: c,
+                escape: escape::RM_ALLOC,
+                control_node: true,
+            },
+            &req,
+            &mut p,
+        );
+        assert_eq!(rc, 0);
+        word(&reply, 40)
+    };
+    let mut dev_p = [0u8; 56];
+    dev_p[4..8].copy_from_slice(&cl.to_le_bytes());
+    assert_eq!(
+        alloc_obj(&mut node, cl, dev, CLASS_DEVICE, &dev_p),
+        status::OK.0
+    );
+    let mut v_p = [0u8; memory::PARAMS];
+    v_p[0..4].copy_from_slice(&1u32.to_le_bytes());
+    v_p[8..12].copy_from_slice(&0x0008_0400u32.to_le_bytes());
+    v_p[64..72].copy_from_slice(&0x10_0000u64.to_le_bytes());
+    assert_eq!(
+        alloc_obj(&mut node, dev, virt, memory::CLASS_VIRTUAL, &v_p),
+        status::OK.0
+    );
+    let base_va = match node.classes.memory.find(cl, virt).unwrap().backing {
+        memory::Backing::Virtual { range: Some(r), .. } => r.base,
+        other => panic!("expected Virtual range, got {other:?}"),
+    };
+    let mut vid_p = [0u8; memory::PARAMS];
+    vid_p[0..4].copy_from_slice(&1u32.to_le_bytes());
+    vid_p[64..72].copy_from_slice(&0x2000u64.to_le_bytes());
+    assert_eq!(
+        alloc_obj(&mut node, dev, vid, memory::CLASS_VIDEO, &vid_p),
+        status::OK.0
+    );
+    // Allocate a non-System/UserPages/Video memory object (`Backing::Register` via class 0x3f).
+    let mut reg_p = [0u8; memory::PARAMS];
+    reg_p[0..4].copy_from_slice(&1u32.to_le_bytes());
+    reg_p[64..72].copy_from_slice(&0x2000u64.to_le_bytes());
+    assert_eq!(
+        alloc_obj(&mut node, dev, sw_mem, 0x3f, &reg_p),
+        status::OK.0
+    );
+
+    let mut eng = RecordVramMap::new();
+    let mut writes = UserWrites::default();
+    let mut exec_dma = |node: &mut ControlNode<8, 64>,
+                        eng: &mut RecordVramMap,
+                        esc: u32,
+                        mem: u32,
+                        va: u64|
+     -> u32 {
+        let mut req = if esc == 0x57 {
+            std::vec![0u8; 0x40]
+        } else {
+            std::vec![0u8; 0x30]
+        };
+        req[0x00..0x04].copy_from_slice(&cl.to_le_bytes());
+        req[0x04..0x08].copy_from_slice(&dev.to_le_bytes());
+        req[0x08..0x0c].copy_from_slice(&virt.to_le_bytes());
+        req[0x0c..0x10].copy_from_slice(&mem.to_le_bytes());
+        if esc == 0x57 {
+            req[0x18..0x20].copy_from_slice(&0x2000u64.to_le_bytes());
+            req[0x20..0x24].copy_from_slice(&0x0000_8000u32.to_le_bytes());
+            req[0x30..0x38].copy_from_slice(&va.to_le_bytes());
+        } else {
+            req[0x18..0x20].copy_from_slice(&va.to_le_bytes());
+            req[0x20..0x28].copy_from_slice(&0x2000u64.to_le_bytes());
+        }
+        assert_eq!(
+            node.execute_full(
+                &mut crate::rmapi::memory::NoOs,
+                eng,
+                &Call {
+                    caller: c,
+                    escape: esc,
+                    control_node: true,
+                },
+                &mut req,
+                &mut [],
+                &mut [],
+                &mut writes,
+            ),
+            0
+        );
+        if esc == 0x57 {
+            word(&req, 0x38)
+        } else {
+            word(&req, 0x28)
+        }
+    };
+
+    // Map `vid` (hardware-backed) at `base_va`.
+    assert_eq!(
+        exec_dma(&mut node, &mut eng, 0x57, vid, base_va),
+        status::OK.0
+    );
+    // Attempting to map software-only `sw_mem` at `base_va` must fail with IN_USE instead
+    // of replacing the live hardware mapping.
+    assert_eq!(
+        exec_dma(&mut node, &mut eng, 0x57, sw_mem, base_va),
+        status::IN_USE.0
+    );
+    // Mapping `sw_mem` at a disjoint VA succeeds with `mapped_size == 0`, so unmapping it
+    // skips `engine.unmap_default_vram` even when `unmap_ok = false`.
+    let sw_va = base_va + 0x4000;
+    assert_eq!(
+        exec_dma(&mut node, &mut eng, 0x57, sw_mem, sw_va),
+        status::OK.0
+    );
+    eng.unmap_ok = false;
+    eng.unmaps.clear();
+    assert_eq!(
+        exec_dma(&mut node, &mut eng, 0x58, sw_mem, sw_va),
+        status::OK.0
+    );
+    assert!(
+        eng.unmaps.is_empty(),
+        "software-only DMA record must stay on software-only unmap path without invoking engine.unmap_default_vram"
+    );
+}
+
+#[test]
+fn dedicated_userd_kernel_video_map_and_phys_reject_when_runtime_enabled() {
+    use super::memory;
+    use nv_rs_abi::NvStatus;
+    struct DedicatedUserdOs {
+        runtime_engines: bool,
+        kernel_map_calls: u32,
+        kernel_phys_calls: u32,
+    }
+    impl memory::OsMemory for DedicatedUserdOs {
+        fn alloc_pages(
+            &mut self,
+            _: u32,
+            _: u64,
+            _: u64,
+            _: bool,
+            _: u32,
+            _: i32,
+        ) -> Result<memory::OsToken, NvStatus> {
+            Err(status::NOT_SUPPORTED)
+        }
+        fn free_pages(&mut self, _: u32, _: memory::OsToken, _: u64, _: bool, _: u32) {}
+        fn kernel_map(&mut self, _: u32, _: memory::OsToken, _: u64) -> Result<(), NvStatus> {
+            Err(status::NOT_SUPPORTED)
+        }
+        fn kernel_unmap(&mut self, _: u32, _: memory::OsToken) {}
+        fn kernel_address(&mut self, _: memory::OsToken) -> Result<u64, NvStatus> {
+            Err(status::NOT_SUPPORTED)
+        }
+        fn user_map(
+            &mut self,
+            _: memory::OsToken,
+            _: u64,
+            _: u32,
+            _: u64,
+            _: u32,
+        ) -> Result<u64, NvStatus> {
+            Err(status::NOT_SUPPORTED)
+        }
+        fn user_unmap(&mut self, _: memory::OsToken, _: u64) {}
+        fn match_offset(&mut self, _: memory::OsToken, _: u64) -> Option<u64> {
+            None
+        }
+        fn add_context(&mut self, _: &memory::MappingContext) -> NvStatus {
+            status::NOT_SUPPORTED
+        }
+        fn lock_user_pages(
+            &mut self,
+            _: u64,
+            _: u64,
+            _: bool,
+        ) -> Result<memory::OsToken, NvStatus> {
+            Err(status::NOT_SUPPORTED)
+        }
+        fn unlock_user_pages(&mut self, _: memory::OsToken, _: u64, _: bool) {}
+        fn lookup_user_io(&mut self, _: u64, _: u64) -> NvStatus {
+            status::NOT_SUPPORTED
+        }
+        fn register_user_pages(
+            &mut self,
+            _: u32,
+            lock: memory::OsToken,
+            _: u64,
+            _: bool,
+        ) -> Result<memory::OsToken, NvStatus> {
+            Ok(lock)
+        }
+        fn unregister_user_pages(&mut self, _: u32, _: memory::OsToken, _: u64) {}
+        fn reserve_page_tables(&mut self, _: u32, _: u64, _: u64) -> NvStatus {
+            status::OK
+        }
+        fn flush_gpu_cache(&mut self, _: u32) {}
+        fn map_video(&mut self, _: u32, _: u64, _: u64, _: i32) -> Result<u64, NvStatus> {
+            Err(status::NOT_SUPPORTED)
+        }
+        fn unmap_video(&mut self, _: u32, _: u64) {}
+        fn kernel_map_video(&mut self, _: u32, offset: u64, _: u64) -> Result<u64, NvStatus> {
+            self.kernel_map_calls += 1;
+            if self.runtime_engines {
+                Err(status::NOT_SUPPORTED)
+            } else {
+                Ok(0xffff_c900_0000_0000 + offset)
+            }
+        }
+        fn kernel_video_phys(&mut self, _: u32, offset: u64, _: u64) -> Result<u64, NvStatus> {
+            self.kernel_phys_calls += 1;
+            if self.runtime_engines {
+                Err(status::NOT_SUPPORTED)
+            } else {
+                Ok(0x60_0000_0000 + offset)
+            }
+        }
+    }
+
+    // Exercise both a Pascal (GP104, 0x1340_00a1) and a Maxwell (GM107, 0x1170_00a2)
+    // dedicated-USERD GPU for kernel framebuffer mapping and physical-address requests.
+    for (boot0, pci_dev_id, label) in [
+        (0x1340_00a1u32, 0x1b80_10deu32, "GP104"),
+        (0x1170_00a2u32, 0x1381_10deu32, "GM107"),
+    ] {
+        let mut node = Box::new(ControlNode::<8, 64>::new());
+        let mut g = v100(0);
+        let mut facts = GpuFacts::new(boot0, pci_dev_id, 0x10de_0000, (boot0 & 0xff) as u8);
+        facts.video = Some(memory::VideoRegion {
+            base: 0x0080_0000,
+            last: 0x1fff_ffff,
+        });
+        g.facts = Some(facts);
+        node.gpus.add(g).unwrap();
+        node.gpus.open(0).unwrap();
+
+        let kcaller = Caller {
+            owner: super::server::KERNEL_MODESET_OWNER,
+            pid: 0,
+            admin: true,
+            gpu_access: 1,
+            pinned: false,
+        };
+        let cl = root(&mut node, &kcaller);
+        let dev = 0x7400_0001u32;
+        let vid = 0x7400_0010u32;
+        let mut dev_p = std::vec![0u8; 56];
+        dev_p[4..8].copy_from_slice(&cl.to_le_bytes());
+        let mut alloc_req = [0u8; 48];
+        alloc_req[0..4].copy_from_slice(&cl.to_le_bytes());
+        alloc_req[4..8].copy_from_slice(&cl.to_le_bytes());
+        alloc_req[8..12].copy_from_slice(&dev.to_le_bytes());
+        alloc_req[12..16].copy_from_slice(&CLASS_DEVICE.to_le_bytes());
+        alloc_req[16..24].copy_from_slice(&0x1000u64.to_le_bytes());
+        alloc_req[24..28].copy_from_slice(&(dev_p.len() as u32).to_le_bytes());
+        let (rc, reply) = escape_call(
+            &mut node,
+            &Call {
+                caller: kcaller,
+                escape: escape::RM_ALLOC,
+                control_node: true,
+            },
+            &alloc_req,
+            &mut dev_p,
+        );
+        assert_eq!(rc, 0);
+        assert_eq!(word(&reply, 40), status::OK.0, "{label} device alloc");
+
+        let mut vid_p = std::vec![0u8; memory::PARAMS];
+        vid_p[0..4].copy_from_slice(&1u32.to_le_bytes());
+        vid_p[64..72].copy_from_slice(&0x1_0000u64.to_le_bytes());
+        alloc_req[4..8].copy_from_slice(&dev.to_le_bytes());
+        alloc_req[8..12].copy_from_slice(&vid.to_le_bytes());
+        alloc_req[12..16].copy_from_slice(&memory::CLASS_VIDEO.to_le_bytes());
+        alloc_req[24..28].copy_from_slice(&(vid_p.len() as u32).to_le_bytes());
+        let (rc, reply) = escape_call(
+            &mut node,
+            &Call {
+                caller: kcaller,
+                escape: escape::RM_ALLOC,
+                control_node: true,
+            },
+            &alloc_req,
+            &mut vid_p,
+        );
+        assert_eq!(rc, 0);
+        assert_eq!(word(&reply, 40), status::OK.0, "{label} video alloc");
+
+        let mut os = DedicatedUserdOs {
+            runtime_engines: true,
+            kernel_map_calls: 0,
+            kernel_phys_calls: 0,
+        };
+        let mut engine = super::channel::NoEngine;
+        let mut writes = UserWrites::default();
+        // 1. Kernel BAR1 video map (`0x4e`, flags = 0) rejected with NOT_SUPPORTED.
+        let mut map_req = [0u8; 0x38];
+        map_req[0..4].copy_from_slice(&cl.to_le_bytes());
+        map_req[4..8].copy_from_slice(&dev.to_le_bytes());
+        map_req[8..12].copy_from_slice(&vid.to_le_bytes());
+        map_req[24..32].copy_from_slice(&0x1_0000u64.to_le_bytes());
+        assert_eq!(
+            node.execute_full(
+                &mut os,
+                &mut engine,
+                &Call {
+                    caller: kcaller,
+                    escape: 0x4e,
+                    control_node: true,
+                },
+                &mut map_req,
+                &mut [],
+                &mut [],
+                &mut writes,
+            ),
+            0
+        );
+        assert_eq!(
+            word(&map_req, 40),
+            status::NOT_SUPPORTED.0,
+            "{label} runtime-enabled kernel BAR1 map must return NOT_SUPPORTED"
+        );
+        assert_eq!(os.kernel_map_calls, 1);
+
+        // 2. Kernel BAR1 physical-address request (`0x4e`, flags = 0x4000) rejected with NOT_SUPPORTED.
+        let mut phys_req = [0u8; 0x38];
+        phys_req[0..4].copy_from_slice(&cl.to_le_bytes());
+        phys_req[4..8].copy_from_slice(&dev.to_le_bytes());
+        phys_req[8..12].copy_from_slice(&vid.to_le_bytes());
+        phys_req[24..32].copy_from_slice(&0x1_0000u64.to_le_bytes());
+        phys_req[44..48].copy_from_slice(&0x4000u32.to_le_bytes());
+        assert_eq!(
+            node.execute_full(
+                &mut os,
+                &mut engine,
+                &Call {
+                    caller: kcaller,
+                    escape: 0x4e,
+                    control_node: true,
+                },
+                &mut phys_req,
+                &mut [],
+                &mut [],
+                &mut writes,
+            ),
+            0
+        );
+        assert_eq!(
+            word(&phys_req, 40),
+            status::NOT_SUPPORTED.0,
+            "{label} runtime-enabled kernel BAR1 phys must return NOT_SUPPORTED"
+        );
+        assert_eq!(os.kernel_phys_calls, 1);
+    }
+}

@@ -909,27 +909,47 @@ static void bridge_mem_quarantine_reserved_timeout(int slot, struct nv_rs_bridge
 	}
 }
 
-static void *bridge_mem_find(u64 va_space, u64 gpu_va)
+enum bridge_mem_lookup_state {
+	BRIDGE_MEM_NONE = 0,
+	BRIDGE_MEM_LIVE = 1,
+	BRIDGE_MEM_UNAVAILABLE = 2,
+};
+
+static enum bridge_mem_lookup_state bridge_mem_lookup_for_cpu_map(u64 va_space, u64 gpu_va,
+								  void **cpu_ptr_out)
 {
 	int i;
 	void *ptr = NULL;
 	u64 best_gen = 0;
+	bool saw_live = false;
+	bool saw_unavailable = false;
 
 	mutex_lock(&g_bridge_lock);
 	for (i = 0; i < NV_RS_BRIDGE_MAX_MEM_ALLOCS; i++) {
-		if (g_bridge_mems[i].used &&
-		    !g_bridge_mems[i].reserved &&
-		    !g_bridge_mems[i].freeing &&
-		    !g_bridge_mems[i].quarantined &&
-		    g_bridge_mems[i].va_space == va_space &&
-		    g_bridge_mems[i].gpu_va == gpu_va &&
-		    g_bridge_mems[i].gen >= best_gen) {
-			best_gen = g_bridge_mems[i].gen;
-			ptr = g_bridge_mems[i].cpu_ptr;
+		if (!g_bridge_mems[i].used ||
+		    g_bridge_mems[i].reserved ||
+		    g_bridge_mems[i].va_space != va_space ||
+		    g_bridge_mems[i].gpu_va != gpu_va)
+			continue;
+		if (!g_bridge_mems[i].freeing && !g_bridge_mems[i].quarantined) {
+			if (!saw_live || g_bridge_mems[i].gen >= best_gen) {
+				best_gen = g_bridge_mems[i].gen;
+				ptr = g_bridge_mems[i].cpu_ptr;
+				saw_live = true;
+			}
+		} else {
+			saw_unavailable = true;
 		}
 	}
 	mutex_unlock(&g_bridge_lock);
-	return ptr;
+	if (saw_live) {
+		if (cpu_ptr_out)
+			*cpu_ptr_out = ptr;
+		return BRIDGE_MEM_LIVE;
+	}
+	if (saw_unavailable)
+		return BRIDGE_MEM_UNAVAILABLE;
+	return BRIDGE_MEM_NONE;
 }
 
 /* Claims the exact live backing slot + generation for an in-flight MemoryFree BEFORE
@@ -2183,17 +2203,31 @@ NV_STATUS nvUvmInterfaceMemoryCpuMap(uvmGpuAddressSpaceHandle vaSpace,
 				     void **cpuPtr,
 				     NvU64 pageSize)
 {
+	enum bridge_mem_lookup_state pre_state, post_state;
 	u64 ptr_val = 0;
 	NV_STATUS st;
-	void *real_ptr;
+	void *real_ptr = NULL;
 
 	(void)pageSize;
 	if (!cpuPtr)
 		return NV_ERR_INVALID_ARGUMENT;
+	pre_state = bridge_mem_lookup_for_cpu_map(h2u(vaSpace), gpuPointer, NULL);
+	if (pre_state == BRIDGE_MEM_UNAVAILABLE)
+		return 0x33U; /* NV_ERR_INVALID_OBJECT_HANDLE */
 	st = nv_rs_uvm_iface_memory_cpu_map(h2u(vaSpace), gpuPointer, length, &ptr_val);
 	if (st == NV_OK) {
-		real_ptr = bridge_mem_find(h2u(vaSpace), gpuPointer);
-		*cpuPtr = real_ptr ? real_ptr : u2h(ptr_val);
+		post_state = bridge_mem_lookup_for_cpu_map(h2u(vaSpace), gpuPointer, &real_ptr);
+		if (post_state == BRIDGE_MEM_LIVE) {
+			*cpuPtr = real_ptr;
+		} else if (post_state == BRIDGE_MEM_UNAVAILABLE ||
+			   pre_state == BRIDGE_MEM_LIVE) {
+			/* Pending-free, quarantined, or concurrently freed sysmem record:
+			 * never fall through to u2h(ptr_val) (which is a GPU VA). */
+			return 0x33U; /* NV_ERR_INVALID_OBJECT_HANDLE */
+		} else {
+			/* FB allocation (not tracked in g_bridge_mems). */
+			*cpuPtr = u2h(ptr_val);
+		}
 	}
 	return st;
 }
@@ -2377,10 +2411,16 @@ NV_STATUS nvUvmInterfaceChannelAllocate(const uvmGpuTsgHandle tsg,
 	channelInfo->errorNotifier = &bc->error_notifier;
 	channelInfo->hwRunlistId = hw_runlist;
 	channelInfo->hwChannelId = hw_chid;
-	channelInfo->workSubmissionOffset = (bar0_vaddr != 0)
-		? (volatile NvU32 *)((u8 *)(uintptr_t)bar0_vaddr + 0x810090)
-		: &bc->work_submit;
-	channelInfo->workSubmissionToken = hw_chid;
+	/* Pre-Volta (Maxwell 0xa16f/0xb06f, Pascal 0xc06f) has no BAR0 + 0x810090
+	 * usermode doorbell (kfifoGetUsermodeDoorbell_GM107 -> NV_ERR_NOT_SUPPORTED);
+	 * leave workSubmissionOffset NULL and workSubmissionToken 0 so UVM submits
+	 * via USERD GP_PUT. Volta+ (0xc36f+) keeps the BAR0 + 0x810090 doorbell. */
+	if (host_class >= 0xc36fU) {
+		channelInfo->workSubmissionOffset = (bar0_vaddr != 0)
+			? (volatile NvU32 *)((u8 *)(uintptr_t)bar0_vaddr + 0x810090)
+			: &bc->work_submit;
+		channelInfo->workSubmissionToken = hw_chid;
+	}
 	if (bar0_vaddr != 0)
 		bridge_gpu_set_bar0(gpu_idx, gpu_gen, bar0_vaddr);
 	{

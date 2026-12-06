@@ -3482,7 +3482,8 @@ impl<A: RmAlloc> Table<A> {
             let blocks_va = if mapping.quarantined {
                 mapping.gpu == gpu && mapping.pdb == pdb
             } else {
-                mapping.reserves_va && same_space(mapping.client, mapping.space)
+                (mapping.reserves_va && same_space(mapping.client, mapping.space))
+                    || (mapping.mapped_size > 0 && mapping.gpu == gpu && mapping.pdb == pdb)
             };
             if blocks_va {
                 let ext = Extent {

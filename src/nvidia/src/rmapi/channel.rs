@@ -4022,7 +4022,11 @@ impl<A: RmAlloc> Table<A> {
                     }
                 }
                 if ch.bound {
-                    let _ = engine.unbind(ch.gpu, ch.id);
+                    let st = engine.unbind(ch.gpu, ch.id);
+                    engine.bus_flush(ch.gpu);
+                    if st != status::OK && st != status::NOT_SUPPORTED {
+                        continue;
+                    }
                 }
                 engine.instance_free(ch.gpu, ch.id, ch.instance);
                 self.channels[idx] = None;
@@ -4242,9 +4246,13 @@ impl<A: RmAlloc> Table<A> {
             if removal_confirmed {
                 engine.runlist_flush(gpu);
                 engine.channel_status(gpu, id);
-                let _ = engine.unbind(gpu, id);
-                if let Some(channel) = self.channels[index].as_mut() {
-                    channel.bound = false;
+                let unbind_st = engine.unbind(gpu, id);
+                if unbind_st == status::OK || unbind_st == status::NOT_SUPPORTED {
+                    if let Some(channel) = self.channels[index].as_mut() {
+                        channel.bound = false;
+                    }
+                } else {
+                    removal_confirmed = false;
                 }
             }
         }

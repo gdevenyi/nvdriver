@@ -438,9 +438,19 @@ pub enum SetPageDirOutcome {
     Unsupported,
     /// Hardware switch failed and old PDB / channel state was cleanly restored.
     FailedRolledBack,
-    /// Hardware switch and rollback confirmation both failed (or channels failed to resume);
-    /// affected channels remain quiesced/disabled out of service (`0x65`).
+    /// Hardware switch and rollback confirmation both failed (or channels failed to resume),
+    /// and every affected channel was confirmed stopped/disabled (`0x65`).
     FailedUnconfirmed,
+    /// Resume/quiesce failed and at least one channel whose enable was attempted could not be
+    /// confirmed stopped; affected channels may still be running (`0x65`).
+    FailedChannelsUnstopped,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ResumeChannelsOutcome {
+    AllResumed,
+    FailedAllStopped,
+    FailedChannelsUnstopped,
 }
 
 /// Per-TSG copy of the golden GR MAIN context buffer in VRAM (`_nv033210rm`).
@@ -938,11 +948,14 @@ impl LiveEngine {
         self.rd32_checked(reg).is_some_and(|after| (after & 1) == 0)
     }
 
+    #[inline(never)]
     fn resume_confirmed_channels(
         &mut self,
         channels: &[(u32, u32, u64)],
         was_enabled: &[u64; 4],
-    ) -> bool {
+    ) -> ResumeChannelsOutcome {
+        let gpu_id = self.gpu_id;
+        let mut attempted_enable = [0u64; 4];
         let mut all_ok = true;
         for (idx, &(_, hw_chid, inst)) in channels.iter().enumerate() {
             if inst == 0 {
@@ -950,20 +963,70 @@ impl LiveEngine {
             }
             if self.is_pdb_unconfirmed(hw_chid) {
                 all_ok = false;
-                continue;
+                break;
             }
             if Self::bit_get(was_enabled, idx) {
+                Self::bit_set(&mut attempted_enable, idx);
                 if !self.enable_channel_checked(hw_chid) {
                     all_ok = false;
+                    break;
                 }
             } else {
                 let reg = CCSR_BASE + 4 + 8 * u64::from(hw_chid);
                 if !self.rd32_checked(reg).is_some_and(|cur| (cur & 1) == 0) {
+                    Self::bit_set(&mut attempted_enable, idx);
                     all_ok = false;
+                    break;
                 }
             }
         }
-        all_ok
+        if all_ok {
+            return ResumeChannelsOutcome::AllResumed;
+        }
+        // Stop and verify EVERY channel whose enable was attempted (including the channel
+        // whose readback failed or whose disabled check failed) so no partially resumed
+        // channel is left running under `FailedUnconfirmed`.
+        let mut all_stopped = true;
+        for (idx, &(hw_tsg_id, hw_chid, inst)) in channels.iter().enumerate() {
+            if inst == 0 || !Self::bit_get(&attempted_enable, idx) {
+                continue;
+            }
+            if !self.disable_channel_checked(hw_chid)
+                || self.preempt_group(gpu_id, hw_tsg_id, true, None) != status::OK
+            {
+                all_stopped = false;
+            }
+        }
+        self.flush_bus();
+        if all_stopped {
+            ResumeChannelsOutcome::FailedAllStopped
+        } else {
+            ResumeChannelsOutcome::FailedChannelsUnstopped
+        }
+    }
+
+    #[inline(never)]
+    fn maxwell_resume_or_unconfirm(
+        &mut self,
+        channels: &[(u32, u32, u64)],
+        was_enabled: &[u64; 4],
+        any_prior_unconfirmed: bool,
+    ) -> SetPageDirOutcome {
+        let outcome = self.resume_confirmed_channels(channels, was_enabled);
+        if !any_prior_unconfirmed && outcome == ResumeChannelsOutcome::AllResumed {
+            return SetPageDirOutcome::FailedRolledBack;
+        }
+        for (j, &(_, ch, ch_inst)) in channels.iter().enumerate() {
+            if ch_inst != 0 {
+                self.mark_pdb_unconfirmed(ch, Self::bit_get(was_enabled, j));
+            }
+        }
+        match outcome {
+            ResumeChannelsOutcome::FailedAllStopped => SetPageDirOutcome::FailedUnconfirmed,
+            ResumeChannelsOutcome::FailedChannelsUnstopped | ResumeChannelsOutcome::AllResumed => {
+                SetPageDirOutcome::FailedChannelsUnstopped
+            }
+        }
     }
 
     pub fn clear_and_free(&mut self) {
@@ -1245,6 +1308,18 @@ impl LiveEngine {
         Some(next)
     }
 
+    /// Allocates and zeroes a VRAM table before publication, restoring `vram_cursor`
+    /// if checked zeroing fails so repeated failed MMIO attempts cannot exhaust the arena.
+    fn alloc_vram_zeroed_checked(&mut self, bytes: u64, align: u64) -> Option<u64> {
+        let saved_cursor = self.vram_cursor;
+        let addr = self.alloc_vram(bytes, align)?;
+        if !self.pramin_zero_checked(addr, bytes) {
+            self.vram_cursor = saved_cursor;
+            return None;
+        }
+        Some(addr)
+    }
+
     fn pramin_write32(&self, phys: u64, val: u32) {
         let saved = self.rd32(PRAMIN_WIN_REG);
         self.wr32(PRAMIN_WIN_REG, (phys >> 16) as u32);
@@ -1441,12 +1516,9 @@ impl LiveEngine {
             return V1WalkRes::Ready(dec.addr_small, walk.small_pte_index);
         }
         let pt_bytes = self.maxwell_v1_small_pt_bytes();
-        let Some(pt) = self.alloc_vram(pt_bytes, 0x1000) else {
+        let Some(pt) = self.alloc_vram_zeroed_checked(pt_bytes, 0x1000) else {
             return V1WalkRes::FailedBeforeAttach;
         };
-        if !self.pramin_zero_checked(pt, pt_bytes) {
-            return V1WalkRes::FailedBeforeAttach;
-        }
         let mut next = dec;
         next.size = mmu_v1::PdeSize::Full;
         next.aperture_small = mmu_v1::PdeAperture::VideoMemory;
@@ -1829,10 +1901,7 @@ impl LiveEngine {
         }
         if self.arch_mode.is_maxwell() {
             let root_bytes = self.maxwell_v1_root_bytes();
-            let pde = self.alloc_vram(root_bytes, 0x1000)?;
-            if !self.pramin_zero_checked(pde, root_bytes) {
-                return None;
-            }
+            let pde = self.alloc_vram_zeroed_checked(root_bytes, 0x1000)?;
             self.flush_bus();
             return Some((pde, pde));
         }
@@ -2144,10 +2213,7 @@ impl LiveEngine {
             } else {
                 0x1000
             };
-            let pde = self.alloc_vram(root_bytes, 0x1000)?;
-            if !self.pramin_zero_checked(pde, root_bytes) {
-                return None;
-            }
+            let pde = self.alloc_vram_zeroed_checked(root_bytes, 0x1000)?;
             self.flush_bus();
             self.rm_default_pdb = pde;
         }
@@ -2773,16 +2839,7 @@ impl LiveEngine {
                     self.clear_pdb_unconfirmed(hw_chid);
                 }
             }
-            if self.resume_confirmed_channels(channels, was_enabled) {
-                return SetPageDirOutcome::FailedRolledBack;
-            }
-            // Resume verification failed: preserve original pre-switch resume intent for
-            // every channel so a subsequent retry can recover cleanly.
-            for (i, &(_, hw_chid, inst)) in channels.iter().enumerate() {
-                if inst != 0 {
-                    self.mark_pdb_unconfirmed(hw_chid, Self::bit_get(was_enabled, i));
-                }
-            }
+            return self.maxwell_resume_or_unconfirm(channels, was_enabled, false);
         }
         SetPageDirOutcome::FailedUnconfirmed
     }
@@ -2875,30 +2932,37 @@ impl LiveEngine {
                     // Include the current channel (`..=i`) because its CCSR disable write may
                     // have succeeded even though readback failed; only report confirmed rollback
                     // after every originally-enabled channel's state is restored and verified.
-                    let resumed = self.resume_confirmed_channels(&channels[..=i], &was_enabled);
-                    if !any_prior_unconfirmed && resumed {
-                        return SetPageDirOutcome::FailedRolledBack;
-                    }
-                    for (j, &(_, ch, ch_inst)) in channels[..=i].iter().enumerate() {
-                        if ch_inst != 0 {
-                            self.mark_pdb_unconfirmed(ch, Self::bit_get(&was_enabled, j));
+                    let outcome = self.maxwell_resume_or_unconfirm(
+                        &channels[..=i],
+                        &was_enabled,
+                        any_prior_unconfirmed,
+                    );
+                    if outcome == SetPageDirOutcome::FailedUnconfirmed {
+                        // Channel `i` itself failed the initial disable check; re-confirm it is
+                        // stopped before reporting `FailedUnconfirmed`.
+                        if !self.disable_channel_checked(hw_chid)
+                            || self.preempt_group(gpu_id, hw_tsg_id, true, None) != status::OK
+                        {
+                            self.flush_bus();
+                            return SetPageDirOutcome::FailedChannelsUnstopped;
                         }
+                        self.flush_bus();
                     }
-                    return SetPageDirOutcome::FailedUnconfirmed;
+                    return outcome;
                 }
                 if Self::bit_get(&currently_enabled, i) {
                     disabled_any = true;
                 }
                 if self.preempt_group(gpu_id, hw_tsg_id, true, None) != status::OK {
-                    // Leave affected channels disabled and preserve each channel's original
-                    // resume intent until a later switch or rollback confirms a known PDB + TLB.
+                    // Preemption failed so channel `i` may still be in-flight on the engine;
+                    // preserve original resume intent and report unstopped state explicitly.
                     for (j, &(_, ch, ch_inst)) in channels[..=i].iter().enumerate() {
                         if ch_inst != 0 {
                             self.mark_pdb_unconfirmed(ch, Self::bit_get(&was_enabled, j));
                         }
                     }
                     self.flush_bus();
-                    return SetPageDirOutcome::FailedUnconfirmed;
+                    return SetPageDirOutcome::FailedChannelsUnstopped;
                 }
             }
             if disabled_any {
@@ -2911,31 +2975,21 @@ impl LiveEngine {
                     self.pramin_read32_checked(old_pde3 + off),
                     self.pramin_read32_checked(old_pde3 + off + 4),
                 ) else {
-                    let resumed = self.resume_confirmed_channels(channels, &was_enabled);
-                    if !any_prior_unconfirmed && resumed {
-                        return SetPageDirOutcome::FailedRolledBack;
-                    }
-                    for (j, &(_, ch, ch_inst)) in channels.iter().enumerate() {
-                        if ch_inst != 0 {
-                            self.mark_pdb_unconfirmed(ch, Self::bit_get(&was_enabled, j));
-                        }
-                    }
-                    return SetPageDirOutcome::FailedUnconfirmed;
+                    return self.maxwell_resume_or_unconfirm(
+                        channels,
+                        &was_enabled,
+                        any_prior_unconfirmed,
+                    );
                 };
                 if (lo != 0 || hi != 0)
                     && (!self.pramin_write32_checked(new_pde3 + off, lo)
                         || !self.pramin_write32_checked(new_pde3 + off + 4, hi))
                 {
-                    let resumed = self.resume_confirmed_channels(channels, &was_enabled);
-                    if !any_prior_unconfirmed && resumed {
-                        return SetPageDirOutcome::FailedRolledBack;
-                    }
-                    for (j, &(_, ch, ch_inst)) in channels.iter().enumerate() {
-                        if ch_inst != 0 {
-                            self.mark_pdb_unconfirmed(ch, Self::bit_get(&was_enabled, j));
-                        }
-                    }
-                    return SetPageDirOutcome::FailedUnconfirmed;
+                    return self.maxwell_resume_or_unconfirm(
+                        channels,
+                        &was_enabled,
+                        any_prior_unconfirmed,
+                    );
                 }
                 off += 8;
             }
@@ -3021,7 +3075,7 @@ impl LiveEngine {
                     }
                     self.flush_bus();
                     if !quiesced {
-                        return SetPageDirOutcome::FailedUnconfirmed;
+                        return SetPageDirOutcome::FailedChannelsUnstopped;
                     }
                     return self.maxwell_rollback_page_directory(
                         old_pde3,
@@ -6750,11 +6804,19 @@ impl Engine for LiveEngine {
         // Disable channel and preempt its TSG BEFORE clearing NV_RAMIN_ENGINE_WFI_PTR
         // (instance + 0x210/0x214), so FECS cleanly saves/unloads any resident GR context
         // instead of faulting with NV_PGRAPH_INTR_FECS_ERROR (0x80000) on later preemption.
-        let _ = self.disable(gpu, channel);
-        let _ = self.preempt_group(gpu, group, true, None);
+        if self.disable(gpu, channel) != status::OK {
+            return NvStatus(0x65);
+        }
+        let preempt = self.preempt_group(gpu, group, true, None);
+        if preempt != status::OK && preempt != status::NOT_SUPPORTED {
+            return preempt;
+        }
         self.flush_bus();
-        self.pramin_write32(instance.address + 0x210, 0x4);
-        self.pramin_write32(instance.address + 0x214, 0);
+        if !self.pramin_write32_checked(instance.address + 0x210, 0x4)
+            || !self.pramin_write32_checked(instance.address + 0x214, 0)
+        {
+            return status::RESOURCE_LOST;
+        }
         self.flush_bus();
         status::OK
     }
@@ -7944,12 +8006,21 @@ impl LiveEnginePool {
             if let Some(eng) = self.by_gpu_mut(gpu_id) {
                 eng.flush_tlb_aperture(pdb_phys, true)
             } else {
-                true
+                // No active engine: confirmed only when no unconfirmed teardown or
+                // unrecorded quiescence remains for `gpu_id`.
+                !self.has_pending_teardown(gpu_id) && !self.has_pending_quiesce_record(gpu_id)
             }
         } else {
             let mut all_ok = true;
             for eng in self.engines.iter_mut() {
-                if eng.active && !eng.flush_tlb_aperture(pdb_phys, true) {
+                if eng.active {
+                    if !eng.flush_tlb_aperture(pdb_phys, true) {
+                        all_ok = false;
+                    }
+                } else if eng.teardown_retry_pending
+                    || eng.quiesce_record_pending
+                    || eng.has_pascal_userd_bar1()
+                {
                     all_ok = false;
                 }
             }
@@ -8400,7 +8471,7 @@ impl Engine for LiveEnginePool {
     fn unmap_default_vram(&mut self, gpu: u32, va: u64, size: u64) -> bool {
         match self.by_gpu_mut(gpu) {
             Some(e) => e.unmap_default_vram(gpu, va, size),
-            None => true,
+            None => self.is_gpu_confirmed_quiesced(gpu),
         }
     }
 

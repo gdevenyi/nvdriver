@@ -104,6 +104,9 @@ struct SysmemPageTree {
     /// Maxwell MMU v1 big-page shift (`16` = 64 KiB, `17` = 128 KiB), or `0` for MMU v2/v3.
     v1_big_shift: u8,
     globals_mapped: bool,
+    /// `true` when a channel bound to this VA space failed TLB flush AND could not be
+    /// confirmed stopped/evicted in RM, so channel resource PTEs must stay mapped until teardown.
+    keep_channel_mappings: bool,
     /// What unconfirmed channel stops made of it: from `hold_gpu_va_space` on, the file's semaphore pools stay
     /// allocated; once kept (`keep_gpu_va_space`) it has token 0, is never destroyed before module unload, and gets or
     /// loses no file-wide mapping (`TreeHold`).
@@ -125,6 +128,7 @@ impl SysmemPageTree {
             v3: false,
             v1_big_shift: 0,
             globals_mapped: false,
+            keep_channel_mappings: false,
             hold: TreeHold::Normal,
             token: 0,
             owner: 0,
@@ -282,6 +286,7 @@ impl SysmemPageTree {
         self.v1_big_shift = 0;
         self.active = false;
         self.globals_mapped = false;
+        self.keep_channel_mappings = false;
         self.hold = TreeHold::Normal;
     }
 
@@ -1582,11 +1587,18 @@ impl Backend for KernelUvmBackend {
         size: u64,
     ) -> Result<(), Unavailable> {
         if let Some(tree) = find_tree(gpu_va_space) {
+            if !tree.hold.takes_new_mappings() || tree.keep_channel_mappings {
+                return Ok(());
+            }
             for i in 0..size.div_ceil(PAGE_4K) {
                 tree.unmap_page_4k(va + i * PAGE_4K);
             }
         }
         Ok(())
+    }
+
+    fn gpu_va_space_keeps_channel_mappings(&self, gpu_va_space: u64) -> bool {
+        find_tree(gpu_va_space).is_some_and(|tree| tree.keep_channel_mappings)
     }
 
     fn bind_channel(
@@ -1628,6 +1640,14 @@ impl Backend for KernelUvmBackend {
         if let Some(tree) = find_tree_by_client_and_gpu_mut(client, gpu_id) {
             let flushed = unsafe { rmapi_node::flush_gpu_tlb(tree.gpu_id, tree.root_phys) };
             if st == status::OK && !flushed {
+                // Stop and evict the newly bound RM channel context BEFORE returning `0x65`
+                // so `register_channel` rollback never unmaps resources still referenced by
+                // a live channel. If stopping cannot be confirmed, keep the resource mappings
+                // intact until GPU VA space teardown.
+                let stop = unsafe { rmapi_node::stop_channel_context(client, handle, true) };
+                if stop == ChannelStop::Unconfirmed {
+                    tree.keep_channel_mappings = true;
+                }
                 if tree.hold == TreeHold::Normal {
                     tree.hold = TreeHold::Unstopped;
                 }
@@ -2164,13 +2184,13 @@ fn free_managed_backing_pages(pages: usize, ptr_array: *mut *mut c_void) {
     }
 }
 
-fn drain_deferred_tlb_and_frees(rmapi_lock_held: bool) {
+fn drain_deferred_tlb_and_frees(rmapi_lock_held: bool) -> bool {
     let ranges = unsafe { &mut *ptr::addr_of_mut!(MANAGED_RANGES) };
     let has_pending_free = ranges.iter().any(|s| s.pending_free);
     let need_flush =
         TLB_FLUSH_PENDING.load(core::sync::atomic::Ordering::Acquire) || has_pending_free;
     if !need_flush {
-        return;
+        return false;
     }
     let trees = unsafe { &*ptr::addr_of!(PAGE_TREES) };
     let mut all_flushed = true;
@@ -2187,7 +2207,7 @@ fn drain_deferred_tlb_and_frees(rmapi_lock_held: bool) {
     }
     if !all_flushed {
         TLB_FLUSH_PENDING.store(true, core::sync::atomic::Ordering::Release);
-        return;
+        return true;
     }
     TLB_FLUSH_PENDING.store(false, core::sync::atomic::Ordering::Release);
     for slot in ranges.iter_mut() {
@@ -2196,6 +2216,7 @@ fn drain_deferred_tlb_and_frees(rmapi_lock_held: bool) {
             *slot = ManagedRange::empty();
         }
     }
+    false
 }
 
 fn free_managed_range_slot(slot: &mut ManagedRange, rmapi_lock_held: bool) {
@@ -2681,12 +2702,14 @@ pub unsafe extern "C" fn nv_rs_uvm_file_release(file: *mut UvmFile) {
 
 /// Drains any pending GPU TLB flushes and deferred managed-range page frees
 /// scheduled when `vma_closed` contended on `nv_rs_rmapi_lock`.
+/// Returns `true` if `TLB_FLUSH_PENDING` remains set after a failed flush so
+/// the C worker can schedule a bounded delayed retry.
 ///
 /// # Safety
 /// Caller holds `nv_rs_rmapi_node_lock` followed by `nv_rs_uvm_lock`.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn nv_rs_uvm_drain_deferred_frees() {
-    drain_deferred_tlb_and_frees(true);
+pub unsafe extern "C" fn nv_rs_uvm_drain_deferred_frees() -> bool {
+    drain_deferred_tlb_and_frees(true)
 }
 
 /// Releases all dynamically allocated UVM kernel slabs on module unload.

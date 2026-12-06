@@ -299,15 +299,33 @@ impl PmState {
     }
 
     /// Mirrors 580.178.04 `rm_transition_dynamic_power(enter=false)` (`0x6ee4ee0`).
-    pub fn runtime_resume(&self) -> RuntimeResumeDecision {
+    /// Begins runtime resume without clearing `PM_FLAG_RUNTIME_SUSPENDED` or
+    /// `PM_FLAG_RUNTIME_ENGINES_SAVED` so a failed resume stays retryable until
+    /// [`Self::finish_runtime_resume`] commits recovery.
+    pub fn begin_runtime_resume(&self) -> RuntimeResumeDecision {
         let cur = self.flags.load(Ordering::Acquire);
         if cur & PM_FLAG_SUSPENDED != 0 || cur & PM_FLAG_RUNTIME_SUSPENDED == 0 {
             return RuntimeResumeDecision::Noop;
         }
         let restart_runtime = cur & PM_FLAG_RUNTIME_ENGINES_SAVED != 0;
+        RuntimeResumeDecision::Perform { restart_runtime }
+    }
+
+    /// Commits a successful runtime resume after hardware recovery and optional
+    /// runtime engine restart complete.
+    pub fn finish_runtime_resume(&self) {
         self.flags.store(0, Ordering::Release);
         self.transitions.fetch_add(1, Ordering::AcqRel);
-        RuntimeResumeDecision::Perform { restart_runtime }
+    }
+
+    /// Single-step helper for unit tests that perform begin + commit together.
+    #[cfg(test)]
+    pub fn runtime_resume(&self) -> RuntimeResumeDecision {
+        let decision = self.begin_runtime_resume();
+        if matches!(decision, RuntimeResumeDecision::Perform { .. }) {
+            self.finish_runtime_resume();
+        }
+        decision
     }
 }
 /// Linear private per-device CPU graph. Finish releases the instance only AFTER
@@ -1556,9 +1574,10 @@ pub unsafe extern "C" fn nv_rs_gpu_pm_runtime_suspend(
     }
 }
 
-/// RTD3 dynamic runtime resume (`nv_pmops_runtime_resume`).
-/// Returns `1` when caller must restore D0 and restart runtime engines if
-/// `out_flags & PM_RESUME_FLAG_RESTART_RUNTIME`, `0` for no-op, or `< 0`.
+/// Begin RTD3 dynamic runtime resume (`nv_pmops_runtime_resume`).
+/// Returns `1` when caller must restore D0, retry any pending teardown, restart
+/// runtime engines if `out_flags & PM_RESUME_FLAG_RESTART_RUNTIME`, and then call
+/// [`nv_rs_gpu_pm_runtime_resume_finish`]; `0` for no-op; or `< 0`.
 /// # Safety
 /// `storage` is a live `KernelGpu` owned by the PCI driver.
 #[unsafe(no_mangle)]
@@ -1574,7 +1593,7 @@ pub unsafe extern "C" fn nv_rs_gpu_pm_runtime_resume(
         if state & (REMOVED | CLOSED) != 0 {
             return -19;
         }
-        match (&*ptr::addr_of!((*storage).pm)).runtime_resume() {
+        match (&*ptr::addr_of!((*storage).pm)).begin_runtime_resume() {
             RuntimeResumeDecision::Noop => {
                 if !out_flags.is_null() {
                     ptr::write(out_flags, 0);
@@ -1593,6 +1612,20 @@ pub unsafe extern "C" fn nv_rs_gpu_pm_runtime_resume(
                 1
             }
         }
+    }
+}
+
+/// Complete RTD3 dynamic runtime resume after D0 restore, teardown verification,
+/// bus-master enable, and optional runtime engine restart succeed.
+/// # Safety
+/// `storage` is a live `KernelGpu` owned by the PCI driver.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_gpu_pm_runtime_resume_finish(storage: *mut KernelGpu) {
+    unsafe {
+        if !valid(storage) {
+            return;
+        }
+        (&*ptr::addr_of!((*storage).pm)).finish_runtime_resume();
     }
 }
 
@@ -1798,5 +1831,60 @@ mod pm_tests {
             assert!(!pm.is_suspended());
             assert_eq!(pm.transitions(), cycle);
         }
+    }
+
+    #[test]
+    fn failed_system_and_runtime_resume_remain_retryable_with_restart_flag() {
+        let pm = PmState::new();
+        assert_eq!(
+            pm.begin_suspend(PmAction::Hibernate, true),
+            Ok(SuspendDecision::Perform)
+        );
+        // First resume attempt fails before finish_resume() is called.
+        assert_eq!(
+            pm.begin_resume(),
+            ResumeDecision::Perform {
+                from_hibernate: true,
+                restart_runtime: true,
+            }
+        );
+        assert!(pm.is_suspended());
+        assert_eq!(pm.transitions(), 0);
+        // Retry must still see Perform with from_hibernate + restart_runtime intact.
+        assert_eq!(
+            pm.begin_resume(),
+            ResumeDecision::Perform {
+                from_hibernate: true,
+                restart_runtime: true,
+            }
+        );
+        pm.finish_resume();
+        assert!(!pm.is_suspended());
+        assert_eq!(pm.transitions(), 1);
+        assert_eq!(pm.begin_resume(), ResumeDecision::AlreadyRunning);
+
+        // Same for runtime PM: begin_runtime_resume leaves flags intact until finish.
+        assert_eq!(
+            pm.runtime_suspend(1, true, false),
+            Ok(RuntimeSuspendDecision::Perform)
+        );
+        assert_eq!(
+            pm.begin_runtime_resume(),
+            RuntimeResumeDecision::Perform {
+                restart_runtime: true,
+            }
+        );
+        assert!(pm.is_runtime_suspended());
+        assert_eq!(pm.transitions(), 1);
+        assert_eq!(
+            pm.begin_runtime_resume(),
+            RuntimeResumeDecision::Perform {
+                restart_runtime: true,
+            }
+        );
+        pm.finish_runtime_resume();
+        assert!(!pm.is_runtime_suspended());
+        assert_eq!(pm.transitions(), 2);
+        assert_eq!(pm.begin_runtime_resume(), RuntimeResumeDecision::Noop);
     }
 }

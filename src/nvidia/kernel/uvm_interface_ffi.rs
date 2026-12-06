@@ -20,7 +20,8 @@ use nv_rs_core::uvm::interface_abi::{
     UvmGpuPagingChannelAllocParams, UvmGpuTsgAllocParams, UvmLinkType, UvmPlatformInfo,
 };
 use nv_rs_core::uvm::interface_dispatch::{
-    UvmGpuDescriptor, UvmGpuPlatformInfo, UvmInterfaceRegistry, NV_ERR_NOT_SUPPORTED,
+    LegacyUvmGeometry, UvmGpuDescriptor, UvmGpuPlatformInfo, UvmInterfaceRegistry,
+    NV_ERR_NOT_SUPPORTED,
 };
 
 unsafe extern "C" {
@@ -114,18 +115,11 @@ pub(crate) unsafe fn register_live_legacy(
     pci_device_id: u32,
     fb_size_bytes: u64,
     profile: &'static nv_rs_core::gpu::legacy_hal::chip::ChipProfile,
+    geom: LegacyUvmGeometry,
 ) {
     unsafe {
-        let family = match profile.arch {
-            0x11 => nv_rs_core::gpu::chip_arch::ArchFamily::Maxwell1,
-            0x12 => nv_rs_core::gpu::chip_arch::ArchFamily::Maxwell2,
-            _ => nv_rs_core::gpu::chip_arch::ArchFamily::Pascal,
-        };
-        let mut desc = UvmGpuDescriptor::tesla_v100(uuid, pci_device_id, fb_size_bytes);
-        desc.family = family;
-        desc.gpu_arch = u32::from(profile.arch) << 4;
-        desc.gpu_implementation = u32::from(profile.impl_id);
-        desc.ecc_enabled = false;
+        let mut desc =
+            UvmGpuDescriptor::for_legacy_chip(uuid, pci_device_id, fb_size_bytes, profile, geom);
         desc.gpu_id = gpu_id;
         desc.live_probe = true;
         if let Some(limit) = dma_addressable_limit_for_bits(nv_rs_rmapi_gpu_dma_bits(gpu_id)) {
@@ -366,7 +360,7 @@ unsafe fn unmap_and_free_alloc(
     if let Some((gpu_id, pde3, pde0, length, hw_mapped)) =
         iface.live_alloc_hw_info(va_space, gpu_va)
     {
-        if hw_mapped && gpu_id != 0 && pde3 != 0 && pde0 != 0 {
+        if hw_mapped && pde3 != 0 && pde0 != 0 {
             match unsafe {
                 crate::rmapi_node::uvm_hw_unmap_range(gpu_id, pde3, pde0, gpu_va, length)
             } {
@@ -414,7 +408,7 @@ unsafe fn reclaim_or_detach_vas_quarantine(
         return false;
     }
     match iface.vas_hw_info(va_space) {
-        Some((gpu_id, _, pde3, _)) if gpu_id != 0 && pde3 != 0 => {
+        Some((gpu_id, _, pde3, _)) if pde3 != 0 => {
             if unsafe { crate::rmapi_node::uvm_hw_flush_vas_tlb(gpu_id, pde3) } {
                 iface.reclaim_quarantined_allocs_for_vas(va_space);
                 true
@@ -780,7 +774,7 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_memory_alloc_sys(
             Ok(va) => {
                 if !page_phys_list.is_null() && page_count_usize > 0 {
                     if let Some((gpu_id, _bar0, pde3, pde0)) = iface.vas_hw_info(va_space) {
-                        if gpu_id != 0 && pde3 != 0 && pde0 != 0 {
+                        if pde3 != 0 && pde0 != 0 {
                             let pages =
                                 core::slice::from_raw_parts(page_phys_list, page_count_usize);
                             match crate::rmapi_node::uvm_hw_map_pages(gpu_id, pde3, pde0, va, pages) {
@@ -871,10 +865,8 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_address_space_create(
         match iface.address_space_create(device, va_base, va_size, enable_ats) {
             Ok((handle, info)) => {
                 if let Some((gpu_id, _bar0)) = iface.device_hw_ids(device) {
-                    if gpu_id != 0 {
-                        if let Some((pde3, pde0)) = crate::rmapi_node::uvm_hw_create_vas(gpu_id) {
-                            iface.set_vas_hw_pdb(handle, pde3, pde0);
-                        }
+                    if let Some((pde3, pde0)) = crate::rmapi_node::uvm_hw_create_vas(gpu_id) {
+                        iface.set_vas_hw_pdb(handle, pde3, pde0);
                     }
                 }
                 *va_space_out = handle;
@@ -940,7 +932,7 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_set_page_directory(
         }
         if user_vas.is_none() {
             if let Some((gpu_id, _bar0, old_pde3, _pde0)) = prev_hw {
-                if gpu_id != 0 && old_pde3 != 0 && phys_address != 0 {
+                if old_pde3 != 0 && phys_address != 0 {
                     let scratch = &mut *ptr::addr_of_mut!(UVM_CH_SCRATCH);
                     let n = iface.collect_vas_channels(va_space, scratch);
                     match crate::rmapi_node::uvm_hw_set_page_directory(
@@ -961,7 +953,8 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_set_page_directory(
                         crate::rmapi_node::SetPageDirOutcome::FailedRolledBack => {
                             return NvStatus(0x33).0;
                         }
-                        crate::rmapi_node::SetPageDirOutcome::FailedUnconfirmed => {
+                        crate::rmapi_node::SetPageDirOutcome::FailedUnconfirmed
+                        | crate::rmapi_node::SetPageDirOutcome::FailedChannelsUnstopped => {
                             return NvStatus(0x65).0;
                         }
                     }
@@ -984,12 +977,10 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_set_page_directory(
                     }
                     #[cfg(not(nv_rs_edu_guest))]
                     if let Some((gpu_id, _, _, _)) = prev_hw {
-                        if gpu_id != 0 {
-                            let _ = crate::rmapi_node::flush_gpu_tlb(gpu_id, phys_address);
-                        }
+                        let _ = crate::rmapi_node::flush_gpu_tlb(gpu_id, phys_address);
                     }
-                } else if let Some((gpu_id, _bar0, old_pde3, _pde0)) = prev_hw {
-                    if gpu_id != 0 && old_pde3 != 0 && phys_address != 0 && vidmem_aperture {
+                } else if let Some((_gpu_id, _bar0, old_pde3, _pde0)) = prev_hw {
+                    if old_pde3 != 0 && phys_address != 0 && vidmem_aperture {
                         iface.set_vas_hw_pde3(va_space, phys_address);
                     }
                 }
@@ -1149,7 +1140,7 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_channel_allocate(
                     if let Some((_vas, gpu_id, bar0, pde3, pde0, runlist, hw_tsg_id)) =
                         iface.tsg_hw_info(tsg)
                     {
-                        if gpu_id != 0 && pde3 != 0 && pde0 != 0 {
+                        if pde3 != 0 && pde0 != 0 {
                             let (Some(gpfifo_va), Some(hw_chid)) = (
                                 iface.alloc_internal_gpu_va(gpfifo_bytes, 0x1000),
                                 iface.channel_hw_chid(h),
@@ -1772,7 +1763,7 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_bind_channel_resources(
             }
             if n > 0 {
                 if let Some((_, _, pde3, _)) = iface.vas_hw_info(va_space) {
-                    if gpu_id != 0 && pde3 != 0 {
+                    if pde3 != 0 {
                         crate::rmapi_node::uvm_hw_map_global_ctx_in_pde3(gpu_id, pde3);
                     }
                 }

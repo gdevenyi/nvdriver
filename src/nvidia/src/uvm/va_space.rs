@@ -347,6 +347,12 @@ pub trait Backend {
         va: u64,
         size: u64,
     ) -> Result<(), Unavailable>;
+    /// Returns `true` when `gpu_va_space` has a bound RM channel whose stop/unbind could not
+    /// be confirmed, so channel resource mappings must remain intact until the GPU VA space
+    /// is torn down/quiesced.
+    fn gpu_va_space_keeps_channel_mappings(&self, _gpu_va_space: u64) -> bool {
+        false
+    }
     /// `uvm_parent_gpu_add_user_channel` and `bind_channel_resources`
     /// (`BindChannelResources` with one (resource id, VA) pair per buffer).
     fn bind_channel(
@@ -1939,9 +1945,14 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
             }
             return Ok(status::OK);
         }
-        // Error paths: drop the range references taken above and the retained channel.
-        self.release_channel_ranges(backend, &channel)?;
-        backend.release_channel(info.token)?;
+        // Error paths: drop the range references taken above and the retained channel, unless
+        // a bound RM channel could not be confirmed stopped (keep its ranges/PTEs in place).
+        if backend.gpu_va_space_keeps_channel_mappings(token) {
+            self.hold_unstopped(backend, channel.gpu)?;
+        } else {
+            self.release_channel_ranges(backend, &channel)?;
+            backend.release_channel(info.token)?;
+        }
         Ok(result)
     }
 

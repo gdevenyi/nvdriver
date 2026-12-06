@@ -1823,16 +1823,24 @@ pub(crate) unsafe fn stop_channel_context(
         }
         let node = &mut *ptr;
         if let Some(info) = node.classes.channels.channel_info(client, handle) {
+            let pool = &mut *ptr::addr_of_mut!(LIVE_ENGINES);
+            if let Some(eng) = pool.by_gpu_mut(info.gpu) {
+                if eng.active {
+                    use nv_rs_core::rmapi::channel::Engine;
+                    let evict_st = eng.evict_ctx(info.gpu, info.group_id, info.id, info.instance);
+                    if evict_st != nv_rs_core::rmapi::status::OK {
+                        return ChannelStop::Unconfirmed;
+                    }
+                }
+            } else if pool.has_pending_teardown(info.gpu)
+                || pool.has_pending_quiesce_record(info.gpu)
+            {
+                return ChannelStop::Unconfirmed;
+            }
             let _ = node
                 .classes
                 .channels
                 .set_context_bound(client, handle, false);
-            if let Some(eng) = (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).by_gpu_mut(info.gpu) {
-                if eng.active {
-                    use nv_rs_core::rmapi::channel::Engine;
-                    let _ = eng.evict_ctx(info.gpu, info.group_id, info.id, info.instance);
-                }
-            }
         }
         ChannelStop::Stopped
     }
@@ -2213,6 +2221,10 @@ pub(crate) unsafe fn activate_legacy_runtime(
             nv_rs_core::mmu::vram::legacy_vram_window(total_vram);
         let mut legacy_uuid = [0u8; 16];
         let mut legacy_pci_dev_id = 0u32;
+        let mut legacy_geom = nv_rs_core::uvm::interface_dispatch::LegacyUvmGeometry {
+            reserved_fb_bytes: total_vram.saturating_sub(legacy_video_last.saturating_add(1)),
+            ..nv_rs_core::uvm::interface_dispatch::LegacyUvmGeometry::default()
+        };
         if let Some(facts) = node.gpus.facts_mut(gpu_id) {
             let rd = |off: u64| -> u32 {
                 let mut v = 0u32;
@@ -2319,6 +2331,35 @@ pub(crate) unsafe fn activate_legacy_runtime(
             populate_live_inforom(pci, &mut facts.props);
             legacy_uuid = facts.uuid;
             legacy_pci_dev_id = facts.pci_device_id;
+            legacy_geom.pci_subsystem_id = facts.pci_subsystem_id;
+            legacy_geom.ecc_enabled = facts.ecc_enabled;
+            let raw_max_gpc = rd(0x22430);
+            if raw_max_gpc != u32::MAX && (raw_max_gpc >> 20) != 0xbad {
+                legacy_geom.max_gpc_count = raw_max_gpc & 0x1f;
+            }
+            let raw_max_tpc = rd(0x22434);
+            if raw_max_tpc != u32::MAX && (raw_max_tpc >> 20) != 0xbad {
+                legacy_geom.max_tpc_per_gpc_count = raw_max_tpc & 0x1f;
+            }
+            if let Some(fs) = facts.gr_fs {
+                let gpcs = fs.gpc_mask.count_ones();
+                if gpcs != 0 {
+                    legacy_geom.gpc_count = gpcs;
+                    let mut tpcs = 0u32;
+                    let mut max_tpc = 0u32;
+                    for &mask in fs.tpc_masks.iter().take((gpcs as usize).min(fs.tpc_masks.len())) {
+                        let c = mask.count_ones();
+                        tpcs = tpcs.saturating_add(c);
+                        if c > max_tpc {
+                            max_tpc = c;
+                        }
+                    }
+                    legacy_geom.tpc_count = tpcs;
+                    if legacy_geom.max_tpc_per_gpc_count < max_tpc {
+                        legacy_geom.max_tpc_per_gpc_count = max_tpc;
+                    }
+                }
+            }
         }
         if let Some(instance) = node.gpus.instance_of(gpu_id) {
             node.cache.flush(instance as u8);
@@ -2329,6 +2370,7 @@ pub(crate) unsafe fn activate_legacy_runtime(
             legacy_pci_dev_id,
             total_vram,
             profile,
+            legacy_geom,
         );
         crate::modeset_ffi::register_live_gpu(gpu_id);
         if (&*ptr::addr_of!(LIVE_ENGINES))
@@ -2421,11 +2463,12 @@ pub(crate) unsafe fn flush_gpu_tlb(gpu_id: u32, pdb_phys: u64) -> bool {
         if gpu_id == 0 {
             // Broadcast flush: invalidate both GSP-RM and Pre-GSP GPUs so mixed
             // Pre-GSP (GV100) + GSP-RM (Turing–Blackwell) hosts never skip either side (#127).
-            crate::gsp_route::ga10x_flush_all();
-            return (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).flush_gpu_tlb(0, pdb_phys);
+            let gsp_ok = crate::gsp_route::ga10x_flush_all();
+            let live_ok = (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).flush_gpu_tlb(0, pdb_phys);
+            return gsp_ok && live_ok;
         }
-        if crate::gsp_route::ga10x_flush(gpu_id).is_some() {
-            return true;
+        if let Some(ok) = crate::gsp_route::ga10x_flush(gpu_id) {
+            return ok;
         }
         (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).flush_gpu_tlb(gpu_id, pdb_phys)
     }
@@ -2471,6 +2514,7 @@ pub(crate) enum SetPageDirOutcome {
     Unsupported,
     FailedRolledBack,
     FailedUnconfirmed,
+    FailedChannelsUnstopped,
 }
 
 #[cfg(not(nv_rs_edu_guest))]
@@ -3670,12 +3714,29 @@ static mut MODESET_VRAM_BLOCK: [u8; nv_rs_core::rmapi::memory::PARAMS] =
     [0; nv_rs_core::rmapi::memory::PARAMS];
 
 #[cfg(not(nv_rs_edu_guest))]
+const fn is_dedicated_userd_boot0(boot0: u32) -> bool {
+    matches!(
+        (boot0 >> 20) & 0x1ff,
+        0x117 | 0x118 | 0x120 | 0x124 | 0x126 | 0x130 | 0x134
+    )
+}
+
+#[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
 unsafe fn modeset_bar1_window(node: &mut Node, gpu_id: u32) -> Option<(u64, u64)> {
+    unsafe extern "C" {
+        fn nv_rs_runtime_engines() -> bool;
+    }
     if let Some(g) = crate::ga10x::get(gpu_id) {
         return Some((g.mem.bar1_phys, g.mem.bar1_mapped));
     }
+    if pascal_userd_bar1_active(gpu_id) {
+        return None;
+    }
     let facts = node.gpus.facts_mut(gpu_id)?;
+    if is_dedicated_userd_boot0(facts.boot0) && unsafe { nv_rs_runtime_engines() } {
+        return None;
+    }
     let (bar1, bar1_size) = facts.bars.map_or((0, 0), |b| (b.bar1, b.bar1_size));
     let id_bytes = bar1_identity_bytes(gpu_id);
     if id_bytes != 0 && bar1 != 0 {

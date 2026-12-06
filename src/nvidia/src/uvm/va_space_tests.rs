@@ -48,11 +48,14 @@ struct Mock {
     /// destroyed with the GPU VA space unless kept, with what unconfirmed stops made of it and
     /// the VA ranges mapped in it (external mappings and managed memory only).
     trees: Vec<MockTree>,
+    /// Simulates an unstopped bound RM channel whose mappings must remain in place on `0x65`.
+    keep_channel_mappings_on_bind_fail: bool,
 }
 
 struct MockTree {
     token: u64,
     hold: TreeHold,
+    keep_channel_mappings: bool,
     /// `[start, end)` of each mapping.
     mapped: Vec<(u64, u64)>,
 }
@@ -122,6 +125,7 @@ impl Backend for Mock {
             self.trees.push(MockTree {
                 token,
                 hold: TreeHold::Normal,
+                keep_channel_mappings: false,
                 mapped: Vec::new(),
             });
             Ok(token)
@@ -240,6 +244,12 @@ impl Backend for Mock {
             .push(format!("unmap_channel_resource {token:x} {va:x} {size:x}"));
         Ok(())
     }
+    fn gpu_va_space_keeps_channel_mappings(&self, token: u64) -> bool {
+        self.trees
+            .iter()
+            .find(|t| t.token == token)
+            .is_some_and(|t| t.keep_channel_mappings)
+    }
     fn bind_channel(
         &mut self,
         channel: u64,
@@ -249,10 +259,16 @@ impl Backend for Mock {
             .iter()
             .map(|(id, va)| format!("{id}@{va:x}"))
             .collect();
-        Ok(self.step(
+        let st = self.step(
             "bind_channel",
             format!("bind_channel {channel:x} {}", pairs.join(",")),
-        ))
+        );
+        if st == NvStatus(0x65) && self.keep_channel_mappings_on_bind_fail {
+            if let Some(tree) = self.trees.last_mut() {
+                tree.keep_channel_mappings = true;
+            }
+        }
+        Ok(st)
     }
     fn stop_channel(&mut self, channel: u64, immediate: bool) -> Result<ChannelStop, Unavailable> {
         // stock passes va_space->user_channel_stops_are_immediate, which is 0 outside a test
@@ -4773,5 +4789,50 @@ fn uvm_api_range_type_check_matches_stock_580() {
             .unwrap()
             .uvm_api_range_type_check(0x6000_0000, 0x2000, true),
         ApiRangeType::Invalid
+    );
+}
+
+#[test]
+fn register_channel_keeps_mappings_when_bind_flush_fails_and_stop_unconfirmed() {
+    let (mut file, mut mock) = ready();
+    mock.channels.push((
+        0x44,
+        None,
+        vec![ChannelResource {
+            id: 1,
+            descriptor: 0x20_0000,
+            size: 0x1000,
+            alignment: 0x1000,
+            page_size: 0x1000,
+        }],
+    ));
+    mock.fail = Some(("bind_channel", NvStatus(0x65)));
+    mock.keep_channel_mappings_on_bind_fail = true;
+    mock.taken();
+
+    assert_eq!(
+        register_channel(&mut file, &mut mock, &UUID_A, 0x44, 0x1000_0000, 0x10_0000),
+        0x65
+    );
+    let log = mock.taken();
+    assert!(
+        !log.iter().any(|e| e.starts_with("unmap_channel_resource ")),
+        "must not unmap channel resources when RM channel stop was unconfirmed: {log:?}"
+    );
+    assert!(
+        log.iter().any(|e| e.starts_with("hold_gpu_va_space ")),
+        "must mark GPU VA space unstopped when RM channel remains bound: {log:?}"
+    );
+    // The channel's resource VA remains occupied in the VA space so later ranges cannot
+    // overwrite the kept PTEs.
+    assert_ne!(
+        range(
+            &mut file,
+            &mut mock,
+            ioctl::UVM_CREATE_EXTERNAL_RANGE,
+            0x1000_0000,
+            0x1000
+        ),
+        0
     );
 }

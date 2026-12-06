@@ -5974,25 +5974,22 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
         } else {
             None
         };
-        let (target_space_id, target_pdb) = if handle == 0 {
-            (None, 0u64)
+        // Native `0x57` (`NV_ESC_RM_MAP_MEMORY_DMA`) installs hardware PTEs into the GPU's
+        // single RM default page directory (`rm_default_pdb`, keyed by `pdb = 0`), even for
+        // handles created in an externally owned `0x90f1` space. Key quarantine checks by that
+        // same root (`0`) so `CLASS_VIRTUAL` reservations never overlap ranges quarantined by
+        // unconfirmed native `0x57` mappings.
+        let target_space_id = if handle == 0 {
+            None
         } else {
             self.classes
                 .spaces
                 .iter()
                 .flatten()
                 .find(|e| e.client == object.client && e.handle == handle)
-                .map_or((None, 0u64), |e| {
-                    let pdb = e
-                        .directory
-                        .filter(|d| {
-                            matches!(e.space, Constructed::New(s) if s.externally_owned)
-                                && d.address != 0
-                        })
-                        .map_or(0u64, |d| d.address);
-                    (Some(e.space_id), pdb)
-                })
+                .map(|e| e.space_id)
         };
+        let target_pdb = 0u64;
         let GpuClasses { memory, spaces, .. } = &mut *self.classes;
         let range = match memory.virtual_alloc_reserved_matching_scoped(
             &mut reply,

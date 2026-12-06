@@ -5907,14 +5907,18 @@ fn maxwell_channel_class_mismatch_is_rejected_and_pdb_propagates_big_page_size()
             .0,
         status::NOT_SUPPORTED.0
     );
-    let _ = gm107.node.classes.set_page_directory(
-        client107,
-        SPACE,
-        Some(PageDir {
-            address: 0x0000_0001_2000_0000,
-            entries: 16_384,
-            sysmem: true,
-        }),
+    let replacement_pdb = 0x0000_0001_2000_0000u64;
+    assert_eq!(
+        gm107.node.classes.set_page_directory(
+            client107,
+            SPACE,
+            Some(PageDir {
+                address: replacement_pdb,
+                entries: 16_384,
+                sysmem: true,
+            }),
+        ),
+        status::OK
     );
     assert_eq!(
         gm107
@@ -5933,6 +5937,23 @@ fn maxwell_channel_class_mismatch_is_rejected_and_pdb_propagates_big_page_size()
         .iter()
         .find_map(|(&(_, offset), &value)| (offset == 0x200).then_some(value))
         .expect("GM107 PDB word 0x200 written");
+    let gm107_word_204 = gm107
+        .engine
+        .words
+        .iter()
+        .find_map(|(&(_, offset), &value)| (offset == 0x204).then_some(value))
+        .expect("GM107 PDB word 0x204 written");
+    let gm107_pdb_addr =
+        u64::from(gm107_word_200 & !0xfff) | (u64::from(gm107_word_204 & 0xff) << 32);
+    assert_eq!(
+        gm107_pdb_addr, replacement_pdb,
+        "GM107 channel instance must use the replacement page directory rather than World::populate's DIRECTORY"
+    );
+    assert_eq!(
+        gm107_word_200 & 0x3,
+        0x2,
+        "GM107 replacement sysmem page directory must encode coherent sysmem aperture"
+    );
     assert_eq!(
         gm107_word_200 & (1 << 11),
         0,
@@ -6446,6 +6467,126 @@ fn tsg_with_pending_ce_preempt_rejects_video_reclassification() {
                 .iter()
                 .any(|e| e.starts_with("instance-free ")),
         "retired CE channel must finalize once real preemption confirms: {:?}",
+        world.engine.log
+    );
+}
+
+#[test]
+fn checked_unbind_failure_retains_channel_and_userd_until_recovery_succeeds() {
+    let mut world = World::new();
+    world.compute_group(TSG, SHARE);
+    let params = ChannelParams::workload(0, NOTIFIER, SHARE);
+    assert_eq!(
+        world
+            .alloc(TSG, CH0, channel::CLASS_CHANNEL, &params.bytes())
+            .0,
+        0
+    );
+    assert_eq!(
+        world
+            .alloc(CH0, 0x5c00_0050, channel::CLASS_COMPUTE, &[0; 16])
+            .0,
+        0
+    );
+    let first_chid = world
+        .node
+        .classes
+        .channels
+        .channel(world.client, CH0)
+        .unwrap()
+        .id;
+    let client = world.client;
+    assert!(world
+        .node
+        .classes
+        .channels
+        .set_context_bound(client, CH0, true));
+    assert_eq!(world.control(TSG, channel::CMD_SCHEDULE, &[1, 0, 0]).0, 0);
+
+    // 1. Immediate retirement path (`stop_channel`): `unbind` returns RESOURCE_LOST.
+    //    Channel must stay bound + retire_pending (ChID occupied, instance not freed).
+    world.engine.take();
+    world.engine.fail = Some(("unbind", status::RESOURCE_LOST));
+    assert_eq!(world.free(CH0), 0);
+    assert!(
+        world.engine.log.iter().any(|e| e.starts_with("unbind ")),
+        "expected unbind attempt on immediate free: {:?}",
+        world.engine.log
+    );
+    assert!(
+        !world
+            .engine
+            .log
+            .iter()
+            .any(|e| e.starts_with("instance-free ")),
+        "must not free instance when checked unbind failed: {:?}",
+        world.engine.log
+    );
+    // Allocating a fresh channel must NOT reuse `first_chid` while unbind is unconfirmed.
+    const TSG2: u32 = 0x5c00_0051;
+    const SHARE2: u32 = 0x5c00_0052;
+    world.compute_group(TSG2, SHARE2);
+    let params2 = ChannelParams::workload(1, NOTIFIER, SHARE2);
+    assert_eq!(
+        world
+            .alloc(TSG2, CH1, channel::CLASS_CHANNEL, &params2.bytes())
+            .0,
+        0
+    );
+    let second_chid = world
+        .node
+        .classes
+        .channels
+        .channel(world.client, CH1)
+        .unwrap()
+        .id;
+    assert_ne!(
+        second_chid, first_chid,
+        "ChID must not be reused while prior channel's checked unbind failed"
+    );
+
+    // 2. Deferred retirement path (`finalize_retired_on_runlist_with`): `unbind` still fails.
+    world.engine.take();
+    world
+        .node
+        .classes
+        .channels
+        .recover_retired_channels(&mut world.engine, GPU);
+    assert!(
+        world.engine.log.iter().any(|e| e.starts_with("unbind ")),
+        "recovery must retry unbind on deferred retired channel: {:?}",
+        world.engine.log
+    );
+    assert!(
+        !world
+            .engine
+            .log
+            .iter()
+            .any(|e| e.starts_with("instance-free ")),
+        "deferred retirement must retain channel while unbind still fails: {:?}",
+        world.engine.log
+    );
+
+    // 3. Once `unbind` succeeds, recovery detaches and frees the retained channel cleanly.
+    world.engine.fail = None;
+    world.engine.take();
+    world
+        .node
+        .classes
+        .channels
+        .recover_retired_channels(&mut world.engine, GPU);
+    assert!(
+        world
+            .engine
+            .log
+            .iter()
+            .any(|e| e == &format!("unbind ch={first_chid:x}"))
+            && world
+                .engine
+                .log
+                .iter()
+                .any(|e| e.starts_with("instance-free ")),
+        "recovery must finalize retired channel once unbind succeeds: {:?}",
         world.engine.log
     );
 }
