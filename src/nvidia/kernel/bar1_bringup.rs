@@ -663,13 +663,27 @@ pub(crate) fn run(
     if cleaned.is_err() && result == RESULT_PASS {
         result = RESULT_TEARDOWN;
     }
-    if !master_was_on {
-        let _ = unsafe { nv_rs_pci_bus_master(pci, false) };
+    let mastering_quiesced = if !master_was_on {
+        let rc = unsafe { nv_rs_pci_bus_master(pci, false) };
+        rc == 0
+    } else {
+        true
+    };
+    let flush_restored = io
+        .registers
+        .write32(FLUSH_ADDRESS_REGISTER, saved_flush)
+        .is_ok();
+    if (!mastering_quiesced || !flush_restored) && result == RESULT_PASS {
+        result = RESULT_TEARDOWN;
     }
-    let _ = io.registers.write32(FLUSH_ADDRESS_REGISTER, saved_flush);
-    let _ = dma.unmap(&flush_backing, &flush_mapping);
-    let _ = dma.release(&flush_backing);
-    let _ = dma.close_in_place();
+    if mastering_quiesced && flush_restored {
+        let _ = dma.unmap(&flush_backing, &flush_mapping);
+        let _ = dma.release(&flush_backing);
+        let _ = dma.close_in_place();
+    }
+    // Otherwise `dma` drops open: `LinuxDma::drop` logs the leak and retains the
+    // mapping, backing page, and PCI lease rather than freeing DMA memory the
+    // device may still reach.
     note(NOTE_RESULT, result);
     if result == RESULT_PASS {
         Ok(())

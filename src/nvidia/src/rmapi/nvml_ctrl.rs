@@ -1492,6 +1492,26 @@ pub const fn pwr_limits_for_arch(arch: [u32; 3]) -> PwrLimits {
     }
 }
 
+/// Tesla P100 PCIe 16 GB (`GP100`, 10de:15f8) board envelope: min 125 W, default and max
+/// 250 W, as stock 580.178.04 reports on that board [O]. Stored and reported only: nothing
+/// under this driver enforces a power limit on GP100.
+pub const GP100_PCIE_16GB_PWR_LIMITS: PwrLimits = PwrLimits {
+    min_mw: 125_000,
+    default_mw: 250_000,
+    max_mw: 250_000,
+};
+
+/// Returns the power policy envelope for `[arch, imp, rev]` and the PCI device/vendor word.
+/// The envelope is the board's: only the Tesla P100 PCIe 16 GB (10de:15f8) differs from
+/// [`pwr_limits_for_arch`]; other GP100 boards (not observed) keep it.
+pub const fn pwr_limits_for_board(arch: [u32; 3], pci_device_id: u32) -> PwrLimits {
+    if arch[0] == 0x130 && arch[1] == 0 && pci_device_id >> 16 == 0x15f8 {
+        GP100_PCIE_16GB_PWR_LIMITS
+    } else {
+        pwr_limits_for_arch(arch)
+    }
+}
+
 /// Architecture-aware `0x2080a618` (`NV2080_CTRL_CMD_PMGR_PWR_POLICY_GET_INFO`, 8620 bytes).
 #[inline(never)]
 pub fn pmgr_pwr_policy_info_for_limits(limits: PwrLimits, params: &mut [u8]) -> NvStatus {
@@ -2003,6 +2023,207 @@ pub fn perf_pstates20_boost(params: &mut [u8]) -> NvStatus {
         (0x18, 0x11),
     ];
     apply_words(params, &WORDS);
+    status::OK
+}
+
+/// GP100 (Tesla P100 PCIe 16 GB, 10de:15f8): the clock tables behind nvidia-smi's
+/// Applications, Default Applications, Max and Max Customer Boost Clocks, as stock 580.178.04
+/// answers them on two such boards (the same on both and on every call) [O]. NVML finds a
+/// clock domain's entry in `0x2080a0a7` / `0x2080a0a8` and its slot in the vpstates
+/// (`0x2080a0a4` / `0x2080a0a6`) by the domain's position in `0x20809019`, and scales the
+/// value by the public domain's percentage (`0x20809064`: GPC2CLK and SYS2CLK at 50 %). The
+/// domains are the legacy `NV2080_CTRL_CLK_DOMAIN_*` bits (nvgpu `include/nvgpu/pmu/clk/clk.h`).
+/// Stock's answers are recorded up to 16 KiB; past that they are taken as zero.
+///
+/// `0x20809019` (10800 bytes): stock's words. Ten domains (mask 0x39f050 at 0x0c, ALL 0x2df030
+/// and PROGRAMMABLE 0x29f000 at 0x10 / 0x14), one 0x150-byte entry each from 0x30, the domain
+/// at entry + 4: GPC2CLK, XBAR2CLK, LTC2CLK, MCLK, SYS2CLK, HUB2CLK, NVDCLK, PWRCLK, DISPCLK,
+/// PCIEGENCLK.
+#[rustfmt::skip]
+const GP100_CLK_DOMAINS_WORDS: [(usize, u32); 71] = [
+    (0x000, 0xff), (0x004, 0x3ff), (0x008, 0x131), (0x00c, 0x39_f050), (0x010, 0x2d_f030),
+    (0x014, 0x29_f000), (0x018, 0x101), (0x01c, 0x9), (0x024, 0x3e8), (0x028, 0xffff_0000),
+    (0x030, 0x1_0505), (0x034, 0x1000), (0x038, 0x3f), (0x03c, 0x1), (0x048, 0x3),
+    (0x04c, 0x404), (0x060, 0x101), (0x068, 0x16),
+    (0x180, 0x1_0606), (0x184, 0x4000), (0x18c, 0xffff_ffff), (0x190, 0xff00), (0x198, 0x3),
+    (0x19c, 0x909), (0x1b0, 0x202),
+    (0x2d0, 0x1_0606), (0x2d4, 0x2000), (0x2dc, 0xffff_ffff), (0x2e0, 0xff00), (0x2e8, 0x3),
+    (0x2ec, 0xa0a), (0x300, 0x303),
+    (0x420, 0x303), (0x424, 0x10), (0x42c, 0x4), (0x430, 0x2cb_0100),
+    (0x570, 0x1_0606), (0x574, 0x8000), (0x57c, 0xffff_ffff), (0x580, 0xff00), (0x588, 0x3),
+    (0x58c, 0xb0b), (0x5a0, 0x505),
+    (0x6c0, 0x606), (0x6c4, 0x1_0000), (0x6cc, 0xffff_ffff), (0x6d0, 0xff00), (0x6d8, 0x3),
+    (0x6dc, 0x805), (0x6f0, 0xff06), (0x6f4, 0x800),
+    (0x810, 0x303), (0x814, 0x10_0000), (0x81c, 0xffff_ffff), (0x820, 0x258_ff00),
+    (0x960, 0x303), (0x964, 0x8_0000), (0x96c, 0xffff_ffff), (0x970, 0x21c_ff00),
+    (0xab0, 0x505), (0xab4, 0x40), (0xabc, 0xffff_ffff), (0xac0, 0xff00), (0xac8, 0x3),
+    (0xacc, 0x300), (0xae0, 0xff07), (0xae8, 0x20),
+    (0xc00, 0x303), (0xc04, 0x20_0000), (0xc0c, 0xffff_ffff), (0xc10, 0x3_ff00),
+];
+
+/// `0x20809019` on GP100.
+#[inline(never)]
+pub fn clk_domains_info_gp100(params: &mut [u8]) -> NvStatus {
+    if params.len() < 10800 {
+        return status::INVALID_PARAM_STRUCT;
+    }
+    zero_slice(params);
+    apply_words(params, &GP100_CLK_DOMAINS_WORDS);
+    status::OK
+}
+
+/// The P0 clocks of `0x2080a0a7` / `0x2080a0a8` on GP100, one entry per `0x20809019` domain in
+/// its order: flags (3 fixed, 5 or 6 a range), min, max, nominal (kHz), and the second maximum
+/// of the status answer. GPC2CLK's and SYS2CLK's maximum 2657000 at 50 % is the Max Clocks
+/// graphics / SM / video 1328 MHz, MCLK's 715000 the memory 715 MHz. PCIEGENCLK's "clock" is
+/// the link generation.
+#[rustfmt::skip]
+const GP100_P0_CLOCKS: [(u32, [u32; 3], u32); 10] = [
+    (5, [810_000, 2_657_000, 810_000], 2_657_000),     // GPC2CLK
+    (6, [1_544_000, 2_657_000, 1_544_000], 2_607_000), // XBAR2CLK
+    (6, [1_544_000, 2_657_000, 1_544_000], 2_556_000), // LTC2CLK
+    (3, [715_000; 3], 715_000),                        // MCLK
+    (6, [1_670_000, 2_657_000, 1_670_000], 2_379_000), // SYS2CLK
+    (6, [810_000, 1_296_000, 810_000], 1_296_000),     // HUB2CLK
+    (3, [600_000; 3], 600_000),                        // NVDCLK
+    (3, [540_000; 3], 540_000),                        // PWRCLK
+    (5, [648_000, 1_080_000, 810_000], 1_080_000),     // DISPCLK
+    (3, [3; 3], 3),                                    // PCIEGENCLK
+];
+
+/// `0x2080a0a7` on GP100 (14988 bytes): the header GV100's answer has too (one P-state, P0),
+/// then per domain from 0x59c (stride 0x1c) flags and min, max, nominal, each twice.
+#[inline(never)]
+pub fn perf_pstates_info_gp100(params: &mut [u8]) -> NvStatus {
+    if params.len() < 14988 {
+        return status::INVALID_PARAM_STRUCT;
+    }
+    zero_slice(params);
+    const HEADER: [(usize, u32); 8] = [
+        (0x000, 0x4),
+        (0x004, 0x8),
+        (0x008, 0x30),
+        (0x588, 0x3),
+        (0x58c, 0x1),
+        (0x590, 0x480),
+        (0x594, 0x3_ff00),
+        (0x598, 0xffff_0000),
+    ];
+    apply_words(params, &HEADER);
+    for (index, &(flags, khz, _)) in GP100_P0_CLOCKS.iter().enumerate() {
+        let entry = 0x59c + index * 0x1c;
+        put(params, entry, flags);
+        for (k, &value) in khz.iter().enumerate() {
+            put(params, entry + 4 + 8 * k, value);
+            put(params, entry + 8 + 8 * k, value);
+        }
+    }
+    status::OK
+}
+
+/// `0x2080a0a8` on GP100 (19724 bytes): as `perf_pstates_info_gp100` from 0x74c, the second
+/// of each pair 0 for a fixed clock and the status maximum for a range's maximum.
+#[inline(never)]
+pub fn perf_pstates_status_gp100(params: &mut [u8]) -> NvStatus {
+    if params.len() < 19724 {
+        return status::INVALID_PARAM_STRUCT;
+    }
+    zero_slice(params);
+    apply_words(
+        params,
+        &[(0x000, 0x4), (0x004, 0x8), (0x008, 0x30), (0x744, 0x303)],
+    );
+    for (index, &(flags, khz, status_max)) in GP100_P0_CLOCKS.iter().enumerate() {
+        let entry = 0x74c + index * 0x1c;
+        let range = flags != 3;
+        let seconds = [khz[0], status_max, khz[2]];
+        put(params, entry, flags);
+        for (k, (&first, &second)) in khz.iter().zip(&seconds).enumerate() {
+            put(params, entry + 4 + 8 * k, first);
+            put(params, entry + 8 + 8 * k, if range { second } else { 0 });
+        }
+    }
+    status::OK
+}
+
+/// The seven vpstates of `0x2080a0a4` / `0x2080a0a6` on GP100: per vpstate, per slot (the
+/// first six `0x20809019` domains: GPC2CLK, XBAR2CLK, LTC2CLK, MCLK, SYS2CLK, HUB2CLK), the
+/// four u16 values of the info answer (MHz; the control carries the first two). Vpstate 0 is
+/// the (default) applications clock, 2379 / 715 shown as 1189 / 715 MHz; vpstates 2 and 3
+/// (the boost entries of the info header) 2657, shown as 1328 MHz.
+#[rustfmt::skip]
+const GP100_VPSTATES: [[[u16; 4]; 6]; 7] = {
+    const Z: [u16; 4] = [0; 4];
+    const B: [u16; 4] = [1544, 1088, 1544, 1544];
+    const S: [u16; 4] = [1670, 1215, 1670, 1670];
+    [
+        [[2379; 4], Z, Z, [715; 4], Z, Z],
+        [[2379; 4], Z, Z, Z, Z, Z],
+        [[2657; 4], Z, Z, Z, Z, Z],
+        [[2657; 4], Z, Z, Z, Z, Z],
+        [Z, [810; 4], [810; 4], [715; 4], [810; 4], [810; 4]],
+        [Z, B, B, [715; 4], S, [1080; 4]],
+        [Z, B, B, [715; 4], S, [1296; 4]],
+    ]
+};
+
+fn put16(buf: &mut [u8], offset: usize, value: u16) {
+    buf[offset] = value as u8;
+    buf[offset + 1] = (value >> 8) as u8;
+}
+
+/// `0x2080a0a4` on GP100 (67396 bytes): version 3, mask 0x7f, stock's header words (counts and
+/// the vpstate index of each named vpstate, 0xff none), then from 0x4c (stride 0x108) per
+/// vpstate 0x0303 and from byte 6 eight bytes per slot.
+#[inline(never)]
+pub fn perf_vpstates_info_gp100(params: &mut [u8]) -> NvStatus {
+    if params.len() < 67396 {
+        return status::INVALID_PARAM_STRUCT;
+    }
+    zero_slice(params);
+    #[rustfmt::skip]
+    const HEADER: [(usize, u32); 11] = [
+        (0x00, 0x3), (0x04, 0x7f), (0x24, 0x30), (0x28, 0xa), (0x2c, 0xffff_ffff),
+        (0x30, 0xffff_ffff), (0x34, 0xffff_ffff), (0x38, 0x0604_ffff), (0x3c, 0x0302_0001),
+        (0x40, 0xffff_ffff), (0x44, 0xffff_ffff),
+    ];
+    apply_words(params, &HEADER);
+    for (index, slots) in GP100_VPSTATES.iter().enumerate() {
+        let entry = 0x4c + index * 0x108;
+        put16(params, entry, 0x0303);
+        for (slot, values) in slots.iter().enumerate() {
+            for (k, &mhz) in values.iter().enumerate() {
+                put16(params, entry + 6 + 8 * slot + 2 * k, mhz);
+            }
+        }
+    }
+    status::OK
+}
+
+/// `0x2080a0a6` on GP100 (34720 bytes): version 3 (0xff with the input's default flag at
+/// 0x24 set, the flag kept), mask 0x7f, then from 0x28 (stride 0x88) per vpstate 0x0303 and
+/// from byte 6 the first two values of each slot. Nothing sets an applications clock here, so
+/// both answers carry the default.
+#[inline(never)]
+pub fn perf_vpstates_control_gp100(params: &mut [u8]) -> NvStatus {
+    if params.len() < 34720 {
+        return status::INVALID_PARAM_STRUCT;
+    }
+    let default_flag = get(params, 0x24);
+    zero_slice(params);
+    put(params, 0x00, if default_flag == 1 { 0xff } else { 0x3 });
+    put(params, 0x04, 0x7f);
+    if default_flag == 1 {
+        put(params, 0x24, 1);
+    }
+    for (index, slots) in GP100_VPSTATES.iter().enumerate() {
+        let entry = 0x28 + index * 0x88;
+        put16(params, entry, 0x0303);
+        for (slot, values) in slots.iter().enumerate() {
+            put16(params, entry + 6 + 4 * slot, values[0]);
+            put16(params, entry + 8 + 4 * slot, values[1]);
+        }
+    }
     status::OK
 }
 

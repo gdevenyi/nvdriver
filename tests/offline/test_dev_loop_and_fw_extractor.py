@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
-"""Offline tests for dev_mode.sh, dev_health.sh, dev_reload.sh, and extract_gv100_firmware.py."""
+"""Offline tests for development scripts and the GV100 firmware extractor."""
 from __future__ import annotations
 
 import importlib.util
 import os
 from pathlib import Path
+import shutil
 import stat
 import subprocess
 import sys
@@ -43,6 +44,70 @@ class TestDevLoopScripts(unittest.TestCase):
                 text=True,
             )
             self.assertEqual(proc.returncode, 2, f"expected exit 2 for BDF={bad_bdf!r}")
+
+
+class TestBindDevNodesArguments(unittest.TestCase):
+    def run_script(self, args):
+        bash = shutil.which("bash")
+        if bash is None:
+            self.skipTest("bash not available")
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            for name in ("dev", "sys", "proc", "bin"):
+                (root / name).mkdir()
+            # Redirect fixed device paths and trap commands so regressions cannot
+            # touch host devices. The stub makes an accidental --unbind observable.
+            source = (REPO / "tools/bind_dev_nodes.sh").read_text()
+            for name in ("dev", "sys", "proc"):
+                source = source.replace(f"/{name}/", f"{root}/{name}/")
+            script = root / "bind_dev_nodes.sh"
+            script.write_text(source)
+            (root / "dev/nvidiactl").touch()
+            log = root / "commands.log"
+            for name in ("mountpoint", "mount", "umount", "mknod", "rm", "rmdir",
+                         "mkdir", "touch", "stat", "grep", "awk", "cat"):
+                command = root / "bin" / name
+                command.write_text(
+                    '#!/bin/sh\n'
+                    'printf "%s\\n" "${0##*/} $*" >> "$NODE_COMMAND_LOG"\n'
+                    'exit 97\n'
+                )
+                command.chmod(0o755)
+            env = os.environ.copy()
+            env.update(PATH=str(root / "bin"), NODE_COMMAND_LOG=str(log))
+            proc = subprocess.run(
+                [bash, str(script), *args],
+                env=env, capture_output=True, text=True, timeout=5,
+            )
+            return proc, log.read_text() if log.exists() else ""
+
+    def test_rejects_invalid_arguments_before_device_operations(self):
+        for args in (
+            ["--bind", "extra"], ["--unbind", "--help"], ["--unbind", "extra"],
+            ["--help", "extra"], ["-h", "extra"], ["--bogus"], [""],
+        ):
+            with self.subTest(args=args):
+                proc, calls = self.run_script(args)
+                self.assertEqual(proc.returncode, 2, proc.stderr)
+                self.assertIn("Usage:", proc.stderr)
+                self.assertEqual(calls, "")
+
+    def test_help_exits_before_device_checks(self):
+        for args in (["--help"], ["-h"]):
+            with self.subTest(args=args):
+                proc, calls = self.run_script(args)
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                self.assertIn("Usage:", proc.stdout)
+                self.assertEqual(proc.stderr, "")
+                self.assertEqual(calls, "")
+
+    def test_default_mode_remains_bind(self):
+        for args in ([], ["--bind"]):
+            with self.subTest(args=args):
+                proc, calls = self.run_script(args)
+                self.assertEqual(proc.returncode, 1, proc.stderr)
+                self.assertIn("nvidia-rs-rmapi-ctl not found", proc.stderr)
+                self.assertEqual(calls, "")
 
 
 class TestExtractGv100Firmware(unittest.TestCase):

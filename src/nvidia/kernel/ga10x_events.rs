@@ -1003,6 +1003,57 @@ pub(crate) fn retry(
             modeset_n += 1;
         }
     });
+    for (idx, cell) in GSP_EVENTS.0.iter().enumerate() {
+        let mut cur = GSP_EVENT_STATE[idx].load(Ordering::Acquire);
+        let entered = loop {
+            if (cur >> GSP_SLOT_STATE_SHIFT) != GSP_SLOT_ACTIVE {
+                break false;
+            }
+            if (cur & GSP_SLOT_READER_MASK) == GSP_SLOT_READER_MASK {
+                break false;
+            }
+            match GSP_EVENT_STATE[idx].compare_exchange_weak(
+                cur,
+                cur + 1,
+                Ordering::Acquire,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => break true,
+                Err(next) => cur = next,
+            }
+        };
+        if !entered {
+            continue;
+        }
+        let (gpu, p) = {
+            let e = unsafe { &*cell.get() };
+            if e.on.load(Ordering::Acquire) {
+                let gpu = e.gpu.load(Ordering::Relaxed);
+                let p = e.pending.swap(0, Ordering::AcqRel);
+                if p != 0 {
+                    e.posts.fetch_add(1, Ordering::Relaxed);
+                }
+                (gpu, p)
+            } else {
+                (0, 0)
+            }
+        };
+        // Release the reader refcount before `post_now` so `stop_gsp_slot` never blocks
+        // waiting on a callback while the caller may hold RMAPI locks. If `stop_gsp_slot`
+        // already closed the IRQ and handed off reclamation (`GSP_SLOT_STOPPING_IRQ_CLOSED`),
+        // the last exiting reader owns resetting slot storage and freeing the slot.
+        let prev = GSP_EVENT_STATE[idx].fetch_sub(1, Ordering::AcqRel);
+        if (prev >> GSP_SLOT_STATE_SHIFT) == GSP_SLOT_STOPPING_IRQ_CLOSED
+            && (prev & GSP_SLOT_READER_MASK) == 1
+        {
+            core::sync::atomic::fence(Ordering::Acquire);
+            unsafe { clear_gsp_slot_storage(idx) };
+            GSP_EVENT_STATE[idx].store(GSP_SLOT_FREE << GSP_SLOT_STATE_SHIFT, Ordering::Release);
+        }
+        if p != 0 {
+            post_now(gpu, p);
+        }
+    }
     for cell in GV100.0.iter() {
         let e = unsafe { &*cell.get() };
         if e.pci.load(Ordering::Acquire).is_null() || !e.on.load(Ordering::Acquire) {
@@ -1015,6 +1066,336 @@ pub(crate) fn retry(
         }
     }
     modeset_n
+}
+
+const MAX_GSP_EVENT_SLOTS: usize = 8;
+
+struct GspEventsTable([core::cell::UnsafeCell<Events>; MAX_GSP_EVENT_SLOTS]);
+unsafe impl Sync for GspEventsTable {}
+
+#[allow(clippy::declare_interior_mutable_const)]
+const GSP_EVENT_EMPTY: core::cell::UnsafeCell<Events> = core::cell::UnsafeCell::new(Events {
+    pci: core::ptr::null_mut(),
+    irq: AtomicPtr::new(core::ptr::null_mut()),
+    vec: [u32::MAX; SLOTS],
+    leaf: [0; SLOTS],
+    nleaf: 0,
+    top: 0,
+    gpu: AtomicU32::new(0),
+    on: AtomicBool::new(false),
+    armed: AtomicBool::new(false),
+    pending: AtomicU32::new(0),
+    vblank_pending: AtomicU32::new(0),
+    awaken_win_pending: AtomicU32::new(0),
+    awaken_core_pending: AtomicU32::new(0),
+    win_sem_pending: AtomicU32::new(0),
+    rg_sem_pending: [const { AtomicU32::new(0) }; 4],
+    hotplug_plug_pending: AtomicU32::new(0),
+    hotplug_unplug_pending: AtomicU32::new(0),
+    kcb_ring: [const {
+        core::cell::UnsafeCell::new(PendingKernelCb {
+            client: 0,
+            class: 0,
+            h_event: 0,
+            data: 0,
+            status: 0,
+            callback_fn: 0,
+            callback_arg: 0,
+            ev_data: [0; 2],
+            ev_data_words: 0,
+        })
+    }; KERNEL_CB_RING],
+    kcb_head: AtomicU32::new(0),
+    kcb_tail: AtomicU32::new(0),
+    kcb_lock: AtomicBool::new(false),
+    kcb_draining: AtomicBool::new(false),
+    kcb_stopped: AtomicBool::new(false),
+    kcb_exec_active: AtomicBool::new(false),
+    kcb_exec_client: AtomicU32::new(0),
+    kcb_exec_handle: AtomicU32::new(0),
+    irqs: AtomicU64::new(0),
+    seen: [const { AtomicU64::new(0) }; SLOTS],
+    posts: AtomicU64::new(0),
+    busy: AtomicU64::new(0),
+    unhandled_gsp: AtomicU32::new(0),
+    unhandled_disp: AtomicU32::new(0),
+});
+const GSP_SLOT_FREE: u32 = 0;
+const GSP_SLOT_INIT: u32 = 1;
+const GSP_SLOT_ACTIVE: u32 = 2;
+const GSP_SLOT_STOPPING: u32 = 3;
+const GSP_SLOT_STOPPING_IRQ_CLOSED: u32 = 4;
+const GSP_SLOT_STATE_SHIFT: u32 = 28;
+const GSP_SLOT_READER_MASK: u32 = (1u32 << GSP_SLOT_STATE_SHIFT) - 1;
+
+static GSP_EVENTS: GspEventsTable = GspEventsTable([GSP_EVENT_EMPTY; MAX_GSP_EVENT_SLOTS]);
+/// Packed `(state << GSP_SLOT_STATE_SHIFT) | retry_reader_count` per GSP event slot.
+static GSP_EVENT_STATE: [AtomicU32; MAX_GSP_EVENT_SLOTS] =
+    [const { AtomicU32::new(GSP_SLOT_FREE << GSP_SLOT_STATE_SHIFT) }; MAX_GSP_EVENT_SLOTS];
+
+/// Clears a closed, reader-free GSP event slot's fields before transitioning it back to
+/// `GSP_SLOT_FREE`.
+///
+/// # Safety
+/// Caller must hold exclusive ownership of `slot_idx`: its IRQ handler is closed, its
+/// state prevents concurrent `retry()` / `setup_and_arm_gsp()` / `stop_gsp_slot()` access,
+/// and all prior `retry()` readers have exited with Acquire visibility.
+unsafe fn clear_gsp_slot_storage(slot_idx: usize) {
+    let e = unsafe { &mut *GSP_EVENTS.0[slot_idx].get() };
+    e.armed.store(false, Ordering::Release);
+    e.pci = core::ptr::null_mut();
+}
+
+/// Prepares and arms non-stall GR0/CE MSI delivery for a live `gsp_bringup` session
+/// using the `NV2080_CTRL_CMD_INTERNAL_INTR_GET_KERNEL_TABLE` (`0x2080_0a5c`) reply.
+/// Returns the allocated static slot index on success.
+#[allow(dead_code)]
+#[inline(never)]
+pub(crate) fn setup_and_arm_gsp(
+    pci: *mut c_void,
+    gpu_id: u32,
+    table_bytes: &[u8],
+) -> Result<usize, i32> {
+    if !unsafe { nv_rs_ga10x_events_enabled() } || pci.is_null() {
+        return Err(ENODEV);
+    }
+    let mut slot_idx = None;
+    for (idx, state) in GSP_EVENT_STATE.iter().enumerate() {
+        if state
+            .compare_exchange(
+                GSP_SLOT_FREE << GSP_SLOT_STATE_SHIFT,
+                GSP_SLOT_INIT << GSP_SLOT_STATE_SHIFT,
+                Ordering::AcqRel,
+                Ordering::Relaxed,
+            )
+            .is_ok()
+        {
+            slot_idx = Some(idx);
+            break;
+        }
+    }
+    let Some(idx) = slot_idx else {
+        return Err(EINVAL);
+    };
+    let ptr = GSP_EVENTS.0[idx].get();
+    let nleaf = {
+        // Exclusive access while slot is in `GSP_SLOT_INIT` (`FREE` guarantees 0 readers,
+        // `retry` and `stop_gsp_slot` ignore non-ACTIVE slots, and no IRQ handler exists yet).
+        let e = unsafe { &mut *ptr };
+        e.pci = pci;
+        e.on.store(false, Ordering::Release);
+        e.armed.store(false, Ordering::Release);
+        e.pending.store(0, Ordering::Release);
+        e.irqs.store(0, Ordering::Relaxed);
+        e.posts.store(0, Ordering::Relaxed);
+        e.busy.store(0, Ordering::Relaxed);
+        for s in e.seen.iter() {
+            s.store(0, Ordering::Relaxed);
+        }
+        for v in e.vec.iter_mut() {
+            *v = u32::MAX;
+        }
+        let n = fw::rd32(table_bytes, 0).unwrap_or(0).min(128) as usize;
+        for i in 0..n {
+            let r = 4 + 16 * i;
+            if r + 16 > table_bytes.len() {
+                break;
+            }
+            let idx_eng = fw::rd16(table_bytes, r).unwrap_or(0);
+            let nonstall = fw::rd32(table_bytes, r + 12).unwrap_or(u32::MAX);
+            let slot = match idx_eng {
+                84 => 0,
+                15..=24 => 1 + usize::from(idx_eng - 15),
+                _ => continue,
+            };
+            if nonstall != u32::MAX && nonstall < 32 * 64 {
+                e.vec[slot] = nonstall;
+            }
+        }
+        e.nleaf = 0;
+        for slot in 0..SLOTS {
+            let v = e.vec[slot];
+            if v == u32::MAX {
+                continue;
+            }
+            if !e.leaf[..e.nleaf].contains(&(v / 32)) {
+                e.leaf[e.nleaf] = v / 32;
+                e.nleaf += 1;
+            }
+        }
+        e.top = 0;
+        for &leaf in e.leaf[..e.nleaf].iter() {
+            e.top |= 1 << (leaf / 2);
+        }
+        ga10x_gsp::note(
+            pci,
+            b"events: GR0, CE2, CE3 non-stall vectors, leaf registers\0",
+            u64::from(e.vec[0]),
+            u64::from(e.vec[3]),
+            u64::from(e.vec[4]),
+            e.nleaf as u64,
+        );
+        if e.nleaf == 0 {
+            e.pci = core::ptr::null_mut();
+        }
+        e.nleaf
+    };
+    if nleaf == 0 {
+        GSP_EVENT_STATE[idx].store(GSP_SLOT_FREE << GSP_SLOT_STATE_SHIFT, Ordering::Release);
+        return Err(ENODEV);
+    }
+    let mut irq = core::ptr::null_mut();
+    let ctx = ptr.cast::<c_void>();
+    let rc = unsafe { nv_rs_irq_prepare(pci, MSI, 1, &GA10X_OPS, ctx, &mut irq) };
+    if rc != 0 {
+        unsafe { (*ptr).pci = core::ptr::null_mut() };
+        GSP_EVENT_STATE[idx].store(GSP_SLOT_FREE << GSP_SLOT_STATE_SHIFT, Ordering::Release);
+        return Err(rc);
+    }
+    {
+        let e = unsafe { &*ptr };
+        e.irq.store(irq, Ordering::Release);
+        e.gpu.store(gpu_id, Ordering::Release);
+        e.on.store(true, Ordering::Release);
+    }
+    let arm_rc = unsafe { nv_rs_irq_arm(irq) };
+    if arm_rc != 0 {
+        let closed = {
+            let e = unsafe { &*ptr };
+            e.on.store(false, Ordering::Release);
+            e.pending.store(0, Ordering::Release);
+            let old = e.irq.swap(core::ptr::null_mut(), Ordering::AcqRel);
+            if !old.is_null() && unsafe { nv_rs_irq_close(old) } != 0 {
+                e.irq.store(old, Ordering::Release);
+                false
+            } else {
+                true
+            }
+        };
+        if closed {
+            unsafe { (*ptr).pci = core::ptr::null_mut() };
+            GSP_EVENT_STATE[idx].store(GSP_SLOT_FREE << GSP_SLOT_STATE_SHIFT, Ordering::Release);
+        } else {
+            GSP_EVENT_STATE[idx]
+                .store(GSP_SLOT_STOPPING << GSP_SLOT_STATE_SHIFT, Ordering::Release);
+        }
+        return Err(arm_rc);
+    }
+    let e = unsafe { &*ptr };
+    e.armed.store(true, Ordering::Release);
+    GSP_EVENT_STATE[idx].store(GSP_SLOT_ACTIVE << GSP_SLOT_STATE_SHIFT, Ordering::Release);
+    core::sync::atomic::fence(Ordering::SeqCst);
+    if e.pending.load(Ordering::Relaxed) != 0 {
+        unsafe { nv_rs_rmapi_engine_events_later() };
+    }
+    ga10x_gsp::note(
+        pci,
+        b"events: on (rc, GPU, TOP_EN)\0",
+        arm_rc as u64,
+        u64::from(gpu_id),
+        u64::from(rd(pci, INTR + 0x1608)),
+        0,
+    );
+    Ok(idx)
+}
+
+/// Stops and releases a `gsp_bringup` non-stall MSI slot during teardown.
+#[allow(dead_code)]
+#[inline(never)]
+pub(crate) fn stop_gsp_slot(slot_idx: usize) {
+    if slot_idx >= MAX_GSP_EVENT_SLOTS {
+        return;
+    }
+    let mut cur = GSP_EVENT_STATE[slot_idx].load(Ordering::Acquire);
+    loop {
+        if (cur >> GSP_SLOT_STATE_SHIFT) != GSP_SLOT_ACTIVE {
+            return;
+        }
+        let stopping = (GSP_SLOT_STOPPING << GSP_SLOT_STATE_SHIFT) | (cur & GSP_SLOT_READER_MASK);
+        match GSP_EVENT_STATE[slot_idx].compare_exchange_weak(
+            cur,
+            stopping,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => break,
+            Err(next) => cur = next,
+        }
+    }
+    let ptr = GSP_EVENTS.0[slot_idx].get();
+    let closed = {
+        let e = unsafe { &*ptr };
+        e.on.store(false, Ordering::Release);
+        e.pending.store(0, Ordering::Release);
+        let mut closed = true;
+        let irq = e.irq.swap(core::ptr::null_mut(), Ordering::AcqRel);
+        if !irq.is_null() {
+            let close_rc = unsafe { nv_rs_irq_close(irq) };
+            if close_rc != 0 {
+                e.irq.store(irq, Ordering::Release);
+                closed = false;
+                if !e.pci.is_null() {
+                    ga10x_gsp::note(
+                        e.pci,
+                        b"events: irq close failed (rc, GPU)\0",
+                        close_rc as u64,
+                        u64::from(e.gpu.load(Ordering::Relaxed)),
+                        0,
+                        0,
+                    );
+                }
+            } else if !e.pci.is_null() {
+                ga10x_gsp::note(
+                    e.pci,
+                    b"events: stopped (interrupts, GR0 seen, posts, busy retries)\0",
+                    e.irqs.load(Ordering::Relaxed),
+                    e.seen[0].load(Ordering::Relaxed),
+                    e.posts.load(Ordering::Relaxed),
+                    e.busy.load(Ordering::Relaxed),
+                );
+            }
+        }
+        closed
+    };
+    if !closed {
+        // Keep the IRQ-active slot quarantined in `GSP_SLOT_STOPPING` (preserving any
+        // reader bits) so neither `retry()` nor `setup_and_arm_gsp()` touches it.
+        return;
+    }
+    let mut cur = GSP_EVENT_STATE[slot_idx].load(Ordering::Acquire);
+    for _ in 0..1_000_000u32 {
+        if (cur & GSP_SLOT_READER_MASK) == 0 {
+            break;
+        }
+        core::hint::spin_loop();
+        cur = GSP_EVENT_STATE[slot_idx].load(Ordering::Acquire);
+    }
+    loop {
+        if (cur & GSP_SLOT_READER_MASK) == 0 {
+            // IRQ handler is closed and all `retry()` readers have exited; exclusive access
+            // is guaranteed.
+            core::sync::atomic::fence(Ordering::Acquire);
+            unsafe { clear_gsp_slot_storage(slot_idx) };
+            GSP_EVENT_STATE[slot_idx]
+                .store(GSP_SLOT_FREE << GSP_SLOT_STATE_SHIFT, Ordering::Release);
+            return;
+        }
+        let handoff =
+            (GSP_SLOT_STOPPING_IRQ_CLOSED << GSP_SLOT_STATE_SHIFT) | (cur & GSP_SLOT_READER_MASK);
+        match GSP_EVENT_STATE[slot_idx].compare_exchange_weak(
+            cur,
+            handoff,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => {
+                // Readers remain active past the drain budget; the last exiting `retry()`
+                // reader will clear slot storage and transition the slot back to `GSP_SLOT_FREE`.
+                return;
+            }
+            Err(next) => cur = next,
+        }
+    }
 }
 
 /// The non-stall notifier index of an event slot's engine (subdevice notifiers), or None.

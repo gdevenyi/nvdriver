@@ -610,6 +610,36 @@ pub trait Engine {
         status::OK
     }
 
+    /// Kind-aware variant of [`Self::scrub_video_memory`]: on Turing+/Ampere, compressible
+    /// surfaces (`0x08..=0x0e`) scrub through `GENERIC_MEMORY_COMPRESSIBLE_DISABLE_PLC` (`0x09`)
+    /// so both VRAM and hardware CBC compression metadata are cleared (`memmgrGetPteKindForScrubber_TU102`).
+    ///
+    /// Engines that do not override this hook cannot perform compression-aware scrubbing, so
+    /// compressible kinds (`0x08..=0x0e`) fail closed with `NOT_SUPPORTED` instead of silently
+    /// dropping `pte_kind`.
+    fn scrub_video_memory_for_kind(
+        &mut self,
+        gpu: u32,
+        offset: u64,
+        bytes: u64,
+        pte_kind: u8,
+        runlists: &dyn RunlistOwner,
+    ) -> NvStatus {
+        if matches!(pte_kind, 0x08..=0x0e) {
+            return status::NOT_SUPPORTED;
+        }
+        self.scrub_video_memory(gpu, offset, bytes, runlists)
+    }
+
+    /// Optional background-scrub optimization hook called when a VRAM extent is freed
+    /// (`pmaFreePages -> scrubSubmitPages`).
+    ///
+    /// Defaults to a no-op; `LiveEnginePool` defers live GSP CE background scrubbing to a
+    /// follow-up change (PR-16). Correctness does not rely on this hook because synchronous
+    /// allocation-time scrubbing via [`Self::scrub_video_memory_for_kind`] zeroes every newly
+    /// allocated VRAM extent before reuse.
+    fn async_scrub_video_memory(&mut self, _gpu: u32, _offset: u64, _bytes: u64) {}
+
     /// Programs the GV100 hardware PCIe P2P Mailbox (`NV50_P2P` `_nv049876rm` ->
     /// `kbusCreateP2PMappingForMailbox` `_nv039348rm` -> `_nv039581rm` ->
     /// `_nv018646rm` / `_nv018649rm` / `_nv039666rm`) between `gpu_a` and `gpu_b`.
@@ -646,8 +676,8 @@ pub trait Engine {
         _os_token: u64,
         _start_page: u64,
         _page_count: u64,
-    ) -> DmaMapOutcome {
-        DmaMapOutcome::Ok
+    ) -> NvStatus {
+        status::NOT_SUPPORTED
     }
 
     /// Maps a `0x40` VRAM allocation (`vram_phys`, `size` bytes) at GPU virtual address `va`
@@ -659,47 +689,195 @@ pub trait Engine {
         _vram_phys: u64,
         _size: u64,
         _pte_kind: u8,
-    ) -> DmaMapOutcome {
-        DmaMapOutcome::Ok
+    ) -> NvStatus {
+        status::NOT_SUPPORTED
     }
 
     /// Unmaps `[va, va + size)` from the GPU's RM-managed default VA space and flushes the MMU TLB
-    /// (used to roll back partial scatter DMA mappings when a later segment fails). Returns `true`
-    /// when the MMU TLB invalidation completed cleanly.
-    fn unmap_default_vram(&mut self, _gpu: u32, _va: u64, _size: u64) -> bool {
+    /// (used to roll back partial scatter DMA mappings when a later segment fails).
+    fn unmap_default_vram(&mut self, _gpu: u32, _va: u64, _size: u64) {}
+
+    /// Unmaps `[va, va + size)` from the GPU's RM-managed default VA space and propagates TLB flush errors.
+    /// When `restore_sparse` is true, restores `SPARSE_PTE` instead of `0` so live sparse virtual
+    /// reservations do not fault on subsequent accesses.
+    fn unmap_default_vram_checked(
+        &mut self,
+        _gpu: u32,
+        _va: u64,
+        _size: u64,
+        _restore_sparse: bool,
+    ) -> NvStatus {
+        status::NOT_SUPPORTED
+    }
+
+    /// Returns `true` when DMA page-table installation for `gpu` is deferred to a post-hook
+    /// (GA10x GSP-RM) so core must not commit a live `DmaMapRecord` until the post-hook confirms.
+    fn defers_dma_map_commit(&self, _gpu: u32) -> bool {
+        false
+    }
+
+    /// Pre-allocates intermediate page tables covering `[va, va + size)` in `pdb_phys`
+    /// without modifying existing leaf PTEs.
+    fn prepare_space_map(&mut self, _gpu: u32, _pdb_phys: u64, _va: u64, _size: u64) -> NvStatus {
+        status::OK
+    }
+
+    /// Maps a `0x3e` / `0x71` system-memory allocation into the explicit page directory `pdb_phys`.
+    fn map_space_sysmem(
+        &mut self,
+        _gpu: u32,
+        _pdb_phys: u64,
+        _va: u64,
+        _os_token: u64,
+        _start_page: u64,
+        _page_count: u64,
+    ) -> NvStatus {
+        status::NOT_SUPPORTED
+    }
+
+    /// Maps a `0x3e` / `0x71` system-memory allocation with explicit `NV_MMU_VER2_PTE` attributes
+    /// (`pte_kind`, `read_only`, `volatile`) into `pdb_phys` (or default VA space when `pdb_phys == 0`).
+    /// When `restore_sparse` is true, any confirmed partial-map prefix rollback restores
+    /// `SPARSE_PTE` instead of invalid `0`.
+    #[allow(clippy::too_many_arguments)]
+    fn map_space_sysmem_with_flags(
+        &mut self,
+        gpu: u32,
+        pdb_phys: u64,
+        va: u64,
+        os_token: u64,
+        start_page: u64,
+        page_count: u64,
+        pte_kind: u8,
+        read_only: bool,
+        volatile: bool,
+        _restore_sparse: bool,
+    ) -> NvStatus {
+        let kind_ok = pte_kind == 0 || (pdb_phys == 0 && pte_kind == 0x06);
+        if !kind_ok || read_only || !volatile {
+            return status::NOT_SUPPORTED;
+        }
+        if pdb_phys == 0 {
+            self.map_default_sysmem(gpu, va, os_token, start_page, page_count)
+        } else {
+            self.map_space_sysmem(gpu, pdb_phys, va, os_token, start_page, page_count)
+        }
+    }
+
+    /// Maps a `0x40` VRAM allocation into the explicit page directory `pdb_phys`.
+    fn map_space_vram(
+        &mut self,
+        _gpu: u32,
+        _pdb_phys: u64,
+        _va: u64,
+        _vram_phys: u64,
+        _size: u64,
+        _pte_kind: u8,
+    ) -> NvStatus {
+        status::NOT_SUPPORTED
+    }
+
+    /// Maps a `0x40` VRAM allocation with explicit `NV_MMU_VER2_PTE` attributes
+    /// (`pte_kind`, `read_only`, `volatile`) into `pdb_phys` (or default VA space when `pdb_phys == 0`).
+    /// When `restore_sparse` is true, any confirmed partial-map prefix rollback restores
+    /// `SPARSE_PTE` instead of invalid `0`.
+    #[allow(clippy::too_many_arguments)]
+    fn map_space_vram_with_flags(
+        &mut self,
+        gpu: u32,
+        pdb_phys: u64,
+        va: u64,
+        vram_phys: u64,
+        size: u64,
+        pte_kind: u8,
+        read_only: bool,
+        volatile: bool,
+        _restore_sparse: bool,
+    ) -> NvStatus {
+        if read_only || volatile {
+            return status::NOT_SUPPORTED;
+        }
+        if pdb_phys == 0 {
+            self.map_default_vram(gpu, va, vram_phys, size, pte_kind)
+        } else {
+            self.map_space_vram(gpu, pdb_phys, va, vram_phys, size, pte_kind)
+        }
+    }
+
+    /// Unmaps `[va, va + size)` from the explicit page directory `pdb_phys` and invalidates TLB.
+    fn unmap_space(&mut self, _gpu: u32, _pdb_phys: u64, _va: u64, _size: u64) -> NvStatus {
+        status::NOT_SUPPORTED
+    }
+
+    /// Unmaps `[va, va + size)` from `pdb_phys` bound to monotonic `space_id` (`0` when untracked),
+    /// optionally restoring sparse PTEs when `restore_sparse` is true.
+    fn unmap_space_checked(
+        &mut self,
+        gpu: u32,
+        pdb_phys: u64,
+        _space_id: u64,
+        va: u64,
+        size: u64,
+        _restore_sparse: bool,
+    ) -> NvStatus {
+        self.unmap_space(gpu, pdb_phys, va, size)
+    }
+
+    /// Returns `true` if the specific address space `(gpu, pdb_phys, space_id)` may still have
+    /// active hardware/GSP PTEs or cached TLB entries.
+    fn space_active(&self, gpu: u32, _pdb_phys: u64, _space_id: u64) -> bool {
+        self.address_space_active(gpu)
+    }
+
+    /// Clears any stale unconfirmed-rollback and touched-PTE markers for `gpu` before starting a
+    /// new map attempt.
+    fn clear_last_map_unconfirmed(&mut self, _gpu: u32) {}
+
+    /// Consumes and returns `true` if the most recent mapping failure on `gpu` left newly written
+    /// PTEs installed in an active address space because rollback TLB invalidation could not be
+    /// confirmed.
+    fn take_last_map_unconfirmed(&mut self, _gpu: u32) -> bool {
+        self.last_map_unconfirmed()
+    }
+
+    /// Consumes and returns `true` if the most recent mapping failure on `gpu` wrote at least one
+    /// PTE before failing (even when prefix rollback succeeded and cleared/sparsified those PTEs
+    /// instead of restoring a prior live mapping).
+    fn take_last_map_touched_ptes(&mut self, _gpu: u32) -> bool {
+        false
+    }
+
+    /// Returns `true` if the most recent mapping failure left newly written PTEs installed in an
+    /// active address space because rollback TLB invalidation could not be confirmed.
+    fn last_map_unconfirmed(&self) -> bool {
+        false
+    }
+
+    /// Updates the GPU's `RM_USER_SHARED_DATA` (`0x00de`) polled telemetry mask.
+    /// Defaults to `NOT_SUPPORTED` so providers without a live RUSD poller do not silently
+    /// acknowledge an unapplied poll update.
+    fn request_user_shared_data_poll(&mut self, _gpu: u32, _polled_data_mask: u64) -> NvStatus {
+        status::NOT_SUPPORTED
+    }
+
+    /// Returns the shared OS page-allocation token backing GSP-RM's `RM_USER_SHARED_DATA`
+    /// (`0x00de`) telemetry buffer on `gpu`, if a live GSP session owns one.
+    fn user_shared_data_backing(&self, _gpu: u32) -> Option<u64> {
+        None
+    }
+
+    /// Returns `true` if `gpu` may still have an active hardware/GSP address space whose PTEs are
+    /// live. Conservative by default (`true`) so failed unmaps keep backing pinned unless an engine
+    /// explicitly confirms page tables are torn down.
+    fn address_space_active(&self, _gpu: u32) -> bool {
         true
     }
 
-    /// Unmaps `[va, va + size)` for a specific `(gpu, client, device, space, sparse)` DMA mapping
-    /// during teardown (such as implicit `RM_FREE`). Defaults to [`Self::unmap_default_vram`];
-    /// split-RM / GSP-RM engines override this to perform checked page-table unmap + FB flush +
-    /// TLB invalidation while the mapping identity is still available.
-    fn unmap_dma_mapping(
-        &mut self,
-        gpu: u32,
-        _client: u32,
-        _device: u32,
-        _space: u32,
-        _sparse: bool,
-        va: u64,
-        size: u64,
-    ) -> bool {
-        self.unmap_default_vram(gpu, va, size)
+    /// Returns `true` when this `Engine` implementation represents a real hardware/pool engine
+    /// capable of verifying GPU address-space liveness (false for `NoEngine`).
+    fn has_engine(&self) -> bool {
+        true
     }
-}
-
-/// Outcome of programming a default-VAS DMA mapping into hardware page tables.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum DmaMapOutcome {
-    /// All PTEs written and MMU TLB invalidation confirmed.
-    Ok,
-    /// Failed before modifying any hardware PTE; any previous mapping at the same VA is untouched.
-    FailedBeforeWrite(NvStatus),
-    /// Failed after overwriting one or more PTEs, and rollback clearing + TLB invalidation succeeded.
-    FailedAfterWrite(NvStatus),
-    /// Failed after overwriting PTEs and rollback TLB invalidation could not be confirmed (`0x65`);
-    /// the VA range must stay quarantined until GPU quiescence.
-    UnconfirmedRollback,
 }
 
 /// Complete owner of RM-scheduled runlist entries (`channel::Table`), passed into
@@ -713,6 +891,9 @@ pub trait RunlistOwner {
 /// NOT_SUPPORTED, so none of the other methods is ever reached.
 pub struct NoEngine;
 impl Engine for NoEngine {
+    fn has_engine(&self) -> bool {
+        false
+    }
     fn present(&self, _: u32) -> bool {
         false
     }
@@ -817,6 +998,28 @@ impl Engine for NoEngine {
         _: &mut [ContextBuffer; CONTEXT_BUFFERS],
     ) -> Result<usize, NvStatus> {
         Err(status::NOT_SUPPORTED)
+    }
+    fn scrub_video_memory_for_kind(
+        &mut self,
+        _: u32,
+        _: u64,
+        _: u64,
+        _: u8,
+        _: &dyn RunlistOwner,
+    ) -> NvStatus {
+        status::OK
+    }
+    fn map_default_sysmem(&mut self, _: u32, _: u64, _: u64, _: u64, _: u64) -> NvStatus {
+        status::OK
+    }
+    fn map_default_vram(&mut self, _: u32, _: u64, _: u64, _: u64, _: u8) -> NvStatus {
+        status::OK
+    }
+    fn unmap_default_vram_checked(&mut self, _: u32, _: u64, _: u64, _: bool) -> NvStatus {
+        status::NOT_SUPPORTED
+    }
+    fn address_space_active(&self, _: u32) -> bool {
+        false
     }
 }
 

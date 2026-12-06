@@ -1105,7 +1105,28 @@ impl GspRpcEngine {
         next_cont_seq: u32,
         awaiting_cont: bool,
     ) {
-        let idx = self.stale_next % MAX_STALE_REQUESTS;
+        let mut chosen = None;
+        for step in 0..MAX_STALE_REQUESTS {
+            let idx = (self.stale_next.wrapping_add(step)) % MAX_STALE_REQUESTS;
+            if !self.stale_requests[idx].active {
+                chosen = Some(idx);
+                break;
+            }
+        }
+        if chosen.is_none() {
+            for step in 0..MAX_STALE_REQUESTS {
+                let idx = (self.stale_next.wrapping_add(step)) % MAX_STALE_REQUESTS;
+                if !self.stale_requests[idx].awaiting_cont {
+                    chosen = Some(idx);
+                    break;
+                }
+            }
+        }
+        let idx = chosen.unwrap_or(self.stale_next % MAX_STALE_REQUESTS);
+        let prev = self.stale_requests[idx];
+        if prev.active && prev.awaiting_cont {
+            self.evicted_cont_seq = Some(prev.next_cont_seq);
+        }
         self.stale_requests[idx] = StaleRequest {
             active: true,
             function,
@@ -1113,7 +1134,7 @@ impl GspRpcEngine {
             next_cont_seq,
             awaiting_cont,
         };
-        self.stale_next = self.stale_next.wrapping_add(1);
+        self.stale_next = idx.wrapping_add(1) % MAX_STALE_REQUESTS;
     }
 
     fn consume_stale_reply(&mut self, rpc: &nv_rs_core::gpu::gsp_rpc::RpcHeader) -> bool {
@@ -3585,6 +3606,11 @@ pub fn forward_escape(
                 #[cfg(not(nv_rs_edu_guest))]
                 if st == NvStatus::OK {
                     let _ = ws.legacy_objects.record(client, parent, object, class);
+                    let h_client_share = if class == 0x0080 && params.len() >= 8 {
+                        rd_u32_le(params, 4)
+                    } else {
+                        0
+                    };
                     unsafe {
                         crate::rmapi_node::on_gsp_legacy_object_alloc(
                             session.gpu_id,
@@ -3592,6 +3618,7 @@ pub fn forward_escape(
                             parent,
                             object,
                             class,
+                            h_client_share,
                         );
                     }
                     if class == 0x2080 {
@@ -3729,6 +3756,7 @@ pub fn forward_escape(
                         payload.client,
                         payload.parent,
                         payload.object,
+                        0,
                         0,
                     );
                 }
@@ -4943,6 +4971,94 @@ mod tests {
             &mut p_cur,
         );
         assert_eq!(r_cur, Ok(NvStatus::OK));
+    }
+
+    #[test]
+    fn awaiting_continuation_survives_eight_subsequent_timeouts() {
+        let mut host = MockGspHost::new();
+        let mut eng = GspRpcEngine::new(RingIndices::new(GSP_RING_PAGES), 2);
+        let mut cmdq = [0u8; GSP_RING_BYTES];
+        let mut msgq = [0u8; GSP_RING_BYTES];
+        let mut scratch = [0u8; GSP_SCRATCH_BYTES];
+        let mut rx_buf = [0u8; GSP_MAX_RPC_PAYLOAD];
+        let mut msgq_head = 0u32;
+
+        // Request 0 expects 64 bytes, receives only a 32-byte primary reply (so it times out
+        // awaiting CONTINUATION_RECORD at seq 1).
+        push_gsp_reply(
+            &mut host,
+            &mut msgq,
+            &mut msgq_head,
+            func::GSP_RM_CONTROL,
+            0,
+            0,
+            &[0x11u8; 32],
+        );
+        let r0 = eng.rpc_call_with_abi_staged(
+            &mut host,
+            &mut cmdq,
+            &mut msgq,
+            &mut scratch,
+            func::GSP_RM_CONTROL,
+            &[0u8; 16],
+            &mut rx_buf,
+            64,
+            gsp_abi(),
+        );
+        assert_eq!(r0, Err((NvStatus(0x65), true)));
+        host.set_reg(NV_PGSP_CMDQ_TAIL_0, eng.indices.tx_head);
+
+        // 8 later timeouts with no non-continuation replies must not drop seq 0's pending
+        // continuation expectation (seq 1).
+        for _ in 0..8 {
+            let r = eng.rpc_call_with_abi_staged(
+                &mut host,
+                &mut cmdq,
+                &mut msgq,
+                &mut scratch,
+                func::GSP_RM_CONTROL,
+                &[0u8; 16],
+                &mut rx_buf,
+                16,
+                gsp_abi(),
+            );
+            assert_eq!(r, Err((NvStatus(0x65), true)));
+            host.set_reg(NV_PGSP_CMDQ_TAIL_0, eng.indices.tx_head);
+        }
+
+        // Now late CONTINUATION_RECORD (seq 1) arrives ahead of request 9's real reply (seq 9).
+        push_gsp_reply(
+            &mut host,
+            &mut msgq,
+            &mut msgq_head,
+            func::CONTINUATION_RECORD,
+            1,
+            0,
+            &[0x22u8; 32],
+        );
+        let expected_reply = [0x99u8; 16];
+        push_gsp_reply(
+            &mut host,
+            &mut msgq,
+            &mut msgq_head,
+            func::GSP_RM_CONTROL,
+            9,
+            0,
+            &expected_reply,
+        );
+        let r9 = eng.rpc_call_with_abi_staged(
+            &mut host,
+            &mut cmdq,
+            &mut msgq,
+            &mut scratch,
+            func::GSP_RM_CONTROL,
+            &[0u8; 16],
+            &mut rx_buf,
+            16,
+            gsp_abi(),
+        );
+        assert_eq!(r9, Ok((NvStatus::OK, 16)));
+        assert_eq!(&rx_buf[..16], &expected_reply);
     }
 
     #[test]

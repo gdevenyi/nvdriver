@@ -40,7 +40,7 @@ const CLASS_KERNEL_PRIVILEGED: u32 = 0x400;
 const CLASS_INTERNAL_ONLY: u32 = 0x80;
 const ALLOC_FLAG_SERIALIZED: u32 = 1;
 const CONTROL_FLAGS_REJECTED: u32 = 3;
-const CONTROL_FLAG_SERIALIZED: u32 = 4;
+pub(crate) const CONTROL_FLAG_SERIALIZED: u32 = 4;
 
 /// Owner tag for in-kernel RM API callers (`rm_kernel_rmapi_op` / `nvidia-modeset`).
 pub const KERNEL_MODESET_OWNER: u64 = 0x4d4f_4445_5345_5400;
@@ -198,6 +198,8 @@ pub struct Freed {
     pub client: bool,
 }
 
+const MAX_CLIENT_GPUS: usize = 8;
+
 #[derive(Clone, Copy)]
 struct Client {
     handle: u32,
@@ -206,6 +208,10 @@ struct Client {
     /// RsClient+0xb8: next generated resource index.
     generator: u32,
     share: ShareList,
+    /// Sticky set of GPUs (`gpu_id != 0`) this client has touched via devices, allocations,
+    /// DMA mappings, or GSP sessions (survives remote FREE and GPU teardown).
+    gpus: [u32; MAX_CLIENT_GPUS],
+    gpus_overflow: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -619,6 +625,26 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         let slot = self.client_slot(handle)?;
         self.clients[slot].map(|client| client.owner)
     }
+    /// Collects the handles of all clients allocated through `owner` into `out`,
+    /// returning the number written (capped at `out.len()`).
+    pub fn clients_of_owner(&self, owner: u64, out: &mut [u32]) -> usize {
+        let mut count = 0usize;
+        for client in self.clients.iter().flatten() {
+            if client.owner == owner && count < out.len() {
+                out[count] = client.handle;
+                count += 1;
+            }
+        }
+        count
+    }
+    /// Visits every client handle allocated through `owner`, without any fixed buffer cap.
+    pub fn for_each_client_of_owner(&self, owner: u64, mut f: impl FnMut(u32)) {
+        for client in self.clients.iter().flatten() {
+            if client.owner == owner {
+                f(client.handle);
+            }
+        }
+    }
     /// The process a client was allocated by (`RmClient::ProcID`); 0 for a client the kernel made.
     pub fn client_pid(&self, handle: u32) -> Option<u32> {
         let slot = self.client_slot(handle)?;
@@ -628,13 +654,39 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
     pub fn client_owned_by(&self, handle: u32, caller: &Caller) -> bool {
         self.client_owner(handle) == Some(caller.owner)
     }
-    /// Invokes `f` for every client handle allocated through `owner`.
-    pub fn for_each_client_of_owner(&self, owner: u64, mut f: impl FnMut(u32)) {
-        for client in self.clients.iter().flatten() {
-            if client.owner == owner {
-                f(client.handle);
-            }
+    /// Records that `handle` (a live client) has bound resources, backings, DMA mappings, or
+    /// GSP state reachable by `gpu_id`.
+    pub fn record_client_gpu(&mut self, handle: u32, gpu_id: u32) {
+        if handle == 0 || gpu_id == 0 {
+            return;
         }
+        let Some(slot) = self.client_slot(handle) else {
+            return;
+        };
+        let Some(client) = self.clients[slot].as_mut() else {
+            return;
+        };
+        if client.gpus_overflow || client.gpus.contains(&gpu_id) {
+            return;
+        }
+        if let Some(empty) = client.gpus.iter_mut().find(|g| **g == 0) {
+            *empty = gpu_id;
+        } else {
+            client.gpus_overflow = true;
+        }
+    }
+    /// Returns `true` if `handle` has recorded a dependency on `gpu_id` (or exceeded
+    /// `MAX_CLIENT_GPUS`, falling back conservatively to all GPUs).
+    pub fn client_has_gpu_dep(&self, handle: u32, gpu_id: u32) -> bool {
+        if handle == 0 || gpu_id == 0 {
+            return false;
+        }
+        let Some(slot) = self.client_slot(handle) else {
+            return false;
+        };
+        self.clients[slot]
+            .as_ref()
+            .is_some_and(|client| client.gpus_overflow || client.gpus.contains(&gpu_id))
     }
     /// Cross-process share policy that `dup_resource` enforces (`_nv000655rm` ->
     /// `serverDupResource` -> `clientCanShareResource`): same owner, same non-zero PID,
@@ -1062,6 +1114,8 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             pid: caller.pid,
             generator: 0,
             share: ShareList::new(),
+            gpus: [0; MAX_CLIENT_GPUS],
+            gpus_overflow: false,
         });
         if params.len() >= 4 {
             params[..4].copy_from_slice(&handle.to_le_bytes());
@@ -1315,6 +1369,65 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
                 );
             }
         }
+        status::OK
+    }
+
+    /// Inserts a lightweight mirror `Resource` for an object that GSP-RM already allocated
+    /// (e.g. R620 channel groups `0xa06c`, context shares `0x9067`, and GPFIFO channels
+    /// `0xc36f..=0xcb6f` whose R620 alloc-param sizes differ from R580's table) without
+    /// re-running R580 parameter-size validation or modifying user params.
+    pub fn insert_gsp_mirror(
+        &mut self,
+        caller: &Caller,
+        root: u32,
+        parent: u32,
+        handle: u32,
+        class: u32,
+    ) -> NvStatus {
+        let Some(descriptor) = resources::lookup(class).or_else(|| {
+            matches!(class, 0xc76f | 0xcb6f)
+                .then(|| resources::lookup(0xc56f))
+                .flatten()
+        }) else {
+            return status::INVALID_CLASS;
+        };
+        let Some(client_slot) = self.client_slot(root) else {
+            return status::INVALID_OBJECT_HANDLE;
+        };
+        let client = self.clients[client_slot].expect("client slot is live");
+        if client.owner != caller.owner {
+            return status::INVALID_CLIENT;
+        }
+        let Some(parent_obj) = self.object(root, parent) else {
+            return status::OBJECT_NOT_FOUND;
+        };
+        if !descriptor.any_parent && !descriptor.parents.contains(&parent_obj.internal_class) {
+            return status::INVALID_OBJECT_PARENT;
+        }
+        if handle == 0 || handle == root || (RESTRICTED_FIRST..=RESTRICTED_LAST).contains(&handle) {
+            return status::INVALID_OBJECT_HANDLE;
+        }
+        if self.object_exists(root, handle) {
+            return status::INSERT_DUPLICATE_NAME;
+        }
+        let Some(slot) = self.resources.alloc_slot() else {
+            return status::INSUFFICIENT_RESOURCES;
+        };
+        self.insert_resource_at(
+            slot,
+            Resource {
+                client: root,
+                handle,
+                parent: parent_obj.handle,
+                class,
+                internal_class: descriptor.internal_class,
+                high_priority: descriptor.free_priority != 0,
+                invalidated: false,
+                shared_all: false,
+                shared_pid: 0,
+                child_count: 0,
+            },
+        );
         status::OK
     }
 
@@ -1619,6 +1732,34 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             }
         }
         freed
+    }
+
+    /// Reassigns `client_handle`'s owning file token (used when remote GSP teardown fails on
+    /// close so local memory objects and DMA mappings stay pinned under a retired owner).
+    pub fn set_client_owner(&mut self, client_handle: u32, new_owner: u64) -> bool {
+        let Some(slot) = self.client_slot(client_handle) else {
+            return false;
+        };
+        if let Some(client) = self.clients[slot].as_mut() {
+            client.owner = new_owner;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Frees a single client by handle regardless of owner (used to retire retained GSP
+    /// clients once firmware confirms free or hardware teardown quiesces the GPU).
+    pub fn free_client_by_handle<O: Objects>(
+        &mut self,
+        client_handle: u32,
+        objects: &mut O,
+    ) -> bool {
+        let Some(slot) = self.client_slot(client_handle) else {
+            return false;
+        };
+        self.free_client(slot, objects);
+        true
     }
 
     /// The checks of `_rmapiRmControl` that precede the parameter copy.

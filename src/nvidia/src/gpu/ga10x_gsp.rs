@@ -170,6 +170,33 @@ pub const fn bar1_zero_len(at: u64, end: u64, mapped: u64) -> Option<u64> {
     Some(if left < chunk { left } else { chunk })
 }
 
+/// Zeroes the full `[phys, phys + bytes)` VRAM range using `bar1_zero` for the fast 1:1 BAR1
+/// prefix below `bar1_mapped` and `bar0_fill` for both BAR1 fallbacks and any tail at or above
+/// `bar1_mapped`. Fails closed on alignment/overflow errors or if `bar0_fill` fails.
+pub fn zero_vram_range<E>(
+    phys: u64,
+    bytes: u64,
+    bar1_mapped: u64,
+    einval: E,
+    mut bar1_zero: impl FnMut(u64, u64) -> bool,
+    mut bar0_fill: impl FnMut(u64, u64) -> core::result::Result<(), E>,
+) -> core::result::Result<(), E> {
+    if (phys & 3) != 0 || (bytes & 3) != 0 {
+        return Err(einval);
+    }
+    let (mut at, end) = (phys, phys.checked_add(bytes).ok_or(einval)?);
+    while let Some(len) = bar1_zero_len(at, end, bar1_mapped) {
+        if !bar1_zero(at, len) {
+            bar0_fill(at, len)?;
+        }
+        at += len;
+    }
+    if at < end {
+        bar0_fill(at, end - at)?;
+    }
+    Ok(())
+}
+
 /// Main GR context buffer size matching 580.178.04 `kgraphicsGetMainCtxBufferSize_IMPL`
 /// (`bIncludeSubctxHeader = true`): when per-subcontext headers are supported (`0x20800a48`),
 /// round `gr_size[0]` (`0x20800a32`) up to 4 KiB and append `max_subctx * 4 KiB`
@@ -1827,6 +1854,50 @@ fn hex_digit(c: u8) -> Option<u8> {
     }
 }
 
+/// Decodes an R580 `NV2080_CTRL_GPU_GET_GID_INFO_PARAMS` payload (`length` + `data[256]`) into
+/// its canonical 16-byte binary GPU UUID.
+///
+/// Accepts a 16-byte binary GID (`length == 16`) or a canonical ASCII GID
+/// `"GPU-xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx"` (`length` in `40..=256`, with any trailing bytes
+/// past byte 40 required to be NUL padding). Returns `None` on malformed length or syntax.
+pub fn decode_gid_uuid(length: usize, data: &[u8]) -> Option<[u8; 16]> {
+    if length > 256 || data.len() < length {
+        return None;
+    }
+    let slice = &data[..length];
+    if length == 16 {
+        let mut u = [0u8; 16];
+        copy(&mut u, slice);
+        return Some(u);
+    }
+    if length >= 40 && slice[0] == b'G' && slice[1] == b'P' && slice[2] == b'U' && slice[3] == b'-'
+    {
+        if slice[12] != b'-' || slice[17] != b'-' || slice[22] != b'-' || slice[27] != b'-' {
+            return None;
+        }
+        for &c in &slice[40..] {
+            if c != 0 {
+                return None;
+            }
+        }
+        let mut u = [0u8; 16];
+        let mut n = 0usize;
+        let mut idx = 4usize;
+        while idx < 40 {
+            if idx == 12 || idx == 17 || idx == 22 || idx == 27 {
+                idx += 1;
+                continue;
+            }
+            let v = hex_digit(slice[idx])?;
+            u[n / 2] |= v << if n & 1 == 0 { 4 } else { 0 };
+            n += 1;
+            idx += 1;
+        }
+        return Some(u);
+    }
+    None
+}
+
 pub fn parse_static_info(b: &[u8]) -> Result<StaticInfo> {
     use static_info::*;
     span(b, 0, BYTES)?;
@@ -1848,33 +1919,8 @@ pub fn parse_static_info(b: &[u8]) -> Result<StaticInfo> {
     // gidInfo (NV2080_CTRL_GPU_GET_GID_INFO_PARAMS): index, flags, length, data[256]; binary (16 bytes) or ASCII
     // "GPU-xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx"
     let glen = rd32(b, GID + 8)? as usize;
-    let data = span(b, GID + 12, glen.min(256))?;
-    if glen == 16 {
-        let mut u = [0u8; 16];
-        copy(&mut u, data);
-        s.uuid = Some(u);
-    } else if glen >= 40
-        && data.len() >= 40
-        && data[0] == b'G'
-        && data[1] == b'P'
-        && data[2] == b'U'
-        && data[3] == b'-'
-    {
-        let mut u = [0u8; 16];
-        let mut n = 0usize;
-        for &c in data[4..].iter() {
-            if n == 32 {
-                break;
-            }
-            if let Some(v) = hex_digit(c) {
-                u[n / 2] |= v << if n & 1 == 0 { 4 } else { 0 };
-                n += 1;
-            }
-        }
-        if n == 32 {
-            s.uuid = Some(u);
-        }
-    }
+    let data = span(b, GID + 12, 256)?;
+    s.uuid = decode_gid_uuid(glen, data);
     let regions = (rd32(b, FB_REGIONS)? as usize).min(16);
     let mut best = 0u64;
     for i in 0..regions {
@@ -2819,6 +2865,88 @@ mod tests {
         // No window, an empty block.
         assert_eq!(pieces(0, MIB, 0), []);
         assert_eq!(pieces(MIB, MIB, 256 * MIB), []);
+    }
+
+    #[test]
+    fn zero_vram_range_zeroes_tail_above_bar1_and_fails_closed_on_error() {
+        const MIB: u64 = 1 << 20;
+        // Straddling 256 MiB BAR1 boundary: prefix via BAR1, tail via BAR0.
+        let mut bar1_ops = Vec::new();
+        let mut bar0_ops = Vec::new();
+        assert_eq!(
+            zero_vram_range(
+                255 * MIB,
+                45 * MIB,
+                256 * MIB,
+                -22i32,
+                |at, len| {
+                    bar1_ops.push((at, len));
+                    true
+                },
+                |at, len| {
+                    bar0_ops.push((at, len));
+                    Ok(())
+                },
+            ),
+            Ok(())
+        );
+        assert_eq!(bar1_ops, vec![(255 * MIB, MIB)]);
+        assert_eq!(bar0_ops, vec![(256 * MIB, 44 * MIB)]);
+
+        // Completely above BAR1 window (or bar1_mapped == 0): full extent goes through BAR0.
+        let mut bar0_only = Vec::new();
+        assert_eq!(
+            zero_vram_range(
+                256 * MIB,
+                8 * MIB,
+                256 * MIB,
+                -22i32,
+                |_, _| panic!("BAR1 must not be called above bar1_mapped"),
+                |at, len| {
+                    bar0_only.push((at, len));
+                    Ok(())
+                },
+            ),
+            Ok(())
+        );
+        assert_eq!(bar0_only, vec![(256 * MIB, 8 * MIB)]);
+
+        // BAR0 failure on the tail above BAR1 fails closed (never reports Ok).
+        assert_eq!(
+            zero_vram_range(
+                255 * MIB,
+                2 * MIB,
+                256 * MIB,
+                -22i32,
+                |_, _| true,
+                |_, _| Err(-5i32),
+            ),
+            Err(-5)
+        );
+
+        // Unaligned / overflowing spans fail closed with EINVAL before touching hardware.
+        assert_eq!(
+            zero_vram_range(
+                0x1001,
+                0x1000,
+                256 * MIB,
+                -22i32,
+                |_, _| true,
+                |_, _| Ok(())
+            ),
+            Err(-22)
+        );
+        assert_eq!(
+            zero_vram_range(
+                u64::MAX - 0xfff,
+                0x2000,
+                256 * MIB,
+                -22i32,
+                |_, _| true,
+                |_, _| Ok(())
+            ),
+            Err(-22)
+        );
     }
 
     #[test]

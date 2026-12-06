@@ -14,6 +14,7 @@ pub const EINVAL: i32 = -22;
 pub const EBUSY: i32 = -16;
 pub const ENOSPC: i32 = -28;
 pub const ENOENT: i32 = -2;
+pub const ENOMEM: i32 = -12;
 
 const NO_SLOT: u8 = u8::MAX;
 
@@ -25,6 +26,8 @@ pub const ESC_NUMA_INFO: u32 = 0xd7;
 pub const ESC_WAIT_OPEN_COMPLETE: u32 = 0xda;
 /// `NV0000_CTRL_SLI_STATUS_GPU_NOT_SUPPORTED` (`ctrl0000gpu.h`).
 pub const SLI_STATUS_GPU_NOT_SUPPORTED: u32 = 0x40;
+/// `NV0000_CTRL_SLI_STATUS_INVALID_GPU_COUNT` (`ctrl0000gpu.h`).
+pub const SLI_STATUS_INVALID_GPU_COUNT: u32 = 0x1;
 
 /// One GPU bound to this driver. `card` is what `NV_ESC_CARD_INFO` reports for it and
 /// carries the GPU id of the probed table; `attached` is present while its device node is
@@ -50,6 +53,11 @@ pub struct GpuTable {
     /// themselves never move: copying them is lowered to memcpy calls, which the kernel
     /// build of this crate cannot link.
     order: [u8; MAX_GPUS],
+    /// Short GPU name populated from GSP-RM static config (stored outside `Gpu` to keep `GpuFacts` compact).
+    short_names: [[u8; 64]; MAX_GPUS],
+    /// Per-GPU dirty bit set when a RUSD poll-mask update fails so a later request retries
+    /// the surviving handles' union mask without needing heap/slab allocation.
+    rusd_poll_dirty: [bool; MAX_GPUS],
     /// `NVreg_ImexChannelCount` where IMEX channels exist; 0 otherwise.
     pub imex_channels: u32,
     /// Configurable PCIe P2P override (`force_p2p`, default `0x11`; `0x211` opts into Atomics).
@@ -62,6 +70,8 @@ impl GpuTable {
         Self {
             gpus: [None; MAX_GPUS],
             order: [NO_SLOT; MAX_GPUS],
+            short_names: [[0; 64]; MAX_GPUS],
+            rusd_poll_dirty: [false; MAX_GPUS],
             imex_channels: 0,
             force_p2p: crate::rmapi::client::FORCE_P2P_DEFAULT,
             props: SystemProps::new(),
@@ -78,6 +88,12 @@ impl GpuTable {
         let position = self.len();
         self.gpus[slot] = Some(gpu);
         self.order[position] = slot as u8;
+        let mut i = 0usize;
+        while i < 64 {
+            self.short_names[slot][i] = core::hint::black_box(0);
+            i += 1;
+        }
+        self.rusd_poll_dirty[slot] = false;
         Ok(position)
     }
     /// The GPU at `index` in probe order.
@@ -93,6 +109,12 @@ impl GpuTable {
             .position(|entry| entry.is_some_and(|gpu| gpu.card.gpu_id == gpu_id))
             .ok_or(ENOENT)?;
         self.gpus[slot] = None;
+        let mut i = 0usize;
+        while i < 64 {
+            self.short_names[slot][i] = core::hint::black_box(0);
+            i += 1;
+        }
+        self.rusd_poll_dirty[slot] = false;
         let position = self
             .order
             .iter()
@@ -151,10 +173,22 @@ impl GpuTable {
     ///
     /// GP100 (Tesla P100, `0x130:0`): `sliStatus` is `NV0000_CTRL_SLI_STATUS_GPU_NOT_SUPPORTED`
     /// (0x40), as stock 580.178.04 answers 0x202 and 0x205 on a Tesla P100 from the first
-    /// call on [O]. Other chips keep 0 (`NV0000_CTRL_SLI_STATUS_OK`).
+    /// call on [O]. Other pre-GSP chips keep 0 (`NV0000_CTRL_SLI_STATUS_OK`).
+    ///
+    /// A GPU run by GSP-RM (Turing and later) also gets what the attach of the 615 / 580 RM records for it:
+    /// `sliStatus` from `RmRunSLISupportCheck` (sli.c) — a GSP client is GPU_NOT_SUPPORTED (0x40), and with no
+    /// other GPU attached INVALID_GPU_COUNT (0x1) is added and cached (0x41) — and the BOOT_MASTER bit from
+    /// `PDB_PROP_GPU_PRIMARY_DEVICE` (osinit.c: boot VGA or firmware console; [`GpuFacts::primary_device`]).
+    /// With more than one GPU attached the SLI search runs on; its result is not derived here and 0x40 stays.
     pub fn open(&mut self, minor: u32) -> Result<(), i32> {
         let free_instance = self.lowest_free(|attached| attached.gpu_instance);
         let free_device = self.lowest_free(|attached| attached.device_instance);
+        let others = self
+            .gpus
+            .iter()
+            .flatten()
+            .filter(|gpu| gpu.attached.is_some() && gpu.card.minor_number != minor)
+            .count();
         let gpu = self.by_minor(minor).ok_or(ENOENT)?;
         let next_opens = gpu.opens.checked_add(1).ok_or(EBUSY)?;
         if gpu.attached.is_none() {
@@ -162,10 +196,22 @@ impl GpuTable {
                 .facts
                 .as_ref()
                 .is_some_and(|facts| matches!(facts.arch(), [0x130, 0, _]));
-            let sli_status = if gp100 {
+            let gsp = gpu.facts.as_ref().is_some_and(|f| f.is_gsp_rm());
+            let sli_status = if gsp {
+                SLI_STATUS_GPU_NOT_SUPPORTED
+                    | if others == 0 {
+                        SLI_STATUS_INVALID_GPU_COUNT
+                    } else {
+                        0
+                    }
+            } else if gp100 {
                 SLI_STATUS_GPU_NOT_SUPPORTED
             } else {
                 0
+            };
+            let flags = IdFlags {
+                primary: gsp && gpu.facts.as_ref().is_some_and(|f| f.primary_device),
+                ..IdFlags::default()
             };
             gpu.attached = Some(AttachedGpu {
                 gpu_id: gpu.card.gpu_id,
@@ -175,11 +221,23 @@ impl GpuTable {
                 board_id: gpu.card.gpu_id,
                 numa_id: INVALID_ID,
                 sli_status,
-                flags: IdFlags::default(),
+                flags,
             });
         }
         gpu.opens = next_opens;
         Ok(())
+    }
+    /// `gpuIsInUse` (gpu_rmapi.c) for the IN_USE bit of the GPU id info of `gpu_id`: whether a user client holds
+    /// a device of the GPU or an external kernel client holds it (a file it is attached to), which only the
+    /// caller knows; set before the id info of that GPU is read. No effect on a GPU that is not attached.
+    pub fn set_in_use(&mut self, gpu_id: u32, in_use: bool) {
+        for gpu in self.gpus.iter_mut().flatten() {
+            if let Some(attached) = gpu.attached.as_mut() {
+                if attached.gpu_id == gpu_id {
+                    attached.flags.in_use = in_use;
+                }
+            }
+        }
     }
     /// A file of the device node was released. Returns the GPU id when it was the last
     /// one: the GPU is detached and the caller frees the devices bound to it.
@@ -312,6 +370,53 @@ impl GpuTable {
             .find(|gpu| gpu.card.gpu_id == gpu_id)
             .map(|gpu| gpu.card.fb_address)
             .filter(|&addr| addr != 0)
+    }
+
+    pub fn set_gpu_short_name(&mut self, gpu_id: u32, short_name: &[u8; 64]) {
+        if let Some(slot) = self
+            .gpus
+            .iter()
+            .position(|entry| entry.is_some_and(|gpu| gpu.card.gpu_id == gpu_id))
+        {
+            let mut i = 0usize;
+            while i < 64 {
+                self.short_names[slot][i] = core::hint::black_box(short_name[i]);
+                i += 1;
+            }
+        }
+    }
+
+    pub fn gpu_short_name(&self, gpu_id: u32) -> [u8; 64] {
+        let mut out = [0u8; 64];
+        if let Some(slot) = self
+            .gpus
+            .iter()
+            .position(|entry| entry.is_some_and(|gpu| gpu.card.gpu_id == gpu_id))
+        {
+            let mut i = 0usize;
+            while i < 64 {
+                out[i] = core::hint::black_box(self.short_names[slot][i]);
+                i += 1;
+            }
+        }
+        out
+    }
+
+    pub fn rusd_poll_dirty(&self, gpu_id: u32) -> bool {
+        self.gpus
+            .iter()
+            .position(|entry| entry.is_some_and(|gpu| gpu.card.gpu_id == gpu_id))
+            .is_some_and(|slot| self.rusd_poll_dirty[slot])
+    }
+
+    pub fn set_rusd_poll_dirty(&mut self, gpu_id: u32, dirty: bool) {
+        if let Some(slot) = self
+            .gpus
+            .iter()
+            .position(|entry| entry.is_some_and(|gpu| gpu.card.gpu_id == gpu_id))
+        {
+            self.rusd_poll_dirty[slot] = dirty;
+        }
     }
 }
 

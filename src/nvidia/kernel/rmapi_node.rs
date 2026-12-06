@@ -1338,6 +1338,7 @@ pub(crate) unsafe fn on_gsp_legacy_object_alloc(
     parent: u32,
     object: u32,
     class: u32,
+    h_client_share: u32,
 ) {
     if client == 0 || object == 0 || object == client {
         return;
@@ -1360,6 +1361,18 @@ pub(crate) unsafe fn on_gsp_legacy_object_alloc(
         } else {
             class
         };
+        let (default_space_id, default_pdb) = if class == 0x0080 {
+            if h_client_share != 0 && h_client_share != client {
+                (&*ptr)
+                    .classes
+                    .shared_device_default_space(h_client_share, gpu_id)
+                    .unwrap_or_else(|| ((&mut *ptr).classes.alloc_space_id(), None))
+            } else {
+                ((&mut *ptr).classes.alloc_space_id(), None)
+            }
+        } else {
+            (0, None)
+        };
         let _ = (&mut *ptr)
             .classes
             .insert_entry(nv_rs_core::rmapi::gpu::Entry {
@@ -1373,6 +1386,10 @@ pub(crate) unsafe fn on_gsp_legacy_object_alloc(
                 watchdog: nv_rs_core::rmapi::providers::kernel_rc::Requests::default(),
                 va_mode: 0,
                 va_plain: false,
+                dma_offset: 0,
+                dma_limit: 0,
+                default_pdb,
+                default_space_id,
                 ctxdma_flags: 0,
                 ctxdma_offset: 0,
                 ctxdma_limit: 0,
@@ -2145,7 +2162,7 @@ pub(crate) unsafe fn activate_runtime(
     }
 }
 
-/// Refreshes live per-GPU temperature, NAFLL clocks, HBM2 MCLK, hardware GPU/memory
+/// Refreshes live per-GPU temperature, clocks, hardware GPU/memory
 /// utilization, rail voltage, and hardware board power draw into `GpuFacts`.
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
@@ -2221,15 +2238,27 @@ pub(crate) unsafe fn update_live_telemetry(
             f.live_mclk_khz = mclk_khz;
             f.live_mclk_observed = true;
         } else if mclk_khz == 0 {
-            // On GP100 (Tesla P100), sample live HBM2 PLL COEFF at FBPA site 2
-            // (`0x901250 + 2 * 0x4000 = 0x909250`, 580.178.04 `_nv020152rm`).
+            use nv_rs_core::gpu::legacy_hal::chip::{ChipId, profile_for_arch_impl};
+
             let boot_id = nv_rs_core::gpu::chip_arch::BootId::decode(f.boot0, 0);
-            if boot_id.boot0_arch == 0x130 && boot_id.boot0_impl == 0x0 {
-                let raw_coeff = rd(0x90_9250);
-                if let Some(khz) = nv_rs_core::gpu::hbm_clock::gp100_live_mclk_khz(raw_coeff) {
-                    f.live_mclk_khz = khz;
-                    f.live_mclk_observed = true;
+            let profile = profile_for_arch_impl(
+                (boot_id.boot0_arch >> 4) as u8,
+                boot_id.boot0_impl as u8,
+            );
+            let live_mclk_khz = match profile.map(|p| p.id) {
+                Some(ChipId::Gm107) => nv_rs_core::gpu::gm107_clock::live_mclk_khz(|off| {
+                    let mut v = 0;
+                    (nv_rs_pci_read32(pci, u64::from(off), &mut v) == 0).then_some(v)
+                }),
+                Some(ChipId::Gp100) => {
+                    // GP100 HBM2 PLL coefficient at FBPA site 2.
+                    nv_rs_core::gpu::hbm_clock::gp100_live_mclk_khz(rd(0x90_9250))
                 }
+                _ => None,
+            };
+            if let Some(khz) = live_mclk_khz {
+                f.live_mclk_khz = khz;
+                f.live_mclk_observed = true;
             }
         }
         if let Some(uv) = hw_volt_uv {
@@ -2568,6 +2597,8 @@ pub(crate) unsafe fn deactivate_runtime(pci: *mut core::ffi::c_void) -> bool {
                 node.classes
                     .memory
                     .release_dma_quarantine_for_gpu(gpu_id, &mut os);
+                node.classes
+                    .release_pending_dma_for_gpu(gpu_id, &mut os);
             }
             if let Some(facts) = node.gpus.facts_mut(gpu_id) {
                 facts.video = None;
@@ -2700,13 +2731,6 @@ pub(crate) unsafe fn uvm_hw_create_vas(gpu_id: u32) -> UvmCreateVasOutcome {
 #[cfg(nv_rs_edu_guest)]
 pub(crate) unsafe fn uvm_hw_create_vas(_gpu_id: u32) -> UvmCreateVasOutcome {
     UvmCreateVasOutcome::SoftwareOnly
-}
-
-#[cfg(not(nv_rs_edu_guest))]
-pub(crate) unsafe fn set_pending_gsp_dma_unmap(pending: Option<(u32, u64, u64, bool)>) {
-    unsafe {
-        (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).set_pending_gsp_unmap(pending);
-    }
 }
 
 #[cfg(not(nv_rs_edu_guest))]
@@ -3127,6 +3151,8 @@ pub unsafe extern "C" fn nv_rs_rmapi_mark_gpu_quiesced(
                 node.classes
                     .memory
                     .release_dma_quarantine_for_gpu(gpu_id, &mut os);
+                node.classes
+                    .release_pending_dma_for_gpu(gpu_id, &mut os);
             }
         }
         nv_rs_rmapi_node_unlock();
@@ -3182,10 +3208,13 @@ pub unsafe extern "C" fn nv_rs_rmapi_gpu_has_quarantined_dma(gpu_id: u32) -> boo
         nv_rs_rmapi_node_lock();
         let node_ptr = RMAPI_NODE_PTR;
         let has = !node_ptr.is_null()
-            && (&*node_ptr)
+            && ((&*node_ptr)
                 .classes
                 .memory
-                .has_quarantined_dma_for_gpu(gpu_id);
+                .has_quarantined_dma_for_gpu(gpu_id)
+                || (&*node_ptr)
+                    .classes
+                    .has_unfrozen_pending_dma_for_gpu(gpu_id));
         nv_rs_rmapi_node_unlock();
         has
     }
@@ -3217,11 +3246,12 @@ pub unsafe extern "C" fn nv_rs_rmapi_freeze_quarantined_dma(gpu_id: u32) -> bool
         let froze_uvm = crate::uvm_interface_ffi::freeze_quarantined_for_gpu(gpu_id);
         nv_rs_rmapi_node_lock();
         let node_ptr = RMAPI_NODE_PTR;
-        let froze_rm = !node_ptr.is_null()
-            && (&mut *node_ptr)
-                .classes
-                .memory
-                .freeze_quarantined_dma_for_gpu(gpu_id);
+        let froze_rm = !node_ptr.is_null() && {
+            let node = &mut *node_ptr;
+            let f_mem = node.classes.memory.freeze_quarantined_dma_for_gpu(gpu_id);
+            let f_pending = node.classes.freeze_pending_dma_for_gpu(gpu_id);
+            f_mem || f_pending
+        };
         nv_rs_rmapi_node_unlock();
         nv_rs_rm_api_unlock();
         froze_rm || froze_uvm
@@ -3577,6 +3607,7 @@ pub struct RmapiGpu {
     pub bus: u8,
     pub slot: u8,
     pub function: u8,
+    /// Bit 0: the primary device (boot VGA or firmware console on the GPU; `nv_rs_rmapi_gpu_desc.primary`).
     pub reserved: u8,
     pub vendor: u16,
     pub device: u16,
@@ -3695,6 +3726,7 @@ pub unsafe extern "C" fn nv_rs_rmapi_gpu_add(node: *mut Node, gpu: *const RmapiG
                     u32::from(gpu.subsystem) << 16 | u32::from(gpu.subsystem_vendor),
                     gpu.revision,
                 );
+                facts.primary_device = gpu.reserved & 1 != 0;
                 facts.pci_class = gpu.pci_class;
                 facts.bars = Some(PciBars {
                     bar0: gpu.bar0,
@@ -3744,6 +3776,10 @@ fn refresh_live_fb_geometry(facts: &mut GpuFacts, rd: &impl Fn(u64) -> u32) {
 /// build version (0x101) before any 0xd2 negotiation, so 620.73.04 fails it with 803.
 #[inline(never)]
 fn prefer_pre_gsp_auto_version(boot0: u32) {
+    // a driver profile is the userspace ABI of every GPU (`auto_default_version_for_abi`): its version stays
+    if nv_rs_core::rmapi::abi::current() == nv_rs_core::rmapi::abi::Abi::Gmc {
+        return;
+    }
     let architecture = (boot0 >> 3 & 0x20 | boot0 >> 24 & 0x1f) << 4;
     if matches!(architecture, 0x110 | 0x120 | 0x130 | 0x140) {
         let _ver_guard = VersionLockGuard::acquire();
@@ -3776,6 +3812,8 @@ pub unsafe extern "C" fn nv_rs_rmapi_gpu_remove(
         (&mut *node).detach_full(&mut KernelOs, &mut *ptr::addr_of_mut!(LIVE_ENGINES), gpu_id);
         #[cfg(nv_rs_edu_guest)]
         (&mut *node).detach_with(&mut KernelOs, gpu_id);
+        // and the control files' attachments of it, which a GPU added later at this address would inherit
+        (&mut *node).forget_attachments(gpu_id);
         match (&mut *node).gpus.remove(gpu_id) {
             Ok(()) => 0,
             Err(error) => error,
@@ -4485,12 +4523,10 @@ pub(crate) unsafe fn execute_kernel_rmapi_op(ops_cmd: *mut core::ffi::c_void) {
         };
         #[cfg(not(nv_rs_edu_guest))]
         {
-            (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).clear_pending_gsp_unmap();
             if crate::ga10x::any_active() {
                 if crate::gsp_route::pre(&mut *node, MODESET_OWNER, escape, top, params, nested)
                     .is_some()
                 {
-                    (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).clear_pending_gsp_unmap();
                     return;
                 }
             }
@@ -4552,8 +4588,6 @@ pub(crate) unsafe fn execute_kernel_rmapi_op(ops_cmd: *mut core::ffi::c_void) {
             nested,
             &mut pending,
         );
-        #[cfg(not(nv_rs_edu_guest))]
-        (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).clear_pending_gsp_unmap();
         #[cfg(nv_rs_edu_guest)]
         let value = (&mut *node).execute_full_kernel(
             &mut KernelOs,
@@ -4569,6 +4603,7 @@ pub(crate) unsafe fn execute_kernel_rmapi_op(ops_cmd: *mut core::ffi::c_void) {
             crate::gsp_route::post(
                 &mut *node,
                 &mut KernelOs,
+                &mut *ptr::addr_of_mut!(LIVE_ENGINES),
                 escape,
                 top,
                 params,
@@ -4684,7 +4719,6 @@ pub unsafe extern "C" fn nv_rs_rmapi_execute(
         }
         #[cfg(not(nv_rs_edu_guest))]
         {
-            (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).clear_pending_gsp_unmap();
             let params_slice = block(params, params_length);
             // GA10x GPUs run by GSP-RM are routed per GPU (gsp_route.rs)
             if crate::ga10x::any_active() {
@@ -4696,7 +4730,6 @@ pub unsafe extern "C" fn nv_rs_rmapi_execute(
                     params_slice,
                     block(nested, nested_length),
                 ) {
-                    (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).clear_pending_gsp_unmap();
                     return v;
                 }
             }
@@ -4862,8 +4895,6 @@ pub unsafe extern "C" fn nv_rs_rmapi_execute(
             &mut pending,
         );
         #[cfg(not(nv_rs_edu_guest))]
-        (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).clear_pending_gsp_unmap();
-        #[cfg(not(nv_rs_edu_guest))]
         let local_interleave_eff = if let Some((eff_level, orig)) = local_interleave_req {
             let p = block(params, params_length);
             if p.len() >= 4 {
@@ -4881,6 +4912,7 @@ pub unsafe extern "C" fn nv_rs_rmapi_execute(
             crate::gsp_route::post(
                 &mut *node,
                 &mut KernelOs,
+                &mut *ptr::addr_of_mut!(LIVE_ENGINES),
                 escape,
                 top,
                 block(params, params_length),
@@ -5402,12 +5434,16 @@ pub unsafe extern "C" fn nv_rs_rmapi_set_force_p2p(node: *mut Node, force_p2p: u
 }
 
 fn auto_default_version_for_abi() -> &'static [u8] {
+    // A driver profile (`ga10x_gsp_rm`) is that release's userspace ABI, whatever `gsp_abi` says.
+    if nv_rs_core::rmapi::abi::current() == nv_rs_core::rmapi::abi::Abi::Gmc {
+        return nv_rs_core::rmapi::abi::identity(nv_rs_core::rmapi::abi::Abi::Gmc).driver_version;
+    }
     #[cfg(not(nv_rs_edu_guest))]
     {
-        match crate::gsp_bringup::gsp_abi() {
-            nv_rs_core::gpu::gsp_rpc::GspAbiVersion::R580 => b"580.178.04",
-            nv_rs_core::gpu::gsp_rpc::GspAbiVersion::R620 => b"620.73.04",
-        }
+        nv_rs_core::rmapi::client::default_auto_driver_version(
+            crate::ga10x::gsp_enabled(),
+            crate::gsp_bringup::gsp_abi(),
+        )
     }
     #[cfg(nv_rs_edu_guest)]
     {
@@ -5451,7 +5487,8 @@ pub unsafe extern "C" fn nv_rs_rmapi_get_driver_version(out: *mut u8, out_len: u
 }
 
 /// Sets an optional runtime override for the reported NVIDIA driver version string.
-/// Empty or `"auto"` enables auto-selection from `gsp_abi` (`620.73.04` / `580.178.04`)
+/// Empty or `"auto"` enables auto-selection: 615.71.09 under the 615 interface, else from `gsp_abi`
+/// (`620.73.04` / `580.178.04`)
 /// and adopts valid versions negotiated by userspace clients.
 ///
 /// # Safety
@@ -5499,6 +5536,11 @@ pub extern "C" fn nv_rs_rmapi_set_gsp_abi(gsp_abi_ver: u32) -> bool {
         match nv_rs_core::gpu::gsp_rpc::GspAbiVersion::from_module_param(gsp_abi_ver) {
             Some(abi) => {
                 crate::gsp_bringup::set_gsp_abi(abi);
+                let _ver_guard = VersionLockGuard::acquire();
+                if nv_rs_core::rmapi::client::is_auto_driver_version() {
+                    let default_ver = auto_default_version_for_abi();
+                    nv_rs_core::rmapi::client::sync_auto_booted_driver_version(default_ver);
+                }
                 true
             }
             None => false,

@@ -208,6 +208,19 @@ pub fn encode_status_without_kernel_nvlink(out: &mut [u8]) -> NvStatus {
     NvStatus::OK
 }
 
+/// `NV2080_CTRL_CMD_NVLINK_GET_NVLINK_STATUS` (`0x20803002`) on a GPU that has NVLink but no
+/// enabled link (Tesla P100 PCIe): `enabledLinkMask` 0, `enabledLinks.lenMasks` 1 (+0x08),
+/// `enabledLinks.masks[0]` 0 and every `linkInfo` entry zero, as stock 580.178.04 answers on a
+/// Tesla P100 PCIe 16 GB [O] (`ctrl2080nvlink.h` / `ctrl2080nvlink_common.h` layout).
+pub fn encode_status_no_enabled_links(out: &mut [u8]) -> NvStatus {
+    let st = encode_status(0, out);
+    if st != NvStatus::OK {
+        return st;
+    }
+    out[0x08] = 1;
+    NvStatus::OK
+}
+
 /// Per-link live state for `encode_status_gv100`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct NvlinkLiveLinkInfo {

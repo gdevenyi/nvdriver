@@ -5439,3 +5439,167 @@ fn remove_gpu_va_space_rechecks_hold_set_during_detach_and_does_not_leak_hold_to
         "replacement VA space unregister_channel must release channel 0x92: {unreg_log:?}"
     );
 }
+
+/// One request under the 615.71.09 interface (routes of `ioctl::route_in(R615)`).
+fn call_615(
+    file: &mut TestFile,
+    mock: &mut Mock,
+    command: u32,
+    fill: &[(usize, &[u8])],
+) -> (u32, Vec<u8>) {
+    use crate::rmapi::abi::{self, Abi};
+    abi::set_thread_override(Some(Abi::Gmc));
+    let route = ioctl::route_in(Abi::Gmc, command).unwrap();
+    let mut block = vec![0u8; route.size];
+    put32(&mut block, route.status, 0xdead_beef);
+    for (offset, bytes) in fill {
+        block[*offset..*offset + bytes.len()].copy_from_slice(bytes);
+    }
+    let returned = file.ioctl(&ENV, mock, command, &mut block, MmTarget::NotUvm);
+    abi::set_thread_override(None);
+    assert_eq!(returned.unwrap(), 0);
+    (ioctl::get32(&block, route.status), block)
+}
+
+#[test]
+fn routes_615() {
+    use crate::rmapi::abi::Abi;
+    let free = ioctl::route_in(Abi::Gmc, ioctl::UVM_FREE).unwrap();
+    assert_eq!((free.size, free.status), (0x10, 0x8));
+    let unreg = ioctl::route_in(Abi::Gmc, ioctl::UVM_UNREGISTER_CHANNEL).unwrap();
+    assert_eq!((unreg.size, unreg.status), (0xc, 0x8));
+    // unchanged commands keep the 580 route; the 580 interface is untouched
+    assert_eq!(
+        ioctl::route_in(Abi::Gmc, ioctl::UVM_REGISTER_CHANNEL),
+        ioctl::route_of(ioctl::UVM_REGISTER_CHANNEL)
+    );
+    assert_eq!(
+        ioctl::route_in(Abi::R580, ioctl::UVM_FREE),
+        ioctl::route_of(ioctl::UVM_FREE)
+    );
+    // range groups and the rest 615 dropped are unknown there (the hand-checked list of the 615 port; the
+    // generated profile must carry exactly these)
+    const REMOVED_615: [u32; 12] = [
+        0x09, 0x0b, 0x12, 0x13, 0x17, 0x18, 0x1f, 0x28, 0x29, 0x35, 0x36, 0x37,
+    ];
+    assert_eq!(crate::profile::current().uvm.removed, &REMOVED_615[..]);
+    for command in REMOVED_615 {
+        assert!(ioctl::route_in(Abi::Gmc, command).is_none(), "{command:#x}");
+        assert!(
+            ioctl::route_in(Abi::R580, command).is_some(),
+            "{command:#x}"
+        );
+    }
+    assert!(ioctl::route_in(Abi::R580, 0x51).is_none());
+    assert!(ioctl::route_in(Abi::Gmc, 0x51).is_some());
+}
+
+#[test]
+fn uvm_free_615_takes_the_base_only() {
+    // 615 uvm_free(va_space, base): no range check of its own, the range must start at base, all of it goes
+    let (mut file, mut mock) = ready();
+    let create = ioctl::UVM_CREATE_EXTERNAL_RANGE;
+    assert_eq!(range(&mut file, &mut mock, create, 0x20_0000, 0x40_0000), 0);
+    let base = |b: u64| b.to_le_bytes();
+    for wrong in [0x30_0000u64, 0x80_0000, 0x1001, 0] {
+        assert_eq!(
+            call_615(&mut file, &mut mock, ioctl::UVM_FREE, &[(0, &base(wrong))]).0,
+            ADDRESS,
+            "{wrong:x}"
+        );
+    }
+    assert_eq!(
+        call_615(
+            &mut file,
+            &mut mock,
+            ioctl::UVM_FREE,
+            &[(0, &base(0x20_0000))]
+        )
+        .0,
+        0
+    );
+    assert_eq!(
+        call_615(
+            &mut file,
+            &mut mock,
+            ioctl::UVM_FREE,
+            &[(0, &base(0x20_0000))]
+        )
+        .0,
+        ADDRESS
+    );
+    // the whole range is gone
+    assert_eq!(
+        range(
+            &mut file,
+            &mut mock,
+            ioctl::UVM_VALIDATE_VA_RANGE,
+            0x20_0000,
+            0x40_0000
+        ),
+        ADDRESS
+    );
+}
+
+#[test]
+fn uvm_unregister_channel_615_unregisters_a_registered_channel() {
+    // registered through the unchanged UVM_REGISTER_CHANNEL (client 0xc1d0_0001, channel 0x60), unregistered
+    // with the 615 block: swapped or constant handles would answer INVALID_CHANNEL
+    let (mut file, mut mock) = ready();
+    mock.channels = vec![(0x60, None, vec![resource(0, 0x1000, 0x2345, 0x1000)])];
+    assert_eq!(
+        register_channel(
+            &mut file,
+            &mut mock,
+            &UUID_A,
+            0x60,
+            0x2_0560_0000,
+            0x10_0000
+        ),
+        0
+    );
+    mock.taken();
+    let unregister = |file: &mut TestFile, mock: &mut Mock| {
+        call_615(
+            file,
+            mock,
+            ioctl::UVM_UNREGISTER_CHANNEL,
+            &[
+                (0, &0xc1d0_0001u32.to_le_bytes()),
+                (4, &0x60u32.to_le_bytes()),
+            ],
+        )
+        .0
+    };
+    assert_eq!(unregister(&mut file, &mut mock), 0);
+    let log = mock.taken();
+    assert_eq!(log.first().map(String::as_str), Some("stop_channel 9060"));
+    assert_eq!(log.last().map(String::as_str), Some("release_channel 9060"));
+    // the channel is gone
+    assert_eq!(unregister(&mut file, &mut mock), status::INVALID_CHANNEL.0);
+}
+
+#[test]
+fn uvm_unregister_channel_615_reads_handles_at_zero() {
+    // an unknown channel: INVALID_CHANNEL whichever layout; under 615 the handles are at +0 / +4
+    let (mut file, mut mock) = ready();
+    let (st, block) = call_615(
+        &mut file,
+        &mut mock,
+        ioctl::UVM_UNREGISTER_CHANNEL,
+        &[
+            (0, &0xc1d0_0001u32.to_le_bytes()),
+            (4, &0xbeef_0001u32.to_le_bytes()),
+        ],
+    );
+    assert_eq!(st, status::INVALID_CHANNEL.0);
+    assert_eq!(block.len(), 12);
+    // the session/counter/event-queue commands are routed at their 615 sizes and not ported
+    for command in [0x0a, 0x0c, 0x0d, 0x0e, 0x0f, 0x10, 0x11, 0x51, 0x52] {
+        assert_eq!(
+            call_615(&mut file, &mut mock, command, &[]).0,
+            status::NOT_SUPPORTED.0,
+            "{command:#x}"
+        );
+    }
+}
