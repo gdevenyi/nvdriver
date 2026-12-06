@@ -720,7 +720,10 @@ NV_STATUS nvUvmInterfaceMemoryAllocSys(uvmGpuAddressSpaceHandle vaSpace,
 	st = nv_rs_uvm_iface_memory_alloc_sys(h2u(vaSpace), length, phys_arr, num_pages, gpuPointer, allocInfo);
 	kvfree(phys_arr);
 	if (st != NV_OK || !gpuPointer) {
-		kvfree(cpu_ptr);
+		/* NV_ERR_TIMEOUT (0x65) signals unconfirmed GPU TLB rollback: retain host
+		 * backing pages instead of freeing them under potentially live GPU translations. */
+		if (st != 0x65U)
+			kvfree(cpu_ptr);
 		return st;
 	}
 	if (cpu_ptr && bridge_mem_insert(h2u(vaSpace), *gpuPointer, cpu_ptr, alloc_sz, false) != 0) {
@@ -916,7 +919,10 @@ NV_STATUS nvUvmInterfaceChannelAllocate(const uvmGpuTsgHandle tsg,
 					      gpfifo_sz, &h, &hw_runlist, &hw_chid, &bar0_vaddr);
 	if (st != NV_OK) {
 		free_pages_exact(userd_cpu, userd_sz);
-		free_pages_exact(gpfifo_cpu, gpfifo_sz);
+		/* NV_ERR_TIMEOUT (0x65) signals unconfirmed GPFIFO TLB rollback: retain
+		 * gpfifo_cpu rather than releasing backing pages while GPU PTEs may remain live. */
+		if (st != 0x65U)
+			free_pages_exact(gpfifo_cpu, gpfifo_sz);
 		return st;
 	}
 	bc = bridge_chan_alloc(h, userd_cpu, userd_sz, gpfifo_cpu, gpfifo_sz);

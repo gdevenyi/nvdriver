@@ -2287,11 +2287,12 @@ pub(crate) unsafe fn uvm_hw_map_range(
     phys_base: u64,
     bytes: u64,
     is_video: bool,
-) -> Option<()> {
+) -> crate::rmapi_engine::UvmMapOutcome {
     unsafe {
-        (&mut *ptr::addr_of_mut!(LIVE_ENGINES))
-            .by_gpu_mut(gpu_id)?
-            .uvm_map_range(pde3, pde0, va_base, phys_base, bytes, is_video)
+        match (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).by_gpu_mut(gpu_id) {
+            Some(eng) => eng.uvm_map_range(pde3, pde0, va_base, phys_base, bytes, is_video),
+            None => crate::rmapi_engine::UvmMapOutcome::FailedRolledBack,
+        }
     }
 }
 
@@ -2304,8 +2305,8 @@ pub(crate) unsafe fn uvm_hw_map_range(
     _phys_base: u64,
     _bytes: u64,
     _is_video: bool,
-) -> Option<()> {
-    None
+) -> crate::rmapi_engine::UvmMapOutcome {
+    crate::rmapi_engine::UvmMapOutcome::FailedRolledBack
 }
 
 #[cfg(not(nv_rs_edu_guest))]
@@ -2315,11 +2316,12 @@ pub(crate) unsafe fn uvm_hw_map_pages(
     pde0: u64,
     va_base: u64,
     page_phys: &[u64],
-) -> Option<()> {
+) -> crate::rmapi_engine::UvmMapOutcome {
     unsafe {
-        (&mut *ptr::addr_of_mut!(LIVE_ENGINES))
-            .by_gpu_mut(gpu_id)?
-            .uvm_map_pages(pde3, pde0, va_base, page_phys)
+        match (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).by_gpu_mut(gpu_id) {
+            Some(eng) => eng.uvm_map_pages(pde3, pde0, va_base, page_phys),
+            None => crate::rmapi_engine::UvmMapOutcome::FailedRolledBack,
+        }
     }
 }
 
@@ -2330,8 +2332,8 @@ pub(crate) unsafe fn uvm_hw_map_pages(
     _pde0: u64,
     _va_base: u64,
     _page_phys: &[u64],
-) -> Option<()> {
-    None
+) -> crate::rmapi_engine::UvmMapOutcome {
+    crate::rmapi_engine::UvmMapOutcome::FailedRolledBack
 }
 
 #[cfg(not(nv_rs_edu_guest))]
@@ -2435,13 +2437,13 @@ pub(crate) unsafe fn uvm_hw_set_page_directory(
     old_pde3: u64,
     new_pde3: u64,
     vidmem: bool,
-    channel_insts: &[u64],
-) -> bool {
+    channels: &[(u32, u32, u64)],
+) -> crate::rmapi_engine::SetPageDirOutcome {
     unsafe {
         if let Some(eng) = (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).by_gpu_mut(gpu_id) {
-            eng.uvm_set_page_directory(old_pde3, new_pde3, vidmem, channel_insts)
+            eng.uvm_set_page_directory(old_pde3, new_pde3, vidmem, channels)
         } else {
-            false
+            crate::rmapi_engine::SetPageDirOutcome::FailedRolledBack
         }
     }
 }
@@ -2452,9 +2454,9 @@ pub(crate) unsafe fn uvm_hw_set_page_directory(
     _old_pde3: u64,
     _new_pde3: u64,
     _vidmem: bool,
-    _channel_insts: &[u64],
-) -> bool {
-    true
+    _channels: &[(u32, u32, u64)],
+) -> crate::rmapi_engine::SetPageDirOutcome {
+    crate::rmapi_engine::SetPageDirOutcome::Ok
 }
 
 #[cfg(not(nv_rs_edu_guest))]

@@ -1534,6 +1534,14 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                     aligned_len,
                     dma_range.is_none(),
                 ) else {
+                    if self.classes.memory.has_quarantined_dma_va(
+                        client,
+                        space,
+                        aligned_va,
+                        map_len_for_va,
+                    ) {
+                        return NvStatus(0x65);
+                    }
                     return status::NO_MEMORY;
                 };
                 (aligned_va, va, slot, prev)
@@ -1561,7 +1569,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 }
                 (alloc_va, alloc_va | page_off, slot, None)
             };
-            let st = match backing {
+            let outcome = match backing {
                 Backing::System { pages, .. } | Backing::UserPages { pages, .. } => engine
                     .map_default_sysmem(
                         gpu,
@@ -1579,47 +1587,89 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                         pte_kind
                     };
                     let mut mapped_bytes = 0u64;
-                    match self.classes.memory.visit_video_range(
+                    let mut vram_outcome = super::channel::DmaMapOutcome::Ok;
+                    let visit_res = self.classes.memory.visit_video_range(
                         &mem,
                         aligned_off,
                         aligned_len,
                         |cur, phys, chunk| {
-                            let dst_va = aligned_va.checked_add(cur).ok_or(status::NO_MEMORY)?;
-                            let st = engine.map_default_vram(gpu, dst_va, phys, chunk, eff_kind);
-                            if st == status::OK {
-                                mapped_bytes = mapped_bytes.saturating_add(chunk);
-                                Ok(())
-                            } else {
-                                Err(st)
+                            let Some(dst_va) = aligned_va.checked_add(cur) else {
+                                vram_outcome = super::channel::DmaMapOutcome::FailedBeforeWrite(
+                                    status::NO_MEMORY,
+                                );
+                                return Err(status::NO_MEMORY);
+                            };
+                            match engine.map_default_vram(gpu, dst_va, phys, chunk, eff_kind) {
+                                super::channel::DmaMapOutcome::Ok => {
+                                    mapped_bytes = mapped_bytes.saturating_add(chunk);
+                                    Ok(())
+                                }
+                                err => {
+                                    vram_outcome = err;
+                                    Err(status::NO_MEMORY)
+                                }
                             }
                         },
-                    ) {
-                        Ok(()) => status::OK,
-                        Err(st) => {
-                            let mut rollback_ok = st != NvStatus(0x65);
-                            if mapped_bytes > 0
-                                && !engine.unmap_default_vram(gpu, aligned_va, mapped_bytes)
+                    );
+                    match visit_res {
+                        Ok(()) => super::channel::DmaMapOutcome::Ok,
+                        Err(visit_st) => match vram_outcome {
+                            super::channel::DmaMapOutcome::Ok => {
+                                if mapped_bytes == 0 {
+                                    super::channel::DmaMapOutcome::FailedBeforeWrite(visit_st)
+                                } else if !engine.unmap_default_vram(gpu, aligned_va, mapped_bytes)
+                                {
+                                    super::channel::DmaMapOutcome::UnconfirmedRollback
+                                } else {
+                                    super::channel::DmaMapOutcome::FailedAfterWrite(visit_st)
+                                }
+                            }
+                            super::channel::DmaMapOutcome::FailedBeforeWrite(st)
+                                if mapped_bytes == 0 =>
                             {
-                                rollback_ok = false;
+                                super::channel::DmaMapOutcome::FailedBeforeWrite(st)
                             }
-                            if rollback_ok {
-                                st
-                            } else {
-                                NvStatus(0x65)
+                            super::channel::DmaMapOutcome::UnconfirmedRollback => {
+                                if mapped_bytes > 0 {
+                                    let _ =
+                                        engine.unmap_default_vram(gpu, aligned_va, mapped_bytes);
+                                }
+                                super::channel::DmaMapOutcome::UnconfirmedRollback
                             }
-                        }
+                            super::channel::DmaMapOutcome::FailedBeforeWrite(st)
+                            | super::channel::DmaMapOutcome::FailedAfterWrite(st) => {
+                                if mapped_bytes > 0
+                                    && !engine.unmap_default_vram(gpu, aligned_va, mapped_bytes)
+                                {
+                                    super::channel::DmaMapOutcome::UnconfirmedRollback
+                                } else {
+                                    super::channel::DmaMapOutcome::FailedAfterWrite(st)
+                                }
+                            }
+                        },
                     }
                 }
-                _ => status::OK,
+                _ => super::channel::DmaMapOutcome::Ok,
             };
-            if st != status::OK {
-                // Keep the VA range unavailable while GPU TLB rollback is unconfirmed (`0x65`),
-                // and never reinstate `prev_dma` after its hardware PTEs may have been overwritten.
-                if st != NvStatus(0x65) {
-                    let restore_prev = prev_dma.filter(|_| false);
-                    self.classes.memory.rollback_dma_va(dma_slot, restore_prev);
+            match outcome {
+                super::channel::DmaMapOutcome::Ok => {}
+                super::channel::DmaMapOutcome::FailedBeforeWrite(st) => {
+                    // Failed before any hardware PTE changed: restore untouched previous record.
+                    self.classes.memory.rollback_dma_va(dma_slot, prev_dma);
+                    return st;
                 }
-                return st;
+                super::channel::DmaMapOutcome::FailedAfterWrite(st) => {
+                    // Hardware PTEs were modified and cleanly rolled back: drop slot without
+                    // reinstating overwritten `prev_dma`.
+                    self.classes.memory.rollback_dma_va(dma_slot, None);
+                    return st;
+                }
+                super::channel::DmaMapOutcome::UnconfirmedRollback => {
+                    // Quarantine `[aligned_va, aligned_va + aligned_len)` so no later mapping
+                    // can replace or reuse the VA until GPU teardown/quiescence.
+                    self.classes.memory.quarantine_dma_va(dma_slot);
+                    return NvStatus(0x65);
+                }
             }
             top[0x30..0x38].copy_from_slice(&reply_va.to_le_bytes());
         } else {
@@ -1639,6 +1689,14 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                     )
                     .is_none()
                 {
+                    if self.classes.memory.has_quarantined_dma_va(
+                        client,
+                        space,
+                        va & !0xfff,
+                        map_len_for_va,
+                    ) {
+                        return NvStatus(0x65);
+                    }
                     return status::NO_MEMORY;
                 }
                 va

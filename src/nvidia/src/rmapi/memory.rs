@@ -2075,6 +2075,9 @@ pub struct DmaMapping {
     /// True when this dynamic DMA mapping owns/reserves VA space directly (e.g. un-ranged `0x70`
     /// `NV01_MEMORY_VIRTUAL`); false for sub-mappings inside an already-ranged `Backing::Virtual`.
     pub reserves_va: bool,
+    /// True when GPU TLB rollback for this range was unconfirmed (`0x65`); the VA range stays
+    /// quarantined and cannot be replaced, unmapped, or reused until GPU teardown/quiesce.
+    pub quarantined: bool,
 }
 
 pub const OBJECTS: usize = 2560;
@@ -2948,6 +2951,7 @@ impl<A: RmAlloc> Table<A> {
             last,
             mapped_size,
             reserves_va: true,
+            quarantined: false,
         })?;
         Some((base, slot))
     }
@@ -2971,9 +2975,36 @@ impl<A: RmAlloc> Table<A> {
         )
         .map(|(base, _)| base)
     }
+    /// Returns `true` if any quarantined DMA VA range overlaps `[base, base + span)` in `space`.
+    pub fn has_quarantined_dma_va(&self, client: u32, space: u32, base: u64, size: u64) -> bool {
+        let span = size.max(0x1000);
+        let Some(last) = base.checked_add(span - 1) else {
+            return true;
+        };
+        self.dma_mappings.iter().flatten().any(|m| {
+            m.quarantined
+                && m.client == client
+                && m.space == space
+                && m.base <= last
+                && base <= m.last
+        })
+    }
+    /// Quarantines a DMA VA reservation installed at `slot` after an unconfirmed TLB rollback
+    /// (`0x65`), detaching handle references so handle frees cannot release it while keeping
+    /// `[base, last]` reserved against future allocations or replacements.
+    pub fn quarantine_dma_va(&mut self, slot: usize) {
+        let Some(mut m) = self.remove_dma_mapping_at(slot) else {
+            return;
+        };
+        m.dma = 0;
+        m.memory = 0;
+        m.reserves_va = true;
+        m.quarantined = true;
+        let _ = self.insert_dma_mapping(m);
+    }
     /// Transactionally records an explicit `in_va != 0` DMA mapping so `take_dma_va` knows
     /// its exact span, returning `(new_slot, previous_mapping)` so the caller can roll back
-    /// cleanly if hardware mapping fails.
+    /// cleanly if hardware mapping fails. Refuses to replace or overlap any quarantined range.
     #[allow(clippy::too_many_arguments)]
     pub fn record_dma_va_transactional(
         &mut self,
@@ -2988,17 +3019,23 @@ impl<A: RmAlloc> Table<A> {
     ) -> Option<(usize, Option<DmaMapping>)> {
         let span = size.max(0x1000);
         let last = base.checked_add(span - 1)?;
+        if self.has_quarantined_dma_va(client, space, base, span) {
+            return None;
+        }
         let key = dma_base_key(base);
         let mut prev = None;
         loop {
             let existing = if self.dma_index.is_active() {
                 self.dma_index.find(client, key, |s| {
-                    self.dma_mappings[s]
-                        .is_some_and(|m| m.client == client && m.space == space && m.base == base)
+                    self.dma_mappings[s].is_some_and(|m| {
+                        !m.quarantined && m.client == client && m.space == space && m.base == base
+                    })
                 })
             } else {
                 self.dma_mappings.iter().position(|slot| {
-                    slot.is_some_and(|m| m.client == client && m.space == space && m.base == base)
+                    slot.is_some_and(|m| {
+                        !m.quarantined && m.client == client && m.space == space && m.base == base
+                    })
                 })
             };
             match existing {
@@ -3020,6 +3057,7 @@ impl<A: RmAlloc> Table<A> {
             last,
             mapped_size,
             reserves_va,
+            quarantined: false,
         };
         match self.insert_dma_mapping(new_mapping) {
             Some(slot) => Some((slot, prev)),
@@ -3083,7 +3121,8 @@ impl<A: RmAlloc> Table<A> {
         let slot = if self.dma_index.is_active() {
             self.dma_index.find(client, key, |s| {
                 self.dma_mappings[s].is_some_and(|m| {
-                    m.client == client
+                    !m.quarantined
+                        && m.client == client
                         && m.space == space
                         && m.dma == dma
                         && m.memory == memory
@@ -3093,7 +3132,8 @@ impl<A: RmAlloc> Table<A> {
         } else {
             self.dma_mappings.iter().position(|slot| {
                 slot.is_some_and(|m| {
-                    m.client == client
+                    !m.quarantined
+                        && m.client == client
                         && m.space == space
                         && m.dma == dma
                         && m.memory == memory
@@ -3208,9 +3248,9 @@ impl<A: RmAlloc> Table<A> {
             || obj_slot.is_none_or(|s| s >= self.dma_refs.len() || self.dma_refs[s] > 0);
         if need_dma_scan {
             for i in 0..self.dma_mappings.len() {
-                if self.dma_mappings[i]
-                    .is_some_and(|m| m.client == client && (m.dma == handle || m.memory == handle))
-                {
+                if self.dma_mappings[i].is_some_and(|m| {
+                    !m.quarantined && m.client == client && (m.dma == handle || m.memory == handle)
+                }) {
                     let _ = self.remove_dma_mapping_at(i);
                 }
             }

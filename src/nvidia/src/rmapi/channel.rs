@@ -547,6 +547,7 @@ pub trait Engine {
     fn video_object_alloc(
         &mut self,
         _gpu: u32,
+        _group: u32,
         _channel: u32,
         _runlist: u32,
         _instance: Instance,
@@ -645,8 +646,8 @@ pub trait Engine {
         _os_token: u64,
         _start_page: u64,
         _page_count: u64,
-    ) -> NvStatus {
-        status::OK
+    ) -> DmaMapOutcome {
+        DmaMapOutcome::Ok
     }
 
     /// Maps a `0x40` VRAM allocation (`vram_phys`, `size` bytes) at GPU virtual address `va`
@@ -658,8 +659,8 @@ pub trait Engine {
         _vram_phys: u64,
         _size: u64,
         _pte_kind: u8,
-    ) -> NvStatus {
-        status::OK
+    ) -> DmaMapOutcome {
+        DmaMapOutcome::Ok
     }
 
     /// Unmaps `[va, va + size)` from the GPU's RM-managed default VA space and flushes the MMU TLB
@@ -668,6 +669,20 @@ pub trait Engine {
     fn unmap_default_vram(&mut self, _gpu: u32, _va: u64, _size: u64) -> bool {
         true
     }
+}
+
+/// Outcome of programming a default-VAS DMA mapping into hardware page tables.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DmaMapOutcome {
+    /// All PTEs written and MMU TLB invalidation confirmed.
+    Ok,
+    /// Failed before modifying any hardware PTE; any previous mapping at the same VA is untouched.
+    FailedBeforeWrite(NvStatus),
+    /// Failed after overwriting one or more PTEs, and rollback clearing + TLB invalidation succeeded.
+    FailedAfterWrite(NvStatus),
+    /// Failed after overwriting PTEs and rollback TLB invalidation could not be confirmed (`0x65`);
+    /// the VA range must stay quarantined until GPU quiescence.
+    UnconfirmedRollback,
 }
 
 /// Complete owner of RM-scheduled runlist entries (`channel::Table`), passed into
@@ -2371,8 +2386,17 @@ impl<A: RmAlloc> Table<A> {
                 return result;
             }
         } else if request.class == CLASS_NVDEC || request.class == CLASS_NVENC {
-            let result =
-                engine.video_object_alloc(ch_gpu, ch_id, runlist, ch_instance, request.class);
+            let Some(group) = self.group(request.client, ch_group) else {
+                return status::INVALID_STATE;
+            };
+            let result = engine.video_object_alloc(
+                ch_gpu,
+                group.id,
+                ch_id,
+                runlist,
+                ch_instance,
+                request.class,
+            );
             if result != status::OK {
                 return result;
             }

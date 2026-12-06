@@ -796,6 +796,28 @@ impl UvmInterfaceRegistry {
         NvStatus::OK
     }
 
+    /// Pre-validates `set_page_directory` arguments and handle existence before mutating hardware.
+    pub fn validate_set_page_directory(
+        &self,
+        va_space: u64,
+        phys_address: u64,
+        num_entries: u32,
+    ) -> Result<(), NvStatus> {
+        if num_entries == 0 || (phys_address & 0xfff) != 0 {
+            return Err(NvStatus::INVALID_ARGUMENT);
+        }
+        if self
+            .address_spaces
+            .iter()
+            .flatten()
+            .any(|slot| slot.handle == va_space)
+        {
+            Ok(())
+        } else {
+            Err(NV_ERR_INVALID_OBJECT_HANDLE)
+        }
+    }
+
     /// `nvUvmInterfaceSetPageDirectory` (`nv_uvm_interface.c:692-712`).
     pub fn set_page_directory(
         &mut self,
@@ -1903,6 +1925,26 @@ impl UvmInterfaceRegistry {
                 && n < out.len()
             {
                 out[n] = (c.hw_tsg_id, c.hw_chid, c.hw_inst_phys, c.hw_userd_phys);
+                n += 1;
+            }
+        }
+        n
+    }
+
+    /// Collects `(hw_tsg_id, hw_chid, hw_inst_phys)` for all live channels belonging to `va_space`.
+    pub fn collect_vas_channels(&self, va_space: u64, out: &mut [(u32, u32, u64)]) -> usize {
+        let mut n = 0usize;
+        for c in self.channels.iter().flatten() {
+            if c.hw_inst_phys == 0 {
+                continue;
+            }
+            let in_vas = self
+                .tsgs
+                .iter()
+                .flatten()
+                .any(|t| t.handle == c.tsg_handle && t.va_space_handle == va_space);
+            if in_vas && n < out.len() {
+                out[n] = (u32::from(c.hw_tsg_id), u32::from(c.hw_chid), c.hw_inst_phys);
                 n += 1;
             }
         }

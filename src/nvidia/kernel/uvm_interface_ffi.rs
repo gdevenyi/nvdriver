@@ -434,11 +434,17 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_memory_alloc_sys(
                         if gpu_id != 0 && pde3 != 0 && pde0 != 0 {
                             let pages =
                                 core::slice::from_raw_parts(page_phys_list, page_count_usize);
-                            if crate::rmapi_node::uvm_hw_map_pages(gpu_id, pde3, pde0, va, pages)
-                                .is_none()
-                            {
-                                iface.memory_free(va_space, va);
-                                return NvStatus(0x33).0;
+                            match crate::rmapi_node::uvm_hw_map_pages(gpu_id, pde3, pde0, va, pages) {
+                                crate::rmapi_engine::UvmMapOutcome::Ok => {}
+                                crate::rmapi_engine::UvmMapOutcome::FailedRolledBack => {
+                                    iface.memory_free(va_space, va);
+                                    return NvStatus(0x33).0;
+                                }
+                                crate::rmapi_engine::UvmMapOutcome::FailedUnconfirmedRollback => {
+                                    // Rollback TLB invalidation was not confirmed: retain the VA
+                                    // allocation and return 0x65 so the C bridge retains host pages.
+                                    return NvStatus(0x65).0;
+                                }
                             }
                         }
                     }
@@ -543,27 +549,41 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_set_page_directory(
     dma_addr_out: *mut u64,
 ) -> u32 {
     unsafe {
-        static mut UVM_INST_SCRATCH: [u64; 32] = [0; 32];
+        static mut UVM_CH_SCRATCH: [(u32, u32, u64); 32] = [(0, 0, 0); 32];
         if dma_addr_out.is_null() {
             return NvStatus::INVALID_ARGUMENT.0;
         }
         let _guard = LockGuard::acquire();
         let iface = iface_mut();
+        // Validate registry preconditions BEFORE touching live hardware so an invalid
+        // request can never mutate channel instance blocks.
+        if let Err(st) = iface.validate_set_page_directory(va_space, phys_address, num_entries) {
+            return st.0;
+        }
         let prev_hw = iface.vas_hw_info(va_space);
         let user_vas = iface.vas_user_handles(va_space);
         if user_vas.is_none() {
             if let Some((gpu_id, _bar0, old_pde3, _pde0)) = prev_hw {
                 if gpu_id != 0 && old_pde3 != 0 && phys_address != 0 {
-                    let scratch = &mut *ptr::addr_of_mut!(UVM_INST_SCRATCH);
-                    let n = iface.collect_vas_channel_insts(va_space, scratch);
-                    if !crate::rmapi_node::uvm_hw_set_page_directory(
+                    let scratch = &mut *ptr::addr_of_mut!(UVM_CH_SCRATCH);
+                    let n = iface.collect_vas_channels(va_space, scratch);
+                    match crate::rmapi_node::uvm_hw_set_page_directory(
                         gpu_id,
                         old_pde3,
                         phys_address,
                         vidmem_aperture,
                         &scratch[..n],
                     ) {
-                        return NV_ERR_NOT_SUPPORTED.0;
+                        crate::rmapi_engine::SetPageDirOutcome::Ok => {}
+                        crate::rmapi_engine::SetPageDirOutcome::Unsupported => {
+                            return NV_ERR_NOT_SUPPORTED.0;
+                        }
+                        crate::rmapi_engine::SetPageDirOutcome::FailedRolledBack => {
+                            return NvStatus(0x33).0;
+                        }
+                        crate::rmapi_engine::SetPageDirOutcome::FailedUnconfirmed => {
+                            return NvStatus(0x65).0;
+                        }
                     }
                 }
             }
@@ -747,7 +767,7 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_channel_allocate(
                                 iface.alloc_internal_gpu_va(gpfifo_bytes, 0x1000),
                                 iface.channel_hw_chid(h),
                             ) {
-                                if crate::rmapi_node::uvm_hw_map_range(
+                                match crate::rmapi_node::uvm_hw_map_range(
                                     gpu_id,
                                     pde3,
                                     pde0,
@@ -755,11 +775,17 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_channel_allocate(
                                     gpfifo_phys,
                                     gpfifo_bytes,
                                     false,
-                                )
-                                .is_none()
-                                {
-                                    let _ = iface.channel_destroy(h);
-                                    return NvStatus(0x33).0;
+                                ) {
+                                    crate::rmapi_engine::UvmMapOutcome::Ok => {}
+                                    crate::rmapi_engine::UvmMapOutcome::FailedRolledBack => {
+                                        let _ = iface.channel_destroy(h);
+                                        return NvStatus(0x33).0;
+                                    }
+                                    crate::rmapi_engine::UvmMapOutcome::FailedUnconfirmedRollback => {
+                                        // Retain channel/GPFIFO VA slot and signal 0x65 so the C
+                                        // bridge does not free `gpfifo_cpu` while TLB state is uncertain.
+                                        return NvStatus(0x65).0;
+                                    }
                                 }
                                 if let Some(inst_phys) = crate::rmapi_node::uvm_hw_bind_ce_channel(
                                     gpu_id,

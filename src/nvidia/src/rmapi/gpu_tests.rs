@@ -4208,7 +4208,10 @@ fn vulkan_rm_escapes_controls_and_usermode_bar0_parity() {
     );
 
     // 8. NV_ESC_RM_MAP_MEMORY_DMA through a ContextDma with nonzero offset maps `eff_offset`.
-    struct RecordVramMap(Vec<(u64, u64, u64)>);
+    struct RecordVramMap {
+        calls: Vec<(u64, u64, u64)>,
+        outcome: crate::rmapi::channel::DmaMapOutcome,
+    }
     impl crate::rmapi::channel::Engine for RecordVramMap {
         fn present(&self, _: u32) -> bool {
             false
@@ -4375,9 +4378,9 @@ fn vulkan_rm_escapes_controls_and_usermode_bar0_parity() {
             vram_phys: u64,
             size: u64,
             _: u8,
-        ) -> nv_rs_abi::NvStatus {
-            self.0.push((va, vram_phys, size));
-            status::OK
+        ) -> crate::rmapi::channel::DmaMapOutcome {
+            self.calls.push((va, vram_phys, size));
+            self.outcome
         }
     }
     let base_phys = match node.classes.memory.find(cl, mem_h).unwrap().backing {
@@ -4391,7 +4394,10 @@ fn vulkan_rm_escapes_controls_and_usermode_bar0_parity() {
     map_dma[0x0c..0x10].copy_from_slice(&ctx_h.to_le_bytes()); // hMemory (ContextDma @ +0x1000)
     map_dma[0x10..0x18].copy_from_slice(&0x2000u64.to_le_bytes()); // mem_offset = 0x2000
     map_dma[0x18..0x20].copy_from_slice(&0x1000u64.to_le_bytes()); // length = 0x1000
-    let mut eng = RecordVramMap(Vec::new());
+    let mut eng = RecordVramMap {
+        calls: Vec::new(),
+        outcome: crate::rmapi::channel::DmaMapOutcome::Ok,
+    };
     let mut writes = UserWrites::default();
     let map_call = Call {
         caller: c,
@@ -4409,9 +4415,123 @@ fn vulkan_rm_escapes_controls_and_usermode_bar0_parity() {
     );
     assert_eq!((rc, word(&map_dma, 0x38)), (0, status::OK.0));
     assert_eq!(
-        eng.0,
+        eng.calls,
         std::vec![(r1.base, base_phys + 0x3000, 0x1000)],
         "map_memory_dma must apply ContextDma offset (0x1000) + mem_offset (0x2000)"
+    );
+
+    // 8b. Fixed-VA replacement outcomes: FailedBeforeWrite restores previous record,
+    //     FailedAfterWrite drops it, and UnconfirmedRollback quarantines the VA (`0x65`).
+    let mut fixed_dma = [0u8; 64];
+    fixed_dma[0x00..0x04].copy_from_slice(&cl.to_le_bytes());
+    fixed_dma[0x04..0x08].copy_from_slice(&dev.to_le_bytes());
+    fixed_dma[0x08..0x0c].copy_from_slice(&0x5000_0020u32.to_le_bytes());
+    fixed_dma[0x0c..0x10].copy_from_slice(&tiled_h.to_le_bytes());
+    fixed_dma[0x18..0x20].copy_from_slice(&0x1000u64.to_le_bytes());
+    fixed_dma[0x20..0x24].copy_from_slice(&0x0000_8000u32.to_le_bytes()); // FLAG_DMA_OFFSET_FIXED
+    fixed_dma[0x30..0x38].copy_from_slice(&r1.base.to_le_bytes());
+
+    eng.outcome = crate::rmapi::channel::DmaMapOutcome::FailedBeforeWrite(status::NO_MEMORY);
+    let rc = node.execute_full(
+        &mut crate::rmapi::memory::NoOs,
+        &mut eng,
+        &map_call,
+        &mut fixed_dma,
+        &mut [],
+        &mut [],
+        &mut writes,
+    );
+    assert_eq!((rc, word(&fixed_dma, 0x38)), (0, status::NO_MEMORY.0));
+    assert!(
+        node.classes
+            .memory
+            .dma_mappings
+            .iter()
+            .flatten()
+            .any(|m| m.client == cl && m.base == r1.base && m.memory == ctx_h && !m.quarantined),
+        "FailedBeforeWrite must restore the untouched previous mapping record"
+    );
+
+    fixed_dma[0x30..0x38].copy_from_slice(&r1.base.to_le_bytes());
+    eng.outcome = crate::rmapi::channel::DmaMapOutcome::FailedAfterWrite(status::NO_MEMORY);
+    let rc = node.execute_full(
+        &mut crate::rmapi::memory::NoOs,
+        &mut eng,
+        &map_call,
+        &mut fixed_dma,
+        &mut [],
+        &mut [],
+        &mut writes,
+    );
+    assert_eq!((rc, word(&fixed_dma, 0x38)), (0, status::NO_MEMORY.0));
+    assert!(
+        !node
+            .classes
+            .memory
+            .dma_mappings
+            .iter()
+            .flatten()
+            .any(|m| m.client == cl && m.base == r1.base),
+        "FailedAfterWrite must drop the replaced record after confirmed hardware rollback"
+    );
+
+    // Re-establish a valid mapping, then fail replacement with UnconfirmedRollback (`0x65`).
+    fixed_dma[0x0c..0x10].copy_from_slice(&ctx_h.to_le_bytes());
+    fixed_dma[0x30..0x38].copy_from_slice(&r1.base.to_le_bytes());
+    eng.outcome = crate::rmapi::channel::DmaMapOutcome::Ok;
+    let rc = node.execute_full(
+        &mut crate::rmapi::memory::NoOs,
+        &mut eng,
+        &map_call,
+        &mut fixed_dma,
+        &mut [],
+        &mut [],
+        &mut writes,
+    );
+    assert_eq!((rc, word(&fixed_dma, 0x38)), (0, status::OK.0));
+
+    fixed_dma[0x0c..0x10].copy_from_slice(&tiled_h.to_le_bytes());
+    fixed_dma[0x30..0x38].copy_from_slice(&r1.base.to_le_bytes());
+    eng.outcome = crate::rmapi::channel::DmaMapOutcome::UnconfirmedRollback;
+    let rc = node.execute_full(
+        &mut crate::rmapi::memory::NoOs,
+        &mut eng,
+        &map_call,
+        &mut fixed_dma,
+        &mut [],
+        &mut [],
+        &mut writes,
+    );
+    assert_eq!((rc, word(&fixed_dma, 0x38)), (0, 0x65));
+
+    // Subsequent replacement attempt on the quarantined VA must fail with `0x65` without calling HW.
+    let calls_before = eng.calls.len();
+    fixed_dma[0x0c..0x10].copy_from_slice(&mem_h.to_le_bytes());
+    fixed_dma[0x30..0x38].copy_from_slice(&r1.base.to_le_bytes());
+    eng.outcome = crate::rmapi::channel::DmaMapOutcome::Ok;
+    let rc = node.execute_full(
+        &mut crate::rmapi::memory::NoOs,
+        &mut eng,
+        &map_call,
+        &mut fixed_dma,
+        &mut [],
+        &mut [],
+        &mut writes,
+    );
+    assert_eq!((rc, word(&fixed_dma, 0x38)), (0, 0x65));
+    assert_eq!(
+        eng.calls.len(),
+        calls_before,
+        "quarantined VA replacement must be rejected before invoking hardware mapping"
+    );
+    assert!(
+        node.classes
+            .memory
+            .dma_mappings
+            .iter()
+            .flatten()
+            .any(|m| m.client == cl && m.base == r1.base && m.quarantined),
+        "quarantine entry must remain active after rejected replacement"
     );
 }
 

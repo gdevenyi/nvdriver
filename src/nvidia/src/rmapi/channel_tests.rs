@@ -63,6 +63,7 @@ pub(super) struct RecordingEngine {
     pub dummy: Option<u64>,
     pascal_pool: Option<u64>,
     ce2_runlist: Option<u32>,
+    nvdec0_runlist: Option<u32>,
     unavailable_userd_block: Option<u32>,
     instances: u64,
 }
@@ -92,6 +93,7 @@ impl Default for RecordingEngine {
             dummy: None,
             pascal_pool: None,
             ce2_runlist: None,
+            nvdec0_runlist: None,
             unavailable_userd_block: None,
             instances: 0,
         }
@@ -123,6 +125,10 @@ impl Engine for RecordingEngine {
     fn engine_runlist(&mut self, _: u32, engine: u32) -> Option<u32> {
         self.ce2_runlist
             .filter(|_| engine == channel::ENGINE_COPY0 + 2)
+            .or_else(|| {
+                self.nvdec0_runlist
+                    .filter(|_| engine == channel::ENGINE_NVDEC0)
+            })
             .or_else(|| test_runlist(engine))
     }
     fn ramfc_policy(&mut self, _: u32) -> RamfcPolicy {
@@ -328,6 +334,20 @@ impl Engine for RecordingEngine {
             u8::from(wait)
         ));
         self.result("preempt")
+    }
+    fn video_object_alloc(
+        &mut self,
+        _: u32,
+        group: u32,
+        channel: u32,
+        runlist: u32,
+        _: Instance,
+        class: u32,
+    ) -> NvStatus {
+        self.log.push(format!(
+            "video-alloc group={group:x} ch={channel:x} rl={runlist:x} class={class:x}"
+        ));
+        self.result("video-alloc")
     }
     fn gr_object_alloc(&mut self, _: u32, object: &GrObject) -> NvStatus {
         self.log.push(format!(
@@ -5953,6 +5973,107 @@ fn channel_teardown_defers_retirement_when_preempt_group_times_out() {
             .iter()
             .any(|entry| entry.starts_with("unbind ") || entry.starts_with("instance-free ")),
         "channel must not unbind or free its instance when TSG preempt timed out: {:?}",
+        world.engine.log
+    );
+}
+
+#[test]
+fn shared_runlist5_video_object_passes_group_id_and_ce_does_not() {
+    let mut world = World::new();
+    // Simulate GP104 runlist 5 shared by NVDEC0 and CE2.
+    world.engine.nvdec0_runlist = Some(5);
+    world.engine.ce2_runlist = Some(5);
+
+    const VIDEO_TSG: u32 = 0x5c00_0080;
+    const VIDEO_CH: u32 = 0x5c00_0081;
+    const CE_TSG: u32 = 0x5c00_0082;
+    const CE_CH: u32 = 0x5c00_0083;
+
+    assert_eq!(
+        world
+            .alloc(
+                DEVICE,
+                VIDEO_TSG,
+                channel::CLASS_GROUP,
+                &group_params(0, SPACE, channel::ENGINE_NVDEC0),
+            )
+            .0,
+        0
+    );
+    assert_eq!(
+        world
+            .alloc(
+                DEVICE,
+                CE_TSG,
+                channel::CLASS_GROUP,
+                &group_params(0, SPACE, channel::ENGINE_COPY0 + 2),
+            )
+            .0,
+        0
+    );
+    let video_ch_params = ChannelParams::workload(0, NOTIFIER, 0);
+    assert_eq!(
+        world
+            .alloc(
+                VIDEO_TSG,
+                VIDEO_CH,
+                channel::CLASS_CHANNEL,
+                &video_ch_params.bytes(),
+            )
+            .0,
+        0
+    );
+    let ce_ch_params = ChannelParams::workload(0, NOTIFIER, 0);
+    assert_eq!(
+        world
+            .alloc(CE_TSG, CE_CH, channel::CLASS_CHANNEL, &ce_ch_params.bytes())
+            .0,
+        0
+    );
+
+    let video_group_id = world
+        .node
+        .classes
+        .channels
+        .group(world.client, VIDEO_TSG)
+        .unwrap()
+        .id;
+    let ce_group_id = world
+        .node
+        .classes
+        .channels
+        .group(world.client, CE_TSG)
+        .unwrap()
+        .id;
+    assert_ne!(video_group_id, ce_group_id);
+
+    world.engine.take();
+    assert_eq!(
+        world
+            .alloc(VIDEO_CH, 0x5c00_0084, channel::CLASS_NVDEC, &[0; 12])
+            .0,
+        0
+    );
+    assert_eq!(
+        world
+            .alloc(CE_CH, 0x5c00_0085, channel::CLASS_COPY, &copy_params(0, 2))
+            .0,
+        0
+    );
+    let video_prefix = format!("video-alloc group={video_group_id:x} ");
+    let ce_prefix = format!("video-alloc group={ce_group_id:x} ");
+    assert!(
+        world
+            .engine
+            .log
+            .iter()
+            .any(|e| e.starts_with(&video_prefix) && e.contains(" rl=5 class=c3b0")),
+        "expected video-alloc with video group id on runlist 5, got: {:?}",
+        world.engine.log
+    );
+    assert!(
+        !world.engine.log.iter().any(|e| e.starts_with(&ce_prefix)),
+        "CE TSG on shared runlist 5 must not emit video-alloc: {:?}",
         world.engine.log
     );
 }
