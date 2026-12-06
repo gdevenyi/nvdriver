@@ -680,6 +680,61 @@ pub(crate) unsafe fn lookup_memory(client: u32, handle: u32) -> Option<(bool, u3
     }
 }
 
+/// Pre-reserves 1 quarantine pin slot in `RMAPI_NODE_PTR` before `/dev/nvidia-rs-uvm`
+/// writes external-mapping PTEs so an unconfirmed TLB rollback can pin the backing
+/// infallibly until `quarantine_gpu` quiesces. Caller holds `nv_rs_rmapi_node_lock`.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn reserve_uvm_quarantine_pin()
+-> Option<nv_rs_core::rmapi::memory::DmaPinReservation> {
+    unsafe {
+        let ptr = RMAPI_NODE_PTR;
+        if ptr.is_null() {
+            return None;
+        }
+        (&mut *ptr).classes.memory.reserve_dma_quarantine_pins(1)
+    }
+}
+
+/// Releases an unused UVM quarantine pin reservation. Caller holds `nv_rs_rmapi_node_lock`.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn release_uvm_quarantine_pin(
+    res: nv_rs_core::rmapi::memory::DmaPinReservation,
+) {
+    unsafe {
+        let ptr = RMAPI_NODE_PTR;
+        if !ptr.is_null() {
+            (&mut *ptr).classes.memory.release_dma_pin_reservation(res);
+        }
+    }
+}
+
+/// Commits a pre-reserved UVM quarantine pin for `(client, handle)` against `quarantine_gpu`
+/// so the backing cannot be freed while GPU TLB translations may remain cached.
+/// Caller holds `nv_rs_rmapi_node_lock`.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn commit_uvm_quarantine_pin(
+    res: nv_rs_core::rmapi::memory::DmaPinReservation,
+    quarantine_gpu: u32,
+    client: u32,
+    handle: u32,
+) {
+    unsafe {
+        let ptr = RMAPI_NODE_PTR;
+        if ptr.is_null() {
+            return;
+        }
+        let node = &mut *ptr;
+        let (mem_h, _) = node.classes.resolve_memory_with_offset(client, handle);
+        if let Some(obj) = node.classes.memory.find(client, mem_h) {
+            node.classes
+                .memory
+                .pin_object_for_gpu_quarantine(quarantine_gpu, obj, res);
+        } else {
+            node.classes.memory.release_dma_pin_reservation(res);
+        }
+    }
+}
+
 /// Returns `Entry::instance` for `(client, handle)` from `RMAPI_NODE_PTR` (e.g. display
 /// channel instance for `nvidia_rs_modeset.ko` `modeset_gsp_bind_ctxdma`).
 #[cfg(not(nv_rs_edu_guest))]
@@ -1836,7 +1891,9 @@ unsafe fn has_pending_teardown(gpu_id: u32) -> bool {
     unsafe {
         nv_rs_rm_api_unlock();
         nv_rs_rmapi_node_lock();
-        let pending = (&*ptr::addr_of!(LIVE_ENGINES)).has_pending_teardown(gpu_id);
+        let engines = &*ptr::addr_of!(LIVE_ENGINES);
+        let pending =
+            engines.has_pending_teardown(gpu_id) || engines.has_pending_quiesce_record(gpu_id);
         nv_rs_rmapi_node_unlock();
         nv_rs_rm_api_lock();
         pending
@@ -2266,15 +2323,12 @@ pub(crate) unsafe fn activate_legacy_runtime(
         if let Some(instance) = node.gpus.instance_of(gpu_id) {
             node.cache.flush(instance as u8);
         }
-        crate::uvm_interface_ffi::register_live_gv100(
+        crate::uvm_interface_ffi::register_live_legacy(
             gpu_id,
             legacy_uuid,
             legacy_pci_dev_id,
             total_vram,
-            0,
-            0,
-            0,
-            0,
+            profile,
         );
         crate::modeset_ffi::register_live_gpu(gpu_id);
         if (&*ptr::addr_of!(LIVE_ENGINES))
@@ -2357,28 +2411,29 @@ pub(crate) unsafe fn deactivate_runtime(pci: *mut core::ffi::c_void) -> bool {
     }
 }
 
-/// Issues an exact GV100 GPU MMU TLB invalidate (`0x100cb8/0x100cec/0x100cbc`) + FB flush
-/// on `gpu_id` (or all active GPUs if `gpu_id == 0`). Caller must hold `nv_rs_rmapi_lock`.
+/// Issues an exact GPU MMU TLB invalidate (`0x100cb8/0x100cec/0x100cbc`) + FB flush
+/// on `gpu_id` (or all active GPUs if `gpu_id == 0`). Returns `true` only when every
+/// targeted live pre-GSP engine confirms TLB invalidation. Caller must hold `nv_rs_rmapi_lock`.
 #[cfg(not(nv_rs_edu_guest))]
-pub(crate) unsafe fn flush_gpu_tlb(gpu_id: u32, pdb_phys: u64) {
+#[must_use]
+pub(crate) unsafe fn flush_gpu_tlb(gpu_id: u32, pdb_phys: u64) -> bool {
     unsafe {
         if gpu_id == 0 {
             // Broadcast flush: invalidate both GSP-RM and Pre-GSP GPUs so mixed
             // Pre-GSP (GV100) + GSP-RM (Turing–Blackwell) hosts never skip either side (#127).
             crate::gsp_route::ga10x_flush_all();
-            (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).flush_gpu_tlb(0, pdb_phys);
-            return;
+            return (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).flush_gpu_tlb(0, pdb_phys);
         }
         if crate::gsp_route::ga10x_flush(gpu_id).is_some() {
-            return;
+            return true;
         }
-        (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).flush_gpu_tlb(gpu_id, pdb_phys);
+        (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).flush_gpu_tlb(gpu_id, pdb_phys)
     }
 }
 
 /// Non-blocking variant of [`flush_gpu_tlb`] for `.mmap` / `vm_ops->close` paths that hold
 /// `mmap_lock` and cannot acquire `nv_rs_rmapi_lock` blocking without AB-BA inversion.
-/// Returns `true` if the flush ran, or `false` if `nv_rs_rmapi_lock` was busy (caller defers).
+/// Returns `true` only if `nv_rs_rmapi_lock` was acquired AND TLB invalidation confirmed.
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) unsafe fn flush_gpu_tlb_trylock(gpu_id: u32, pdb_phys: u64) -> bool {
     unsafe extern "C" {
@@ -2389,9 +2444,9 @@ pub(crate) unsafe fn flush_gpu_tlb_trylock(gpu_id: u32, pdb_phys: u64) -> bool {
         if nv_rs_rmapi_node_trylock() == 0 {
             return false;
         }
-        flush_gpu_tlb(gpu_id, pdb_phys);
+        let ok = flush_gpu_tlb(gpu_id, pdb_phys);
         nv_rs_rmapi_node_unlock();
-        true
+        ok
     }
 }
 
@@ -2708,10 +2763,32 @@ pub(crate) unsafe fn gpu_facts_uuid(_gpu_id: u32) -> Option<[u8; 16]> {
     None
 }
 
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn gpu_has_pending_teardown(gpu_id: u32) -> bool {
+    unsafe extern "C" {
+        fn nv_rs_rmapi_node_lock();
+        fn nv_rs_rmapi_node_unlock();
+    }
+    unsafe {
+        nv_rs_rmapi_node_lock();
+        let engines = &*ptr::addr_of!(LIVE_ENGINES);
+        let pending =
+            engines.has_pending_teardown(gpu_id) || engines.has_pending_quiesce_record(gpu_id);
+        nv_rs_rmapi_node_unlock();
+        pending
+    }
+}
+
+#[cfg(nv_rs_edu_guest)]
+#[allow(dead_code)]
+pub(crate) unsafe fn gpu_has_pending_teardown(_gpu_id: u32) -> bool {
+    false
+}
+
 /// Retries any pending engine teardown on `pci`'s GPU via BAR0 MMIO BEFORE PCI Bus Master is
-/// enabled on first open. Returns `Err(-5)` if channel disable / runlist drain / BAR1 restore
-/// still cannot be confirmed, preventing Bus Master from being re-enabled while channels remain
-/// enabled. Caller holds `nv_rs_rm_api_lock` (`ApiGuard`).
+/// enabled on first open or PM resume. Returns `Err(-5)` if channel disable / runlist drain /
+/// BAR1 restore still cannot be confirmed, preventing Bus Master from being re-enabled while
+/// channels remain enabled. Caller holds `nv_rs_rm_api_lock` (`ApiGuard`).
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) unsafe fn retry_pending_teardown_before_bus_master(
     pci: *mut core::ffi::c_void,
@@ -2729,6 +2806,30 @@ pub(crate) unsafe fn retry_pending_teardown_before_bus_master(
         }
         Ok(())
     }
+}
+
+/// C-ABI entry point for PM system/runtime resume to retry pending engine teardown via BAR0
+/// MMIO while PCI Bus Master is disabled, before `pci_set_master()` is permitted.
+#[cfg(not(nv_rs_edu_guest))]
+#[unsafe(no_mangle)]
+#[inline(never)]
+pub unsafe extern "C" fn nv_rs_rmapi_retry_pending_teardown(pci: *mut core::ffi::c_void) -> i32 {
+    unsafe {
+        if pci.is_null() {
+            return -22;
+        }
+        let _api = crate::adapter_start::ApiGuard::acquire();
+        match retry_pending_teardown_before_bus_master(pci) {
+            Ok(()) => 0,
+            Err(err) => err,
+        }
+    }
+}
+
+#[cfg(nv_rs_edu_guest)]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_rmapi_retry_pending_teardown(_pci: *mut core::ffi::c_void) -> i32 {
+    0
 }
 
 /// Records confirmed quiescence for `gpu_id` after PCI removal confirms permanent PCI disconnect
@@ -4059,7 +4160,7 @@ pub(crate) unsafe fn execute_kernel_rmapi_op(ops_cmd: *mut core::ffi::c_void) {
             None
         };
         #[cfg(not(nv_rs_edu_guest))]
-        let value = (&mut *node).execute_full(
+        let value = (&mut *node).execute_full_kernel(
             &mut KernelOs,
             &mut *ptr::addr_of_mut!(LIVE_ENGINES),
             &call,
@@ -4069,7 +4170,7 @@ pub(crate) unsafe fn execute_kernel_rmapi_op(ops_cmd: *mut core::ffi::c_void) {
             &mut pending,
         );
         #[cfg(nv_rs_edu_guest)]
-        let value = (&mut *node).execute_full(
+        let value = (&mut *node).execute_full_kernel(
             &mut KernelOs,
             &mut nv_rs_core::rmapi::channel::NoEngine,
             &call,

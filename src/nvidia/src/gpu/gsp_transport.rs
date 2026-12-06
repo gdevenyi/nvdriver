@@ -825,7 +825,7 @@ pub fn prepare_gsp_boot(
                 gsp_fw_heap_size,
                 sysmem_addr_of_crash_report: cfg.crash_report_dma,
                 size_of_crash_report: cfg.crash_report_size,
-                vgpu_host: false,
+                vf_partition_count: 0,
                 boost_clocks: false,
             };
             init_wpr_meta_tu102(&inp).ok_or(NvStatus(0x25))?

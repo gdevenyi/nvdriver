@@ -144,6 +144,55 @@ def gmcapi_table(root: Path):
     return rows
 
 
+SEQ_CALL = re.compile(r"\bNVKV_SET_SEQ(32|64)_([2-4])U\s*\(")
+
+
+def seq_groups(root: Path):
+    """The key groups the release's `_kgspEncodeSystemInfo` (kernel_gsp.c) sends as one multi-key sequence entry
+    (`NVKV_SET_SEQ32_2U..4U`, `NVKV_SET_SEQ64_2U..4U`): (macro, [key names]). The macro encodes the values under the
+    first key and the ones after it, so the keys must be consecutive (its NVKV_ASSERT); nvdriver's encoder relies on
+    the same (`nvkv::Encoder::seq32` / `seq64` take the first key only)."""
+    text = (root / "src/nvidia/src/kernel/gpu/gsp/kernel_gsp.c").read_text(errors="replace")
+    text = re.sub(r"/\*.*?\*/|//[^\n]*", "", text, flags=re.S)
+    groups = []
+    for m in SEQ_CALL.finditer(text):
+        depth, i, args, cur = 1, m.end(), [], []
+        while depth and i < len(text):
+            c = text[i]
+            if c in "([{":
+                depth += 1
+            elif c in ")]}":
+                depth -= 1
+            if depth == 1 and c == ",":
+                args.append("".join(cur).strip())
+                cur = []
+            elif depth:
+                cur.append(c)
+            i += 1
+        args.append("".join(cur).strip())
+        count = int(m.group(2))
+        # (ctx, index, key1, data1, key2, data2, ...)
+        keys = [args[2 + 2 * k] for k in range(count)] if len(args) >= 2 + 2 * count else []
+        if len(keys) != count or not all(re.fullmatch(r"\w+", k) for k in keys):
+            raise SystemExit(f"NVKV_SET_SEQ{m.group(1)}_{count}U at offset {m.start()}: keys not parsed ({args[:8]})")
+        # the macro prefixes a bare name (NVKV_PREFIX_KEY); a few calls already give the full NVGMC_SI_ name
+        keys = [k[len("NVGMC_SI_"):] if k.startswith("NVGMC_SI_") else k for k in keys]
+        groups.append((f"NVKV_SET_SEQ{m.group(1)}_{count}U", keys))
+    return groups
+
+
+def check_seq_groups(root: Path, si_keys) -> list:
+    """The sequence groups whose keys are not consecutive in `si_keys` (as `collect(root, "si")` returns them):
+    [(macro, [(name, id)])]; a key the release does not define is reported too."""
+    ids = {name: value for name, kind, value, *_ in si_keys if kind == "value"}
+    bad = []
+    for macro, keys in seq_groups(root):
+        got = [(k, ids.get(k)) for k in keys]
+        if any(v is None for _, v in got) or any(b[1] - a[1] != 1 for a, b in zip(got, got[1:])):
+            bad.append((macro, got))
+    return bad
+
+
 def extract(root: Path) -> dict:
     """Keys (`si`/`sc`: [name, "value"|"field", value or hi, lo or None, header]), the engine map and the
     GMCAPI table, as JSON-ready data."""

@@ -2264,8 +2264,11 @@ impl<A: RmAlloc> Table<A> {
             return status::INVALID_STATE;
         }
         let members = self.member_count(client, current.group);
+        let has_deferred = self
+            .group(client, current.group)
+            .is_some_and(|g| self.has_deferred_preempt_group(g.gpu, g.id));
         if let Some(group) = self.group_mut(client, current.group) {
-            if members == 1 || !group.runlist_assigned {
+            if (members == 1 && !has_deferred) || !group.runlist_assigned {
                 group.runlist = runlist;
                 group.runlist_assigned = true;
             } else if group.runlist != runlist {
@@ -2408,6 +2411,12 @@ impl<A: RmAlloc> Table<A> {
             let Some(group) = self.group(request.client, ch_group) else {
                 return status::INVALID_STATE;
             };
+            // Refuse video reclassification while a retired channel on this hardware TSG ID
+            // still awaits confirmed hardware preemption, so a pending CE preemption cannot
+            // be bypassed via video-only scheduling toggles.
+            if self.has_deferred_preempt_group(ch_gpu, group.id) {
+                return status::IN_USE;
+            }
             let result = engine.video_object_alloc(
                 ch_gpu,
                 group.id,
@@ -3992,15 +4001,24 @@ impl<A: RmAlloc> Table<A> {
                     }
                     // If the owning group was already freed while preemption was pending and
                     // no remaining deferred channel references `group_id`, release engine TSG
-                    // tracking now that hardware preemption is confirmed.
-                    if !self
-                        .groups
-                        .iter()
-                        .flatten()
-                        .any(|g| g.gpu == ch.gpu && g.id == group_id)
-                        && !self.has_deferred_preempt_group(ch.gpu, group_id)
-                    {
-                        engine.method_buffers_free(ch.gpu, group_id);
+                    // tracking now that hardware preemption is confirmed. If the group still
+                    // exists and is empty, clear its retained `runlist_assigned` lock too.
+                    if !self.has_deferred_preempt_group(ch.gpu, group_id) {
+                        let live_group = self
+                            .groups
+                            .iter()
+                            .flatten()
+                            .find(|g| g.gpu == ch.gpu && g.id == group_id)
+                            .map(|g| (g.client, g.handle));
+                        if let Some((g_client, g_handle)) = live_group {
+                            if self.member_count(g_client, g_handle) == 0 {
+                                if let Some(g) = self.group_mut(g_client, g_handle) {
+                                    g.runlist_assigned = false;
+                                }
+                            }
+                        } else {
+                            engine.method_buffers_free(ch.gpu, group_id);
+                        }
                     }
                 }
                 if ch.bound {
@@ -4085,30 +4103,46 @@ impl<A: RmAlloc> Table<A> {
         mut memory_os: Option<&mut UserdReleaseTarget<'_, A>>,
         gpu: u32,
     ) {
+        // Visit every distinct runlist with retired channels on `gpu` in ascending order so
+        // a preemption timeout / lack of progress on one runlist (e.g. runlist 0) never
+        // blocks recovery on other runlists (e.g. runlist 5).
         loop {
-            let next_rl = self
-                .channels
-                .iter()
-                .flatten()
-                .find(|ch| ch.retire_pending && ch.gpu == gpu)
-                .map(|ch| ch.runlist);
-            let Some(rl) = next_rl else {
-                break;
-            };
-            let before = self
-                .channels
-                .iter()
-                .flatten()
-                .filter(|ch| ch.retire_pending && ch.gpu == gpu && ch.runlist == rl)
-                .count();
-            self.reap_retired_channels_internal(engine, memory_os.as_deref_mut(), gpu, rl);
-            let after = self
-                .channels
-                .iter()
-                .flatten()
-                .filter(|ch| ch.retire_pending && ch.gpu == gpu && ch.runlist == rl)
-                .count();
-            if after >= before {
+            let mut made_progress = false;
+            let mut prev_rl: Option<u32> = None;
+            loop {
+                let next_rl = self
+                    .channels
+                    .iter()
+                    .flatten()
+                    .filter(|ch| {
+                        ch.retire_pending
+                            && ch.gpu == gpu
+                            && prev_rl.is_none_or(|prev| ch.runlist > prev)
+                    })
+                    .map(|ch| ch.runlist)
+                    .min();
+                let Some(rl) = next_rl else {
+                    break;
+                };
+                prev_rl = Some(rl);
+                let before = self
+                    .channels
+                    .iter()
+                    .flatten()
+                    .filter(|ch| ch.retire_pending && ch.gpu == gpu && ch.runlist == rl)
+                    .count();
+                self.reap_retired_channels_internal(engine, memory_os.as_deref_mut(), gpu, rl);
+                let after = self
+                    .channels
+                    .iter()
+                    .flatten()
+                    .filter(|ch| ch.retire_pending && ch.gpu == gpu && ch.runlist == rl)
+                    .count();
+                if after < before {
+                    made_progress = true;
+                }
+            }
+            if !made_progress {
                 break;
             }
         }
@@ -4373,10 +4407,16 @@ impl<A: RmAlloc> Table<A> {
             engine.instance_free(channel.gpu, channel.id, channel.instance);
             self.channels[index] = None;
         }
-        // kchangrpRemoveChannel: an empty group has no runlist.
+        // kchangrpRemoveChannel: an empty group has no runlist, unless a deferred-retirement
+        // channel still awaits confirmed preemption on this hardware TSG ID.
         if self.member_count(client, group_handle) == 0 {
-            if let Some(group) = self.group_mut(client, group_handle) {
-                group.runlist_assigned = false;
+            let group_meta = self.group(client, group_handle).map(|g| (g.gpu, g.id));
+            if let Some((gpu, group_id)) = group_meta {
+                if !self.has_deferred_preempt_group(gpu, group_id) {
+                    if let Some(group) = self.group_mut(client, group_handle) {
+                        group.runlist_assigned = false;
+                    }
+                }
             }
         }
     }

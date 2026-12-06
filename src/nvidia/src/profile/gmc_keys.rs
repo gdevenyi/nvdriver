@@ -211,6 +211,11 @@ pub struct SiKeys {
     pub cl_flags_bug_3751839_gen_speed_war: Field,
     pub cl_flags_bug_3562968_war_allow_pcie_atomics: Field,
     pub cl_flags_war_amd_5107271: Field,
+    pub default_timeout_us_vgpu: u64,
+    pub default_timeout_us_graphics_mode: u64,
+    pub default_timeout_us_compute_mode: u64,
+    pub feature_flags_tdisp_enabled: Field,
+    pub feature_flags_default_channel_interleaved_sched: Field,
 }
 
 /// `NVGMC_SC_*`.
@@ -296,6 +301,10 @@ pub struct ScKeys {
     pub project_sku: u64,
     pub project_sku_modifier: u64,
     pub cdp: u64,
+    pub engine_count: u64,
+    pub engine_id: u64,
+    pub engine_flags: u64,
+    pub engine_flags_is_host_driven: Field,
 }
 
 pub mod gmcapi {

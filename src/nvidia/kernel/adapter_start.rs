@@ -78,10 +78,10 @@ unsafe extern "C" {
     fn vm_verify_open_irq(pci: *mut core::ffi::c_void, mode: u32) -> i32;
 }
 
-struct ApiGuard;
+pub(crate) struct ApiGuard;
 
 impl ApiGuard {
-    unsafe fn acquire() -> Self {
+    pub(crate) unsafe fn acquire() -> Self {
         unsafe {
             nv_rs_rm_api_lock();
             Self

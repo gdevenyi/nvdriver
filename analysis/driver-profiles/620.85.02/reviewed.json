@@ -1,0 +1,26 @@
+{
+ "key:si:DEFAULT_TIMEOUT_US_COMPUTE_MODE": {
+  "evidence": "9c4f1bae8392f7c9",
+  "note": "d3742889: encode_system_info sends it as _kgspEncodeSystemInfo 620.85.02 does (kernel_gsp.c 6165-6168); values are the profile facts defaults.timeout_us_* from g_gpu_nvoc.h (third word of the SEQ32_3U)"
+ },
+ "key:si:DEFAULT_TIMEOUT_US_GRAPHICS_MODE": {
+  "evidence": "89859e696307597b",
+  "note": "d3742889: encode_system_info sends it as _kgspEncodeSystemInfo 620.85.02 does (kernel_gsp.c 6165-6168); values are the profile facts defaults.timeout_us_* from g_gpu_nvoc.h (second word of the SEQ32_3U)"
+ },
+ "key:si:DEFAULT_TIMEOUT_US_VGPU": {
+  "evidence": "94e12b1ae3e74914",
+  "note": "d3742889: encode_system_info sends it as _kgspEncodeSystemInfo 620.85.02 does (kernel_gsp.c 6165-6168); values are the profile facts defaults.timeout_us_* from g_gpu_nvoc.h"
+ },
+ "key:si:FEATURE_FLAGS_DEFAULT_CHANNEL_INTERLEAVED_SCHED": {
+  "evidence": "6dadae4da79eb564",
+  "note": "d3742889: set to !!RMCFG_FEATURE_PLATFORM_UNIX = 1 as kernel_gsp.c 6250 does on Unix"
+ },
+ "key:si:FEATURE_FLAGS_TDISP_ENABLED": {
+  "evidence": "44be6f7ae9fb1787",
+  "note": "d3742889: gpuIsTdispFeatureEnabled (gpu.c 6244) is the TdispMgr property, false without a TdispMgr; nvdriver has none, SystemInfo::tdisp_enabled stays false"
+ },
+ "vectors:sysinfo.rs": {
+  "evidence": "3fc6b6b1eebf844a",
+  "note": "d3742889: the only change is the DEFAULT_TIMEOUT_US SEQ32_3U after HOST_PAGE_SIZE; encode_system_info ported, and system_info_follows_reference_call_sequence now replays every profile's vectors/sysinfo.rs under that profile"
+ }
+}

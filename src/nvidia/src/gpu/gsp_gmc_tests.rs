@@ -82,11 +82,7 @@ fn gmcapi_matches_reference_trace() {
     let mut log: Vec<String> = Vec::new();
     for step in vectors::SCRIPT {
         match *step {
-            GmcStep::Event { command, size } => {
-                log.push(format!("event {command:#x} {size}"));
-                let r = event(&mut log, command, &data[..size]);
-                log.push(format!("-> {r}"));
-            }
+            GmcStep::Event { command, size } => replay_event(&mut log, &data, command, size),
             GmcStep::Request {
                 command,
                 sequence,
@@ -130,51 +126,138 @@ fn gmcapi_matches_reference_trace() {
                 sequence,
                 expected_func,
                 expected_sequence,
-            } => {
-                log.push(format!(
-                    "drain {nvdm_type:#x} {word:#x} {sequence} {expected_func:#x} {expected_sequence}"
-                ));
-                buf[..64].fill(0);
-                if nvdm_type == crate::gpu::gsp_rpc::NVDM_TYPE_RM_RPC {
-                    buf[12..16].copy_from_slice(&word.to_le_bytes());
-                    buf[24..28].copy_from_slice(&sequence.to_le_bytes());
-                } else {
-                    buf[0..4].copy_from_slice(&word.to_le_bytes());
-                    buf[4..8].copy_from_slice(&24u32.to_le_bytes());
-                    buf[8..16].copy_from_slice(&u64::from(sequence).to_le_bytes());
-                }
-                let r =
-                    match classify_status_record(nvdm_type, &buf, expected_func, expected_sequence)
-                    {
-                        StatusRecord::Awaited => {
-                            if nvdm_type == crate::gpu::gsp_rpc::NVDM_TYPE_GMCAPI
-                                && word & GMCAPI_HEADER_COMMAND_FLAGS_RESPONSE == 0
-                            {
-                                log.push(String::from("ASSERT")); // NV_ASSERT(command & ..._RESPONSE)
-                            }
-                            NV_WARN_MORE_PROCESSING_REQUIRED
-                        }
-                        StatusRecord::RpcEvent { function, sequence } => {
-                            log.push(format!("EV {function} {sequence}"));
-                            0
-                        }
-                        StatusRecord::GmcEvent { command, size } => {
-                            let payload = buf
-                                [GMCAPI_HEADER_BYTES..GMCAPI_HEADER_BYTES + size as usize]
-                                .to_vec();
-                            event(&mut log, command, &payload);
-                            0 // a failed event is only logged
-                        }
-                        StatusRecord::OversizedGmcEvent { .. } | StatusRecord::Ignored => 0,
-                    };
-                log.push(format!("-> {r}"));
-            }
+            } => replay_drain(
+                &mut log,
+                &mut buf,
+                nvdm_type,
+                word,
+                sequence,
+                expected_func,
+                expected_sequence,
+            ),
         }
     }
     assert_eq!(log.len(), vectors::TRACE.len(), "trace length");
     for (i, (got, want)) in log.iter().zip(vectors::TRACE.iter()).enumerate() {
         assert_eq!(got, want, "trace line {i}");
     }
+}
+
+/// One `GmcStep::Event` as the reference harness logs it.
+fn replay_event(log: &mut Vec<String>, data: &[u8], command: u32, size: usize) {
+    log.push(format!("event {command:#x} {size}"));
+    let r = event(log, command, &data[..size]);
+    log.push(format!("-> {r}"));
+}
+
+/// One `GmcStep::Drain` (`_kgspRpcDrainOneEvent` on a record of `nvdm_type`) as the reference harness logs it.
+fn replay_drain(
+    log: &mut Vec<String>,
+    buf: &mut [u8],
+    nvdm_type: u8,
+    word: u32,
+    sequence: u32,
+    expected_func: u32,
+    expected_sequence: u32,
+) {
+    log.push(format!(
+        "drain {nvdm_type:#x} {word:#x} {sequence} {expected_func:#x} {expected_sequence}"
+    ));
+    buf[..64].fill(0);
+    if nvdm_type == crate::gpu::gsp_rpc::NVDM_TYPE_RM_RPC {
+        buf[12..16].copy_from_slice(&word.to_le_bytes());
+        buf[24..28].copy_from_slice(&sequence.to_le_bytes());
+    } else {
+        buf[0..4].copy_from_slice(&word.to_le_bytes());
+        buf[4..8].copy_from_slice(&24u32.to_le_bytes());
+        buf[8..16].copy_from_slice(&u64::from(sequence).to_le_bytes());
+    }
+    let r = match classify_status_record(nvdm_type, buf, expected_func, expected_sequence) {
+        StatusRecord::Awaited => {
+            if nvdm_type == crate::gpu::gsp_rpc::NVDM_TYPE_GMCAPI
+                && word & GMCAPI_HEADER_COMMAND_FLAGS_RESPONSE == 0
+            {
+                log.push(String::from("ASSERT")); // NV_ASSERT(command & ..._RESPONSE)
+            }
+            NV_WARN_MORE_PROCESSING_REQUIRED
+        }
+        StatusRecord::RpcEvent { function, sequence } => {
+            log.push(format!("EV {function} {sequence}"));
+            0
+        }
+        StatusRecord::GmcEvent { command, size } => {
+            let payload = buf[GMCAPI_HEADER_BYTES..GMCAPI_HEADER_BYTES + size as usize].to_vec();
+            event(log, command, &payload);
+            0 // a failed event is only logged
+        }
+        StatusRecord::OversizedGmcEvent { .. } | StatusRecord::Ignored => 0,
+    };
+    log.push(format!("-> {r}"));
+}
+
+/// The event and drain steps of every profile's `vectors/gmcapi.rs`, replayed under that profile (its GMCAPI table
+/// and NVKV keys). The request steps are replayed for 615.71.09 only (`gmcapi_matches_reference_trace`): 620.85.02
+/// changed `gpuSendGmcRpc_KERNEL` (`GMCAPI_CONTEXT`, the large-RPC limit), an open item of its report until ported.
+#[test]
+fn gmcapi_events_and_drains_match_every_profile() {
+    macro_rules! gmcapi_vectors {
+        ($($m:ident),*) => {
+            $(mod $m {
+                use super::GmcStep;
+                include!(concat!("../profile/", stringify!($m), "/vectors/gmcapi.rs"));
+            })*
+            const GMCAPI_PROFILES: &[(&crate::profile::DriverProfile, &[GmcStep], &[&str])] =
+                &[$((&crate::profile::$m::PROFILE, $m::SCRIPT, $m::TRACE)),*];
+        };
+    }
+    crate::profile::with_profiles!(gmcapi_vectors);
+    let mut data = std::vec![0u8; 0x10000];
+    for (i, b) in data.iter_mut().enumerate() {
+        *b = (i as u32).wrapping_mul(13).wrapping_add(5) as u8;
+    }
+    let mut buf = std::vec![0u8; 0x10000];
+    for &(profile, script, trace) in GMCAPI_PROFILES {
+        crate::profile::set_thread_override(Some(Some(profile)));
+        // the trace split per step: each step's lines start with its own "event" / "request" / "drain" line
+        let mut segments: Vec<Vec<&str>> = Vec::new();
+        for &line in trace {
+            if line.starts_with("event ")
+                || line.starts_with("request ")
+                || line.starts_with("drain ")
+            {
+                segments.push(Vec::new());
+            }
+            segments
+                .last_mut()
+                .expect("trace starts with a step")
+                .push(line);
+        }
+        assert_eq!(segments.len(), script.len(), "{}: steps", profile.version);
+        for (i, (step, want)) in script.iter().zip(segments.iter()).enumerate() {
+            let mut log: Vec<String> = Vec::new();
+            match *step {
+                GmcStep::Event { command, size } => replay_event(&mut log, &data, command, size),
+                GmcStep::Drain {
+                    nvdm_type,
+                    word,
+                    sequence,
+                    expected_func,
+                    expected_sequence,
+                } => replay_drain(
+                    &mut log,
+                    &mut buf,
+                    nvdm_type,
+                    word,
+                    sequence,
+                    expected_func,
+                    expected_sequence,
+                ),
+                GmcStep::Request { .. } => continue,
+            }
+            assert_eq!(log, *want, "{}: step {i}", profile.version);
+        }
+    }
+    crate::profile::set_thread_override(None);
 }
 
 #[test]

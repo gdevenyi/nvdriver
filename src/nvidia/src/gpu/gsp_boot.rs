@@ -196,7 +196,7 @@ pub struct Tu102WprInputs {
     pub gsp_fw_heap_size: u64,
     pub sysmem_addr_of_crash_report: u64,
     pub size_of_crash_report: u32,
-    pub vgpu_host: bool,
+    pub vf_partition_count: u8,
     pub boost_clocks: bool,
 }
 
@@ -269,7 +269,7 @@ pub fn init_wpr_meta_tu102(inp: &Tu102WprInputs) -> Option<GspFwWprMeta> {
     m.size_of_signature = inp.size_of_signature;
     m.sysmem_addr_of_crash_report = inp.sysmem_addr_of_crash_report;
     m.size_of_crash_report = inp.size_of_crash_report;
-    m.gsp_fw_heap_vf_partition_count = if inp.vgpu_host { 0x20 } else { 0 };
+    m.gsp_fw_heap_vf_partition_count = inp.vf_partition_count;
     if inp.boost_clocks {
         m.flags |= GSP_FW_WPR_META_FLAG_BOOST_CLOCKS;
     }
@@ -1099,7 +1099,7 @@ mod tests {
             gsp_fw_heap_size: 0x800_0000, // 128 MiB
             sysmem_addr_of_crash_report: 0x4_0000_0000,
             size_of_crash_report: 0x4000,
-            vgpu_host: false,
+            vf_partition_count: 0,
             boost_clocks: true,
         };
         let m = init_wpr_meta_tu102(&inp).expect("layout");

@@ -1949,6 +1949,8 @@ u32 nv_rs_rmapi_os_kernel_map_video(u32 gpu_id, u64 offset, u64 length, u64 *add
 u32 nv_rs_rmapi_os_kernel_video_phys(u32 gpu_id, u64 offset, u64 length, u64 *phys_out);
 u32 nv_rs_rmapi_os_kernel_read_u64(u64 token, u64 offset, u64 *val_out);
 void nv_rs_rmapi_os_kernel_unmap_io(u64 address);
+void nv_rs_rmapi_os_kernel_unmap_video(u64 address);
+void *nv_rs_rmapi_os_kernel_address(u64 token);
 u32 nv_rs_rmapi_os_kernel_write(u64 token, u64 offset, const u8 *bytes, size_t length);
 u32 nv_rs_rmapi_os_page_phys(u64 token, u64 page_index, u64 *phys);
 u32 nv_rs_rmapi_os_page_dma(u32 gpu_id, u64 token, u64 page_index, u64 *dma_out);
@@ -3270,9 +3272,7 @@ u32 nv_rs_rmapi_os_kernel_map(u64 token, u64 size)
     return rc;
 }
 
-#ifdef NV_RS_PCI_TEST_EDU
-/* EDU guest test only (tests/vm/edu_adapter_test.c): the kernel mapping of an allocation, NULL before one is made,
- * so the test can read the cache mode of its page-table entries. */
+/* The kernel mapping of an allocation, NULL before one is made (nv_alloc_kernel_mapping). */
 void *nv_rs_rmapi_os_kernel_address(u64 token);
 void *nv_rs_rmapi_os_kernel_address(u64 token)
 {
@@ -3287,6 +3287,7 @@ void *nv_rs_rmapi_os_kernel_address(u64 token)
     return kernel;
 }
 
+#ifdef NV_RS_PCI_TEST_EDU
 /* EDU guest test only: how many entries the list of allocations the pinned record `token` holds has (`sources`,
  * nv_rs_rmapi_pin_scan), and in `*of_source` how many of them are the allocation `source`. U64_MAX for a token that
  * is no pinned record. */
@@ -3883,6 +3884,12 @@ u32 nv_rs_rmapi_os_map_video(u32 gpu_id, u64 offset, u64 length, s32 descriptor,
     return status;
 }
 
+void nv_rs_rmapi_os_kernel_unmap_video(u64 address)
+{
+    if (address)
+        iounmap((void *)(unsigned long)address);
+}
+
 /* Attaches a scatter-gather BAR1 video-memory IO mapping context (multi-segment
  * NONCONTIGUOUS/ALLOW_NONCONTIGUOUS 0x40 video memory) so mmap() maps all physical BAR1
  * segments contiguously into a single user VMA via per-segment remap_pfn_range(). */
@@ -4185,17 +4192,46 @@ out_put:
     return rc;
 }
 
+static struct pci_dev *nv_rs_rmapi_gpu_pci_get_bar1_identity(u32 gpu_id,
+                                                             bool *dedicated_userd_out)
+{
+    unsigned long flags;
+    struct pci_dev *pdev = NULL;
+    bool dedicated = false;
+    int i;
+
+    spin_lock_irqsave(&nv_rs_rmapi_gpu_dev_lock, flags);
+    for (i = 0; i < NV_RS_RMAPI_MAX_GPUS; i++) {
+        if (nv_rs_rmapi_gpu_nodes[i].live &&
+            nv_rs_rmapi_gpu_nodes[i].gpu_id == gpu_id &&
+            nv_rs_rmapi_gpu_nodes[i].pdev) {
+            dedicated = nv_rs_rmapi_gpu_nodes[i].pascal_userd_gpu &&
+                        (nv_rs_rmapi_gpu_nodes[i].userd_runtime_live || nv_rs_runtime_engines());
+            if (!dedicated)
+                pdev = pci_dev_get(nv_rs_rmapi_gpu_nodes[i].pdev);
+            break;
+        }
+    }
+    spin_unlock_irqrestore(&nv_rs_rmapi_gpu_dev_lock, flags);
+    if (dedicated_userd_out)
+        *dedicated_userd_out = dedicated;
+    return pdev;
+}
+
 /* Kernel-mode NvRmMapMemory (NVOS33) for BAR1 video memory (ioremap_wc). */
 u32 nv_rs_rmapi_os_kernel_map_video(u32 gpu_id, u64 offset, u64 length, u64 *address)
 {
     struct pci_dev *pdev;
     resource_size_t bar1_start, bar1_len;
     void __iomem *va;
+    bool dedicated_userd = false;
     u32 rc = 0;
 
     if (!address || !length)
         return NV_RS_STATUS_INVALID_ARGUMENT;
-    pdev = nv_rs_rmapi_gpu_pci_get(gpu_id);
+    pdev = nv_rs_rmapi_gpu_pci_get_bar1_identity(gpu_id, &dedicated_userd);
+    if (dedicated_userd)
+        return NV_RS_STATUS_NOT_SUPPORTED;
     if (!pdev)
         return NV_RS_STATUS_OBJECT_NOT_FOUND;
     bar1_start = pci_resource_start(pdev, 1);
@@ -4219,11 +4255,14 @@ u32 nv_rs_rmapi_os_kernel_video_phys(u32 gpu_id, u64 offset, u64 length, u64 *ph
 {
     struct pci_dev *pdev;
     resource_size_t bar1_start, bar1_len;
+    bool dedicated_userd = false;
     u32 rc = 0;
 
     if (!phys_out || !length)
         return NV_RS_STATUS_INVALID_ARGUMENT;
-    pdev = nv_rs_rmapi_gpu_pci_get(gpu_id);
+    pdev = nv_rs_rmapi_gpu_pci_get_bar1_identity(gpu_id, &dedicated_userd);
+    if (dedicated_userd)
+        return NV_RS_STATUS_NOT_SUPPORTED;
     if (!pdev)
         return NV_RS_STATUS_OBJECT_NOT_FOUND;
     bar1_start = pci_resource_start(pdev, 1);

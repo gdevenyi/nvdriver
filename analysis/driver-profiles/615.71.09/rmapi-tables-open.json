@@ -1,5 +1,5 @@
 {
-"object": "/tmp/claude-0/-home-user-nvdriver/01692d52-65c4-5057-976c-eb9e32f2d677/scratchpad/nv615/pkg/kernel-open/nvidia/nv-kernel.o_binary",
+"object": "nv-kernel.o_binary",
 "sha256": "cf9b219820207251c18b166f26f14d0ad41a25e4e337954905a114dbd0986a21",
 "class_def_name_field": true,
 "resource_list": {

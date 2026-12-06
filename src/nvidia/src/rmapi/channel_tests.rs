@@ -57,6 +57,8 @@ pub(super) struct RecordingEngine {
     pub buffers: Vec<ContextBuffer>,
     /// The call with this name fails with the status.
     pub fail: Option<(&'static str, NvStatus)>,
+    /// Optional per-group failure for `preempt_group(group == target)`.
+    pub fail_preempt_group: Option<(u32, NvStatus)>,
     pub scrub_rebuild_runlist: Option<u32>,
     pub runlist_prefix: usize,
     pub timeslice: Option<(u8, u8)>,
@@ -87,6 +89,7 @@ impl Default for RecordingEngine {
             words: BTreeMap::new(),
             buffers: Vec::new(),
             fail: None,
+            fail_preempt_group: None,
             scrub_rebuild_runlist: None,
             runlist_prefix: 0,
             timeslice: None,
@@ -333,6 +336,11 @@ impl Engine for RecordingEngine {
             "preempt group={group:x} wait={} timeout={timeout_us:x?}",
             u8::from(wait)
         ));
+        if let Some((target, status)) = self.fail_preempt_group {
+            if group == target {
+                return status;
+            }
+        }
         self.result("preempt")
     }
     fn video_object_alloc(
@@ -6182,14 +6190,7 @@ fn shared_runlist5_video_object_passes_group_id_and_ce_does_not() {
             .0,
         0
     );
-    assert_eq!(
-        world
-            .alloc(CE_CH, 0x5c00_0085, channel::CLASS_COPY, &copy_params(0, 2))
-            .0,
-        0
-    );
     let video_prefix = format!("video-alloc group={video_group_id:x} ");
-    let ce_prefix = format!("video-alloc group={ce_group_id:x} ");
     assert!(
         world
             .engine
@@ -6199,9 +6200,252 @@ fn shared_runlist5_video_object_passes_group_id_and_ce_does_not() {
         "expected video-alloc with video group id on runlist 5, got: {:?}",
         world.engine.log
     );
+    world.engine.take();
+    assert_eq!(
+        world
+            .alloc(CE_CH, 0x5c00_0085, channel::CLASS_COPY, &copy_params(0, 2))
+            .0,
+        0
+    );
     assert!(
-        !world.engine.log.iter().any(|e| e.starts_with(&ce_prefix)),
-        "CE TSG on shared runlist 5 must not emit video-alloc: {:?}",
+        !world
+            .engine
+            .log
+            .iter()
+            .any(|e| e.starts_with("video-alloc ")),
+        "CE TSG on shared runlist 5 must not emit video-alloc for any group: {:?}",
+        world.engine.log
+    );
+}
+
+/// Outside-diff #3: When a retired channel on runlist 0 still fails TSG preemption,
+/// GPU-wide `recover_retired_channels` must continue to visit and reap retired channels
+/// on other runlists (e.g. runlist 5) instead of aborting the pass early.
+#[test]
+fn recover_retired_channels_continues_past_failed_runlist_to_other_runlists() {
+    let mut world = World::new();
+    world.engine.ce2_runlist = Some(5);
+    const TSG_RL0: u32 = 0x5c00_0090;
+    const TSG_RL5: u32 = 0x5c00_0091;
+    const CH_RL0: u32 = 0x5c00_0092;
+    const CH_RL5: u32 = 0x5c00_0093;
+
+    // Group + channel on runlist 0 (GR/compute).
+    world.compute_group(TSG_RL0, SHARE);
+    let ch0_params = ChannelParams::workload(0, NOTIFIER, SHARE);
+    assert_eq!(
+        world
+            .alloc(TSG_RL0, CH_RL0, channel::CLASS_CHANNEL, &ch0_params.bytes())
+            .0,
+        0
+    );
+    assert_eq!(
+        world
+            .alloc(CH_RL0, 0x5c00_0094, channel::CLASS_COMPUTE, &[0; 16])
+            .0,
+        0
+    );
+    let client = world.client;
+    assert!(world
+        .node
+        .classes
+        .channels
+        .set_context_bound(client, CH_RL0, true));
+    assert_eq!(
+        world.control(TSG_RL0, channel::CMD_SCHEDULE, &[1, 0, 0]).0,
+        0
+    );
+
+    // Group + channel on runlist 5 (CE2).
+    assert_eq!(
+        world
+            .alloc(
+                DEVICE,
+                TSG_RL5,
+                channel::CLASS_GROUP,
+                &group_params(0, SPACE, channel::ENGINE_COPY0 + 2),
+            )
+            .0,
+        0
+    );
+    let ch5_params = ChannelParams::workload(0, NOTIFIER, 0);
+    assert_eq!(
+        world
+            .alloc(TSG_RL5, CH_RL5, channel::CLASS_CHANNEL, &ch5_params.bytes())
+            .0,
+        0
+    );
+    assert_eq!(
+        world
+            .alloc(CH_RL5, 0x5c00_0095, channel::CLASS_COPY, &copy_params(0, 2))
+            .0,
+        0
+    );
+    assert_eq!(
+        world.control(TSG_RL5, channel::CMD_SCHEDULE, &[1, 0, 0]).0,
+        0
+    );
+
+    let grp0_id = world
+        .node
+        .classes
+        .channels
+        .group(client, TSG_RL0)
+        .unwrap()
+        .id;
+    let ch0_hw_id = world
+        .node
+        .classes
+        .channels
+        .channel(client, CH_RL0)
+        .unwrap()
+        .id;
+    let ch5_hw_id = world
+        .node
+        .classes
+        .channels
+        .channel(client, CH_RL5)
+        .unwrap()
+        .id;
+
+    // Both channels fail preemption on teardown and become `retire_pending`.
+    world.engine.fail = Some(("preempt", NvStatus(0x65)));
+    assert_eq!(world.free(CH_RL0), 0);
+    assert_eq!(world.free(CH_RL5), 0);
+
+    // Now runlist 0's group STILL fails preemption, while runlist 5's group succeeds.
+    world.engine.fail = None;
+    world.engine.fail_preempt_group = Some((grp0_id, NvStatus(0x65)));
+    world.engine.take();
+    world
+        .node
+        .classes
+        .channels
+        .recover_retired_channels(&mut world.engine, GPU);
+
+    let unbind_rl0 = format!("unbind ch={ch0_hw_id:x}");
+    let unbind_rl5 = format!("unbind ch={ch5_hw_id:x}");
+    assert!(
+        world.engine.log.iter().any(|e| e == &unbind_rl5),
+        "runlist 5 retired channel must be finalized even when runlist 0 still fails preempt: {:?}",
+        world.engine.log
+    );
+    assert!(
+        !world.engine.log.iter().any(|e| e == &unbind_rl0),
+        "runlist 0 retired channel must stay reserved while its preempt fails: {:?}",
+        world.engine.log
+    );
+
+    // Once runlist 0 recovers, the next pass finalizes it too.
+    world.engine.fail_preempt_group = None;
+    world.engine.take();
+    world
+        .node
+        .classes
+        .channels
+        .recover_retired_channels(&mut world.engine, GPU);
+    assert!(
+        world.engine.log.iter().any(|e| e == &unbind_rl0),
+        "runlist 0 retired channel must finalize once its preempt succeeds: {:?}",
+        world.engine.log
+    );
+}
+
+/// Inline #13: A TSG whose last CE channel failed `preempt_group` must retain its runlist
+/// lock and refuse video reclassification (`CLASS_NVDEC`/`CLASS_NVENC`) until hardware
+/// preemption confirms the original CE channel stopped.
+#[test]
+fn tsg_with_pending_ce_preempt_rejects_video_reclassification() {
+    let mut world = World::new();
+    world.engine.ce2_runlist = Some(5);
+    world.engine.nvdec0_runlist = Some(5);
+    const TSG_H: u32 = 0x5c00_00a0;
+    const CH_CE: u32 = 0x5c00_00a1;
+    const CH_VID: u32 = 0x5c00_00a2;
+
+    assert_eq!(
+        world
+            .alloc(
+                DEVICE,
+                TSG_H,
+                channel::CLASS_GROUP,
+                &group_params(0, SPACE, channel::ENGINE_COPY0 + 2),
+            )
+            .0,
+        0
+    );
+    let ch_params = ChannelParams::workload(0, NOTIFIER, 0);
+    assert_eq!(
+        world
+            .alloc(TSG_H, CH_CE, channel::CLASS_CHANNEL, &ch_params.bytes())
+            .0,
+        0
+    );
+    assert_eq!(
+        world
+            .alloc(CH_CE, 0x5c00_00a3, channel::CLASS_COPY, &copy_params(0, 2))
+            .0,
+        0
+    );
+    assert_eq!(world.control(TSG_H, channel::CMD_SCHEDULE, &[1, 0, 0]).0, 0);
+
+    // CE channel teardown fails TSG preempt and remains retired/pending on `TSG_H`'s HW group ID.
+    world.engine.fail = Some(("preempt", NvStatus(0x65)));
+    assert_eq!(world.free(CH_CE), 0);
+
+    let client = world.client;
+    assert!(
+        world
+            .node
+            .classes
+            .channels
+            .group(client, TSG_H)
+            .unwrap()
+            .runlist_assigned,
+        "group must retain runlist_assigned while a retired CE channel still awaits preemption"
+    );
+
+    // Joining a new channel to the same TSG and attempting NVDEC allocation must be rejected
+    // with `IN_USE` without invoking `video_object_alloc`.
+    assert_eq!(
+        world
+            .alloc(TSG_H, CH_VID, channel::CLASS_CHANNEL, &ch_params.bytes())
+            .0,
+        0
+    );
+    world.engine.take();
+    assert_eq!(
+        world
+            .alloc(CH_VID, 0x5c00_00a4, channel::CLASS_NVDEC, &[0; 12])
+            .0,
+        status::IN_USE.0
+    );
+    assert!(
+        !world
+            .engine
+            .log
+            .iter()
+            .any(|e| e.starts_with("video-alloc ")),
+        "must not invoke video_object_alloc while CE preemption is still pending: {:?}",
+        world.engine.log
+    );
+
+    // Once preemption recovers, the retired CE channel finalizes cleanly.
+    world.engine.fail = None;
+    world.engine.take();
+    world
+        .node
+        .classes
+        .channels
+        .recover_retired_channels(&mut world.engine, GPU);
+    assert!(
+        world.engine.log.iter().any(|e| e.starts_with("unbind "))
+            && world
+                .engine
+                .log
+                .iter()
+                .any(|e| e.starts_with("instance-free ")),
+        "retired CE channel must finalize once real preemption confirms: {:?}",
         world.engine.log
     );
 }

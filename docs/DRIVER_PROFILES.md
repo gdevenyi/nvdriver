@@ -60,7 +60,9 @@ the firmware names and the RM API all follow it.
 
 ## Adding a release
 
-On a machine that has the release's `.run` and network access to GitHub:
+On a machine that has the release's `.run` and network access to GitHub, with `gcc`, `gdb` (UVM struct layouts),
+`rustfmt` and, unless the tables are given with `--rmapi-tables`, the Python module `pyelftools` installed (`add`
+checks them first and names what is missing):
 
 ```sh
 git clone --branch <release> https://github.com/NVIDIA/open-gpu-kernel-modules /path/to/ogkm-<release>
@@ -73,6 +75,11 @@ python3 tools/driver_profile.py add --ogkm /path/to/ogkm-<release> --run NVIDIA-
 calling user: use only a `.run` downloaded from NVIDIA. `--run` therefore needs `--run-sha256`: `add` copies the
 file, hashes the copy, refuses it before execution when the digest differs, runs only the copy it hashed, and
 records the digest in `sources.json`. (`--nv-kernel` and `--rmapi-tables` run nothing from the release.)
+With none of the three, `add` re-extracts a release that is already there from its tree on the RM API tables it
+published, and keeps the `.run` and firmware records of `sources.json` when they name the same RM object (use this
+after nvdriver's code changed what it cites or uses, e.g. to refresh `references.json`). Both are reused only when
+they are those of a completed `add` (the digests its `facts.json` generation record gives them); after an
+interrupted one the inputs are needed again.
 `add` extracts every fact, runs the oracle tools into the profile's `vectors/`, renders the Rust (where the
 checkout has `src/nvidia/src/profile.rs`; otherwise it says that this step was left out), and writes the report
 `reports/driver-profiles/<release>.md` against the previous profile. A re-`add` whose publication fails part way
@@ -116,6 +123,11 @@ adding its id to `analysis/driver-profiles/<release>/reviewed.json`
 `python3 tools/driver_profile.py generate`. The digest covers the data the item was raised on: when a re-extraction
 or another base changes that data, the decision no longer closes the item and it is open again. Until then the profile's `open_items` is non-zero and the
 driver warns when it is selected.
+
+A report compares a release with its base only. What is still open in the base's report (and, in turn, its base's)
+is open in the release as well: `open_items` adds those items, each id once, and they are closed in the
+`reviewed.json` of the release whose report raised them (for 621.73.03's inherited items, 620.85.02's), not in the
+release's own. 621.73.03 against 620.85.02 lists no item of its own, but carries the 24 still open in 620.85.02.
 
 Then: `python3 tools/driver_profile.py generate --check` (also run by `make check`; it reports a profile whose
 Rust files do not match its data and report, e.g. after a `report` or `add` that stopped before `generate` ended),

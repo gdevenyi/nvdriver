@@ -100,6 +100,44 @@ pub(crate) unsafe fn register_live_gv100(
     }
 }
 
+/// Registers a live Maxwell (`GM107`–`GM206`) or Pascal (`GP100`–`GP108`) GPU UUID in the
+/// RM↔UVM interface table with its exact architecture family, arch/impl IDs, and UVM classes
+/// (`0xa16f`/`0xb06f`/`0xc06f` instead of GV100's `0xc36f`).
+///
+/// # Safety
+/// Must be called while `nv_rs_rm_api_lock` is already held (see `register_live_gv100`).
+#[inline(never)]
+#[allow(dead_code)]
+pub(crate) unsafe fn register_live_legacy(
+    gpu_id: u32,
+    uuid: [u8; 16],
+    pci_device_id: u32,
+    fb_size_bytes: u64,
+    profile: &'static nv_rs_core::gpu::legacy_hal::chip::ChipProfile,
+) {
+    unsafe {
+        let family = match profile.arch {
+            0x11 => nv_rs_core::gpu::chip_arch::ArchFamily::Maxwell1,
+            0x12 => nv_rs_core::gpu::chip_arch::ArchFamily::Maxwell2,
+            _ => nv_rs_core::gpu::chip_arch::ArchFamily::Pascal,
+        };
+        let mut desc = UvmGpuDescriptor::tesla_v100(uuid, pci_device_id, fb_size_bytes);
+        desc.family = family;
+        desc.gpu_arch = u32::from(profile.arch) << 4;
+        desc.gpu_implementation = u32::from(profile.impl_id);
+        desc.ecc_enabled = false;
+        desc.gpu_id = gpu_id;
+        desc.live_probe = true;
+        if let Some(limit) = dma_addressable_limit_for_bits(nv_rs_rmapi_gpu_dma_bits(gpu_id)) {
+            desc.dma_addressable_limit = limit;
+        }
+        let pma_base = (desc.fb_size_bytes / 2) & !0x1f_ffff;
+        let iface = iface_mut();
+        let _ = iface.add_probed_gpu(desc);
+        iface.set_gpu_pma_base(&uuid, pma_base);
+    }
+}
+
 /// Highest bus address a GPU with a `bits`-wide DMA mask reaches, or `None` for a
 /// width outside the DMA API's 32..=64 range (the descriptor keeps its default).
 ///
@@ -895,6 +933,11 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_set_page_directory(
         }
         let prev_hw = iface.vas_hw_info(va_space);
         let user_vas = iface.vas_user_handles(va_space);
+        if let Some((gpu_id, _bar0, old_pde3, _pde0)) = prev_hw {
+            if iface.vas_has_teardown_failed_channel(va_space, gpu_id, old_pde3) {
+                return NvStatus(0x65).0;
+            }
+        }
         if user_vas.is_none() {
             if let Some((gpu_id, _bar0, old_pde3, _pde0)) = prev_hw {
                 if gpu_id != 0 && old_pde3 != 0 && phys_address != 0 {
@@ -942,7 +985,7 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_set_page_directory(
                     #[cfg(not(nv_rs_edu_guest))]
                     if let Some((gpu_id, _, _, _)) = prev_hw {
                         if gpu_id != 0 {
-                            crate::rmapi_node::flush_gpu_tlb(gpu_id, phys_address);
+                            let _ = crate::rmapi_node::flush_gpu_tlb(gpu_id, phys_address);
                         }
                     }
                 } else if let Some((gpu_id, _bar0, old_pde3, _pde0)) = prev_hw {

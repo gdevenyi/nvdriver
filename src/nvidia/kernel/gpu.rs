@@ -275,17 +275,19 @@ impl PmState {
     }
 
     /// Mirrors 580.178.04 `rm_transition_dynamic_power(enter=true)` (`0x6ee4ee0`)
-    /// and `_nv000768rm`: returns `-EAGAIN` (`-11`) when active leases hold the GPU.
+    /// and `_nv000768rm`: returns `-EAGAIN` (`-11`) when active leases hold the GPU or
+    /// when a prior engine teardown failed and still awaits confirmed quiescence.
     pub fn runtime_suspend(
         &self,
         active_refs: u32,
         runtime_was_active: bool,
+        teardown_pending: bool,
     ) -> Result<RuntimeSuspendDecision, i32> {
         let cur = self.flags.load(Ordering::Acquire);
         if cur & (PM_FLAG_SUSPENDED | PM_FLAG_RUNTIME_SUSPENDED) != 0 {
             return Ok(RuntimeSuspendDecision::Noop);
         }
-        if active_refs > 1 {
+        if active_refs > 1 || teardown_pending {
             return Err(-11);
         }
         let mut next = cur | PM_FLAG_RUNTIME_SUSPENDED;
@@ -1532,9 +1534,21 @@ pub unsafe extern "C" fn nv_rs_gpu_pm_runtime_suspend(
             return -19;
         }
         let refs = state & REFERENCES;
+        let teardown_pending = {
+            #[cfg(all(target_os = "none", not(nv_rs_edu_guest)))]
+            {
+                (*storage)
+                    .pci_identity
+                    .is_some_and(|id| crate::rmapi_node::gpu_has_pending_teardown(id.gpu_id()))
+            }
+            #[cfg(not(all(target_os = "none", not(nv_rs_edu_guest))))]
+            {
+                false
+            }
+        };
         let pm = &*ptr::addr_of!((*storage).pm);
         let _ = pm.evaluate_rtd3_policy(0, refs);
-        match pm.runtime_suspend(refs, runtime_was_active) {
+        match pm.runtime_suspend(refs, runtime_was_active, teardown_pending) {
             Ok(RuntimeSuspendDecision::Noop) => 0,
             Ok(RuntimeSuspendDecision::Perform) => 1,
             Err(errno) => errno,
@@ -1672,17 +1686,21 @@ mod pm_tests {
     fn rtd3_runtime_suspend_busy_eagain_and_resume() {
         let pm = PmState::new();
         // Active lease (refs > 1) returns -EAGAIN (-11), matching rm_transition_dynamic_power bTryAgain.
-        assert_eq!(pm.runtime_suspend(2, true), Err(-11));
+        assert_eq!(pm.runtime_suspend(2, true, false), Err(-11));
         assert!(!pm.is_runtime_suspended());
 
-        // Idle (refs == 1) enters runtime suspend.
+        // Pending engine teardown also blocks runtime suspend with -EAGAIN (-11) even when idle.
+        assert_eq!(pm.runtime_suspend(1, false, true), Err(-11));
+        assert!(!pm.is_runtime_suspended());
+
+        // Idle (refs == 1) with no pending teardown enters runtime suspend.
         assert_eq!(
-            pm.runtime_suspend(1, true),
+            pm.runtime_suspend(1, true, false),
             Ok(RuntimeSuspendDecision::Perform)
         );
         assert!(pm.is_runtime_suspended());
         assert_eq!(
-            pm.runtime_suspend(1, true),
+            pm.runtime_suspend(1, true, false),
             Ok(RuntimeSuspendDecision::Noop)
         );
 
@@ -1702,7 +1720,7 @@ mod pm_tests {
     fn system_suspend_overrides_rtd3_runtime_suspend() {
         let pm = PmState::new();
         assert_eq!(
-            pm.runtime_suspend(1, true),
+            pm.runtime_suspend(1, true, false),
             Ok(RuntimeSuspendDecision::Perform)
         );
         // Entering S3 while runtime-suspended preserves saved runtime_engines flag.
@@ -1712,7 +1730,7 @@ mod pm_tests {
         );
         // While system-suspended, runtime PM is a no-op (matches rm_transition_dynamic_power flag check).
         assert_eq!(
-            pm.runtime_suspend(1, false),
+            pm.runtime_suspend(1, false, false),
             Ok(RuntimeSuspendDecision::Noop)
         );
         assert_eq!(pm.runtime_resume(), RuntimeResumeDecision::Noop);
@@ -1748,7 +1766,7 @@ mod pm_tests {
 
         // Same for RTD3 when dGPU runtime was never started.
         assert_eq!(
-            pm.runtime_suspend(1, false),
+            pm.runtime_suspend(1, false, false),
             Ok(RuntimeSuspendDecision::Perform)
         );
         assert_eq!(

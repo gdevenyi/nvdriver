@@ -33,6 +33,10 @@ use nv_rs_abi::NvStatus;
 
 pub const CLASS_VIDEO: u32 = 0x40;
 pub const CLASS_LOCAL_PRIVILEGED: u32 = 0x3f;
+/// The only BAR0 window a non-admin `NV01_MEMORY_LOCAL_PRIVILEGED` client may map:
+/// the 64 KiB register-compatibility area the stock GL driver reads during
+/// `eglCreateContext`. The object itself still reports the full BAR0 limit.
+pub const LOCAL_PRIVILEGED_COMPAT_BYTES: u64 = 0x1_0000;
 pub const CLASS_SYSTEM: u32 = 0x3e;
 pub const CLASS_VIRTUAL: u32 = 0x50a0;
 pub const CLASS_OS_DESCRIPTOR: u32 = 0x71;
@@ -1583,6 +1587,65 @@ pub struct System {
     pub refused: Option<NvStatus>,
 }
 
+/// The attribute words a memory-class constructor derives from the request flags
+/// (`_nv015907rm` calls `_nv000741rm` with the `NV_MEMORY_ALLOCATION_PARAMS` of the
+/// request): LOCATION from the class (`NV01_MEMORY_SYSTEM` is system, everything else is
+/// framebuffer), physicality from LOCATION_HINT (flags 4:7; 0 means contiguous; REA
+/// of `_nv000741rm` in the stock 580.196.07 object reads `shr 4; and 0xf`), and
+/// coherency from CACHE_TYPE (flags 12:15). `attr` (+0x18) and `attr2` (+0x1c) are
+/// replaced, and the request flags (+0x08) are rewritten as the constructor does.
+///
+/// User clients reach this through `NV_ESC_RM_ALLOC_MEMORY`, whose handler already builds
+/// the attribute words; a memory class allocated through `NV_ESC_RM_ALLOC` carries the
+/// block untouched, so the constructor rule has to run before the class sees it.
+pub fn derive_attrs(block: &mut [u8], class: u32, flags: u32) -> Result<(), NvStatus> {
+    let location = if class == CLASS_SYSTEM { 1u32 << 25 } else { 0 };
+    let physicality = if (flags >> 4) & 0xf == 0 {
+        2u32 << 27
+    } else {
+        1u32 << 27
+    };
+    let coherency = match (flags >> 12) & 0xf {
+        0 => 0u32,
+        1 => 1u32 << 29,
+        2 => 2u32 << 29,
+        3 => 3u32 << 29,
+        4 => 4u32 << 29,
+        5 => 5u32 << 29,
+        _ => return Err(status::INVALID_FLAGS),
+    };
+    put(block, 24, location | physicality | coherency);
+    let mut attr2 = if (flags & 0x4_0000) == 0 { 8u32 } else { 4u32 };
+    if (flags & 0x10_0000) != 0 {
+        attr2 |= 0x1_0000;
+    }
+    if (flags & 0x20_0000) != 0 {
+        attr2 |= 0x40_0000;
+    }
+    if (flags & 0x40_0000) != 0 {
+        attr2 |= 0x80_0000;
+    }
+    if (flags & 0x800_0000) != 0 {
+        attr2 |= 0x8000_0000;
+    }
+    match (flags >> 25) & 3 {
+        1 => attr2 |= 0x200_0000,
+        2 => attr2 |= 0x400_0000,
+        _ => {}
+    }
+    put(block, 28, attr2);
+    put(
+        block,
+        8,
+        if (flags & 0x8_0000) != 0 {
+            0x200_0000
+        } else {
+            0
+        },
+    );
+    Ok(())
+}
+
 /// `sysmemConstruct` up to the page allocation. On success the block holds the reply.
 pub fn system(block: &mut [u8]) -> Result<System, NvStatus> {
     system_for_arch(block, false)
@@ -1988,6 +2051,11 @@ pub trait OsMemory {
     fn release_shared_pages(&mut self, _pages: OsToken) {}
     /// `nv_alloc_kernel_mapping` of `size` bytes from the start of the allocation.
     fn kernel_map(&mut self, gpu: u32, pages: OsToken, size: u64) -> Result<(), NvStatus>;
+    /// The address of the kernel mapping [`Self::kernel_map`] made. A provider that does
+    /// not track one answers NOT_SUPPORTED (the default).
+    fn kernel_address(&mut self, _pages: OsToken) -> Result<u64, NvStatus> {
+        Err(status::NOT_SUPPORTED)
+    }
     /// `nv_free_kernel_mapping`.
     fn kernel_unmap(&mut self, gpu: u32, pages: OsToken);
     /// `nv_alloc_user_mapping`: the address `NV_ESC_RM_MAP_MEMORY` returns (in the open
@@ -2073,6 +2141,15 @@ pub trait OsMemory {
     }
     fn unmap_pascal_userd(&mut self, _cookie: u64) {}
     fn unmap_video(&mut self, gpu: u32, address: u64);
+    /// Hardware: a *kernel* CPU mapping of video memory through BAR1, for a kernel client
+    /// with no device-node file (`nvidia-modeset`). The address is a kernel virtual
+    /// address, unlike [`Self::map_video`], which returns the BAR1 physical address for a
+    /// user `mmap`. A provider without one answers NOT_SUPPORTED (the default).
+    fn kernel_map_video(&mut self, _gpu: u32, _offset: u64, _length: u64) -> Result<u64, NvStatus> {
+        Err(status::NOT_SUPPORTED)
+    }
+    /// Hardware: the end of a kernel BAR1 mapping made by [`Self::kernel_map_video`].
+    fn kernel_unmap_video(&mut self, _gpu: u32, _address: u64) {}
     /// Hardware: a CPU mapping of a BAR0 register window (`0xc361` usermode doorbell or
     /// `0x90e6` PMC page); returns the physical address (`BAR0 + offset`) and attaches an
     /// IO mapping context to `descriptor` (the device-node file).
@@ -2142,10 +2219,6 @@ pub trait OsMemory {
         _offset: u64,
         _length: u64,
     ) -> Result<u64, NvStatus> {
-        Err(status::NOT_SUPPORTED)
-    }
-    /// Kernel-mode `NvRmMapMemory` (`NVOS33`) for BAR1 video memory: `ioremap_wc` and return kernel VA.
-    fn kernel_map_video(&mut self, _gpu: u32, _offset: u64, _length: u64) -> Result<u64, NvStatus> {
         Err(status::NOT_SUPPORTED)
     }
     /// Kernel-mode `NvRmMapMemory` (`NVOS33`, `flags & 0x4000` `MEM_SPACE_USER`): return raw BAR1 CPU physical address.
@@ -2259,6 +2332,9 @@ pub enum Backing {
         write_only: bool,
         /// The client asked for the doorbell in BAR1 (`NV_HOPPER_USERMODE_A_PARAMS.bBar1Mapping`).
         bar1: bool,
+        /// `NV01_MEMORY_LOCAL_PRIVILEGED` (`0x3f`): non-admin clients may only map
+        /// the 64 KiB register-compatibility window.
+        compat_window: bool,
     },
     /// Pages of the operating system.
     System {
@@ -2328,8 +2404,47 @@ pub struct Mapping {
     /// True for kernel `NVOS33_FLAGS_MEM_SPACE_USER` (`0x4000`) mappings that returned a raw
     /// BAR1 physical address without calling `ioremap_wc`.
     pub phys_only: bool,
+    /// True when the mapping is a kernel `ioremap` of a video/register aperture with no
+    /// object-table entry to look up at unmap (channel USERD through `kernel_map_video`).
+    pub kernel_io: bool,
     /// GPU file's unique USERD VMA key; zero for other mappings.
     pub userd_cookie: u64,
+}
+
+/// Minimal backing reference retained by a live hardware-mapped [`DmaMapping`] so the
+/// underlying VRAM/system/user-page storage stays alive and tracked even when mapped through
+/// a `ContextDma` alias whose target memory handle is freed before the DMA mapping is removed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DmaBackingRef {
+    pub gpu: u32,
+    pub size: u64,
+    pub backing: Backing,
+}
+
+impl DmaBackingRef {
+    pub fn from_object(obj: &Object) -> Option<Self> {
+        matches!(
+            obj.backing,
+            Backing::Video { .. } | Backing::System { .. } | Backing::UserPages { .. }
+        )
+        .then_some(Self {
+            gpu: obj.gpu,
+            size: obj.size,
+            backing: obj.backing,
+        })
+    }
+
+    pub fn to_object(self) -> Object {
+        Object {
+            client: 0,
+            handle: 0,
+            gpu: self.gpu,
+            size: self.size,
+            backing: self.backing,
+            p2p: 0,
+            duped: false,
+        }
+    }
 }
 
 /// One dynamic GPU VA mapping created by `NV_ESC_RM_MAP_MEMORY_DMA` (`0x57`) on an
@@ -2356,17 +2471,22 @@ pub struct DmaMapping {
     /// True when GPU TLB rollback for this range was unconfirmed (`0x65`); the VA range stays
     /// quarantined and cannot be replaced, unmapped, or reused until GPU teardown/quiesce.
     pub quarantined: bool,
+    /// Resolved backing storage referenced by live hardware PTEs (`mapped_size > 0`).
+    /// Keeps the backing alive across `ContextDma` alias handle frees and preserves it for
+    /// replacement/unmap/quarantine without re-resolving potentially freed or reused handles.
+    pub backing: Option<DmaBackingRef>,
 }
 
 pub const OBJECTS: usize = 2560;
 pub const MAPPINGS: usize = 3072;
 
 /// Slot in `Table::dma_quarantine_pins`: either pre-reserved before PTE writes so
-/// unconfirmed rollback can retain backings without allocating on failure, or actively pinned.
+/// unconfirmed rollback can retain backings without allocating on failure, or actively pinned
+/// against `quarantine_gpu` (which may differ from `obj.gpu` for sysmem or peer VRAM).
 #[derive(Clone, Copy)]
 enum QuarantinePinSlot {
     Reserved,
-    Pinned(Object),
+    Pinned { quarantine_gpu: u32, obj: Object },
 }
 
 /// Pre-allocated pin slots reserved before programming DMA PTEs so an unconfirmed rollback
@@ -2834,10 +2954,21 @@ impl<A: RmAlloc> Table<A> {
             }
         }
         for slot in self.dma_quarantine_pins.iter().flatten() {
-            if let QuarantinePinSlot::Pinned(obj) = *slot {
+            if let QuarantinePinSlot::Pinned { obj, .. } = *slot {
                 if obj.gpu == gpu {
                     collect_backing_extent_or_scatter(
                         obj.backing,
+                        &mut self.scratch,
+                        &mut self.scatter_id_scratch,
+                    )?;
+                }
+            }
+        }
+        for m in self.dma_mappings.iter().flatten() {
+            if let Some(b) = m.backing {
+                if b.gpu == gpu {
+                    collect_backing_extent_or_scatter(
+                        b.backing,
                         &mut self.scratch,
                         &mut self.scatter_id_scratch,
                     )?;
@@ -3083,6 +3214,9 @@ impl<A: RmAlloc> Table<A> {
         if m.memory != m.dma {
             self.bump_dma_ref(m.client, m.memory, 1);
         }
+        if let Some(b) = m.backing {
+            self.video_cache_on_add(b.gpu, b.backing);
+        }
         if m.reserves_va {
             self.virt_cache_on_add(
                 m.client,
@@ -3102,6 +3236,9 @@ impl<A: RmAlloc> Table<A> {
         self.bump_dma_ref(m.client, m.dma, -1);
         if m.memory != m.dma {
             self.bump_dma_ref(m.client, m.memory, -1);
+        }
+        if let Some(b) = m.backing {
+            self.video_cache_on_remove(b.gpu, b.backing);
         }
         if m.reserves_va {
             self.virt_cache_on_remove(
@@ -3317,6 +3454,7 @@ impl<A: RmAlloc> Table<A> {
         memory: u32,
         size: u64,
         mapped_size: u64,
+        backing: Option<DmaBackingRef>,
         mut same_space: impl FnMut(u32, u32) -> bool,
     ) -> Option<(u64, usize)> {
         const DYN_VA_BASE: u64 = 0x1_2000_0000;
@@ -3386,6 +3524,7 @@ impl<A: RmAlloc> Table<A> {
             mapped_size,
             reserves_va: true,
             quarantined: false,
+            backing: if mapped_size > 0 { backing } else { None },
         })?;
         Some((base, slot))
     }
@@ -3407,6 +3546,7 @@ impl<A: RmAlloc> Table<A> {
             memory,
             size,
             size.max(0x1000),
+            None,
             |c, s| c == client && s == space,
         )
         .map(|(base, _)| base)
@@ -3453,7 +3593,12 @@ impl<A: RmAlloc> Table<A> {
             }
         }
     }
-    fn pin_dma_quarantine_into(&mut self, obj: Object, res: &mut DmaPinReservation) {
+    fn pin_dma_quarantine_into(
+        &mut self,
+        quarantine_gpu: u32,
+        obj: Object,
+        res: &mut DmaPinReservation,
+    ) {
         if !matches!(
             obj.backing,
             Backing::Video { .. } | Backing::System { .. } | Backing::UserPages { .. }
@@ -3463,9 +3608,12 @@ impl<A: RmAlloc> Table<A> {
         if self.dma_quarantine_pins.iter().flatten().any(|slot| {
             matches!(
                 *slot,
-                QuarantinePinSlot::Pinned(existing)
-                    if existing.gpu == obj.gpu
-                        && backing_shares_resource(existing.gpu, existing.backing, obj.gpu, obj.backing)
+                QuarantinePinSlot::Pinned {
+                    quarantine_gpu: existing_qgpu,
+                    obj: existing,
+                } if existing_qgpu == quarantine_gpu
+                    && existing.gpu == obj.gpu
+                    && backing_shares_resource(existing.gpu, existing.backing, obj.gpu, obj.backing)
             )
         }) {
             return;
@@ -3478,12 +3626,37 @@ impl<A: RmAlloc> Table<A> {
         let Some(idx) = slot_idx else {
             return;
         };
-        self.dma_quarantine_pins[idx] = Some(QuarantinePinSlot::Pinned(Object {
-            client: 0,
-            handle: 0,
-            ..obj
-        }));
+        self.dma_quarantine_pins[idx] = Some(QuarantinePinSlot::Pinned {
+            quarantine_gpu,
+            obj: Object {
+                client: 0,
+                handle: 0,
+                ..obj
+            },
+        });
         self.video_cache_on_add(obj.gpu, obj.backing);
+    }
+    /// Pins `obj`'s backing into a pre-reserved quarantine slot until `quarantine_gpu`
+    /// confirms quiescence/teardown (e.g. after an unconfirmed UVM external map rollback).
+    pub fn pin_object_for_gpu_quarantine(
+        &mut self,
+        quarantine_gpu: u32,
+        obj: Object,
+        mut pin_res: DmaPinReservation,
+    ) {
+        self.pin_dma_quarantine_into(quarantine_gpu, obj, &mut pin_res);
+        self.release_dma_pin_reservation(pin_res);
+    }
+    /// Releases `b`'s OS pages / user locks / scatter chain when no remaining live object,
+    /// live hardware-mapped `DmaMapping`, export pin, or quarantine pin still references it.
+    pub fn release_if_unreferenced(&mut self, b: DmaBackingRef, os: &mut dyn OsMemory) {
+        if !self.has_backing_ref(b.gpu, b.backing) {
+            let obj = b.to_object();
+            release(&obj, os);
+            if matches!(b.backing, Backing::Video { scatter_id, .. } if scatter_id != 0) {
+                self.release_video_scatter(b.backing);
+            }
+        }
     }
     /// Quarantines a DMA VA reservation installed at `slot` after an unconfirmed TLB rollback
     /// (`0x65`), extending the reserved span to `full_span`, detaching client handle references
@@ -3501,6 +3674,7 @@ impl<A: RmAlloc> Table<A> {
             self.release_dma_pin_reservation(pin_res);
             return;
         };
+        let qgpu = m.gpu;
         let cur_span = m.last.saturating_sub(m.base).saturating_add(1);
         let span = full_span.max(cur_span).max(0x1000);
         if let Some(last) = m.base.checked_add(span - 1) {
@@ -3511,14 +3685,73 @@ impl<A: RmAlloc> Table<A> {
         m.memory = 0;
         m.reserves_va = true;
         m.quarantined = true;
+        m.backing = None;
         let _ = self.insert_dma_mapping(m);
         if let Some(obj) = attempted {
-            self.pin_dma_quarantine_into(obj, &mut pin_res);
+            self.pin_dma_quarantine_into(qgpu, obj, &mut pin_res);
         }
         if let Some(prev_obj) = previous {
-            self.pin_dma_quarantine_into(prev_obj, &mut pin_res);
+            self.pin_dma_quarantine_into(qgpu, prev_obj, &mut pin_res);
         }
         self.release_dma_pin_reservation(pin_res);
+    }
+    /// Unmaps or quarantines any live DMA mappings referencing `(client, handle)` (as `dma` or
+    /// `memory`, including `ContextDma` aliases) before `handle` is freed via `RM_FREE`.
+    pub fn teardown_dma_mappings_for_handle(
+        &mut self,
+        client: u32,
+        handle: u32,
+        engine: &mut dyn super::channel::Engine,
+        os: &mut dyn OsMemory,
+    ) {
+        for i in 0..self.dma_mappings.len() {
+            let Some(m) = self.dma_mappings[i] else {
+                continue;
+            };
+            if m.quarantined || m.client != client || (m.dma != handle && m.memory != handle) {
+                continue;
+            }
+            if m.mapped_size == 0 {
+                let _ = self.remove_dma_mapping_at(i);
+                continue;
+            }
+            if engine.unmap_default_vram(m.gpu, m.base, m.mapped_size) {
+                if let Some(removed) = self.remove_dma_mapping_at(i) {
+                    if let Some(b) = removed.backing {
+                        self.release_if_unreferenced(b, os);
+                    }
+                }
+            } else {
+                let full_span = m
+                    .last
+                    .saturating_sub(m.base)
+                    .saturating_add(1)
+                    .max(m.mapped_size);
+                if let Some(pin_res) =
+                    self.reserve_dma_quarantine_pins(usize::from(m.backing.is_some()))
+                {
+                    self.quarantine_dma_va(
+                        i,
+                        full_span,
+                        m.backing.map(DmaBackingRef::to_object),
+                        None,
+                        pin_res,
+                    );
+                } else if let Some(mut q) = self.remove_dma_mapping_at(i) {
+                    let span = full_span.max(0x1000);
+                    if let Some(last) = q.base.checked_add(span - 1) {
+                        q.last = last;
+                    }
+                    q.mapped_size = q.mapped_size.max(span);
+                    q.dma = 0;
+                    q.memory = 0;
+                    q.reserves_va = true;
+                    q.quarantined = true;
+                    // Retain `q.backing` inline so OOM cannot drop the backing reference.
+                    let _ = self.insert_dma_mapping(q);
+                }
+            }
+        }
     }
     /// Releases all quarantined DMA VA reservations and backing pins for `gpu` once the GPU
     /// has been deactivated/quiesced, freeing any OS pages, user locks, or scatter chains
@@ -3526,15 +3759,20 @@ impl<A: RmAlloc> Table<A> {
     pub fn release_dma_quarantine_for_gpu(&mut self, gpu: u32, os: &mut dyn OsMemory) {
         for i in 0..self.dma_mappings.len() {
             if self.dma_mappings[i].is_some_and(|m| m.quarantined && m.gpu == gpu) {
-                let _ = self.remove_dma_mapping_at(i);
+                if let Some(m) = self.remove_dma_mapping_at(i) {
+                    if let Some(b) = m.backing {
+                        self.release_if_unreferenced(b, os);
+                    }
+                }
             }
         }
         for i in 0..self.dma_quarantine_pins.len() {
             if matches!(
                 self.dma_quarantine_pins[i],
-                Some(QuarantinePinSlot::Pinned(obj)) if obj.gpu == gpu
+                Some(QuarantinePinSlot::Pinned { quarantine_gpu, .. }) if quarantine_gpu == gpu
             ) {
-                if let Some(QuarantinePinSlot::Pinned(obj)) = self.dma_quarantine_pins.clear_slot(i)
+                if let Some(QuarantinePinSlot::Pinned { obj, .. }) =
+                    self.dma_quarantine_pins.clear_slot(i)
                 {
                     self.video_cache_on_remove(obj.gpu, obj.backing);
                     if !self.has_backing_ref(obj.gpu, obj.backing) {
@@ -3548,10 +3786,12 @@ impl<A: RmAlloc> Table<A> {
             }
         }
     }
-    /// Returns `true` when any live DMA mapping on `(gpu, pdb)` with a different base address
-    /// overlaps `[base, base + mapped_size)`.
+    /// Returns `true` when any live DMA mapping on `(gpu, pdb)` other than a same-client,
+    /// same-space, same-base record overlaps `[base, base + mapped_size)`.
     pub fn has_conflicting_dma_overlap(
         &self,
+        client: u32,
+        space: u32,
         gpu: u32,
         pdb: u64,
         base: u64,
@@ -3567,7 +3807,7 @@ impl<A: RmAlloc> Table<A> {
             !m.quarantined
                 && m.gpu == gpu
                 && m.pdb == pdb
-                && m.base != base
+                && !(m.base == base && m.client == client && m.space == space)
                 && m.mapped_size > 0
                 && m.base
                     .checked_add(m.mapped_size - 1)
@@ -3578,7 +3818,7 @@ impl<A: RmAlloc> Table<A> {
     /// Transactionally records an explicit `in_va != 0` DMA mapping so `take_dma_va` knows
     /// its exact span, returning `(new_slot, previous_mapping)` so the caller can roll back
     /// cleanly if hardware mapping fails. Refuses to overlap any quarantined range or any
-    /// separate live fixed mapping (`m.base != base`) on the same hardware root `(gpu, pdb)`.
+    /// separate live fixed mapping (different base, client, or space) on `(gpu, pdb)`.
     #[allow(clippy::too_many_arguments)]
     pub fn record_dma_va_transactional(
         &mut self,
@@ -3592,12 +3832,13 @@ impl<A: RmAlloc> Table<A> {
         size: u64,
         mapped_size: u64,
         reserves_va: bool,
+        backing: Option<DmaBackingRef>,
     ) -> Option<(usize, Option<DmaMapping>)> {
         let span = size.max(0x1000);
         let last = base.checked_add(span - 1)?;
         if mapped_size > 0
             && (self.has_quarantined_dma_va(gpu, pdb, base, mapped_size)
-                || self.has_conflicting_dma_overlap(gpu, pdb, base, mapped_size))
+                || self.has_conflicting_dma_overlap(client, space, gpu, pdb, base, mapped_size))
         {
             return None;
         }
@@ -3649,6 +3890,7 @@ impl<A: RmAlloc> Table<A> {
             mapped_size,
             reserves_va,
             quarantined: false,
+            backing: if mapped_size > 0 { backing } else { None },
         };
         match self.insert_dma_mapping(new_mapping) {
             Some(slot) => Some((slot, prev)),
@@ -3702,6 +3944,7 @@ impl<A: RmAlloc> Table<A> {
             size,
             size.max(0x1000),
             reserves_va,
+            None,
         )
         .is_some()
     }
@@ -3717,6 +3960,79 @@ impl<A: RmAlloc> Table<A> {
                 && m.base <= last
                 && base <= m.last
         })
+    }
+
+    /// Validates an `NV_ESC_RM_UNMAP_MEMORY_DMA` request without mutating the ledger,
+    /// returning `Ok(Some((slot, mapping, unmap_len, full_remove)))` when a live mapping
+    /// matches so the caller can clear/invalidate hardware PTEs BEFORE committing removal.
+    pub fn plan_dma_unmap(
+        &mut self,
+        client: u32,
+        space: u32,
+        dma: u32,
+        memory: u32,
+        va: u64,
+        req_size: u64,
+    ) -> Result<Option<(usize, DmaMapping, u64, bool)>, NvStatus> {
+        self.last_unmap_dma_size = 0;
+        let key = dma_base_key(va);
+        let slot = if self.dma_index.is_active() {
+            self.dma_index.find(client, key, |s| {
+                self.dma_mappings[s].is_some_and(|m| {
+                    !m.quarantined
+                        && m.client == client
+                        && m.space == space
+                        && m.dma == dma
+                        && m.memory == memory
+                        && m.base == va
+                })
+            })
+        } else {
+            self.dma_mappings.iter().position(|slot| {
+                slot.is_some_and(|m| {
+                    !m.quarantined
+                        && m.client == client
+                        && m.space == space
+                        && m.dma == dma
+                        && m.memory == memory
+                        && m.base == va
+                })
+            })
+        };
+        let Some(slot) = slot else {
+            let interior = self.dma_mappings.iter().flatten().any(|m| {
+                !m.quarantined
+                    && m.client == client
+                    && m.space == space
+                    && m.dma == dma
+                    && m.memory == memory
+                    && m.base < va
+                    && va <= m.last
+            });
+            if interior {
+                return Err(status::NOT_SUPPORTED);
+            }
+            return Ok(None);
+        };
+        let Some(current) = self.dma_mappings[slot] else {
+            return Ok(None);
+        };
+        let mapped_size = current.mapped_size;
+        let aligned_req = if req_size == 0 {
+            0
+        } else {
+            req_size.div_ceil(0x1000).saturating_mul(0x1000)
+        };
+        if aligned_req == 0 || aligned_req >= mapped_size {
+            return Ok(Some((slot, current, mapped_size, true)));
+        }
+        let Some(new_base) = current.base.checked_add(aligned_req) else {
+            return Err(status::INVALID_ARGUMENT);
+        };
+        if new_base > current.last {
+            return Err(status::INVALID_ARGUMENT);
+        }
+        Ok(Some((slot, current, aligned_req, false)))
     }
 
     /// Removes or partially shrinks a DMA mapping on `NV_ESC_RM_UNMAP_MEMORY_DMA` (`0x58`),
@@ -3916,9 +4232,13 @@ impl<A: RmAlloc> Table<A> {
             || self.dma_quarantine_pins.iter().flatten().any(|slot| {
                 matches!(
                     *slot,
-                    QuarantinePinSlot::Pinned(obj)
+                    QuarantinePinSlot::Pinned { obj, .. }
                         if backing_shares_resource(obj.gpu, obj.backing, gpu, backing)
                 )
+            })
+            || self.dma_mappings.iter().flatten().any(|m| {
+                m.backing
+                    .is_some_and(|b| backing_shares_resource(b.gpu, b.backing, gpu, backing))
             })
     }
     /// Forgets the ranges of the address space `space` that no object holds (a space

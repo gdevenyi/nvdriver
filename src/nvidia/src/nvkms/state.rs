@@ -1057,13 +1057,15 @@ impl SwapGroupRegistry {
         Ok(())
     }
 
-    pub fn join(
+    /// Joins a member to a swap group, returning `Ok(true)` if newly inserted or
+    /// `Ok(false)` if the exact membership already existed prior to this call.
+    pub fn join_is_new(
         &mut self,
         file_id: u64,
         device_handle: u32,
         handle: u32,
         member_id: u32,
-    ) -> Result<(), i32> {
+    ) -> Result<bool, i32> {
         let gid = self
             .find_group_id(file_id, device_handle, handle)
             .ok_or(EINVAL)?;
@@ -1076,7 +1078,7 @@ impl SwapGroupRegistry {
                 && m.handle == handle
                 && m.member_id == member_id
             {
-                return Ok(());
+                return Ok(false);
             }
             if !m.in_use && free_idx.is_none() {
                 free_idx = Some(idx);
@@ -1091,7 +1093,18 @@ impl SwapGroupRegistry {
             handle,
             member_id,
         };
-        Ok(())
+        Ok(true)
+    }
+
+    pub fn join(
+        &mut self,
+        file_id: u64,
+        device_handle: u32,
+        handle: u32,
+        member_id: u32,
+    ) -> Result<(), i32> {
+        self.join_is_new(file_id, device_handle, handle, member_id)
+            .map(|_| ())
     }
 
     pub fn leave(
@@ -1101,6 +1114,22 @@ impl SwapGroupRegistry {
         handle: u32,
         member_id: u32,
     ) -> Result<(), i32> {
+        if handle == 0 {
+            if member_id == 0 {
+                return Err(EINVAL);
+            }
+            for m in &mut self.members {
+                if m.in_use
+                    && m.file_id == file_id
+                    && m.device_handle == device_handle
+                    && m.member_id == member_id
+                {
+                    m.in_use = false;
+                    return Ok(());
+                }
+            }
+            return Err(EINVAL);
+        }
         let gid = self
             .find_group_id(file_id, device_handle, handle)
             .ok_or(EINVAL)?;
@@ -1755,7 +1784,34 @@ impl DisplayControlState {
         if value < spec.min_or_mask || value > spec.max_val {
             return Err(EINVAL);
         }
-        // No DPY attribute write is wired to display hardware yet; do not store fake
+        // DPMS (attr 29) is backed by live GSP monitor-power control (kms_set_monitor_power_gsp);
+        // record the committed value so GET_DPY_ATTRIBUTE(29) reflects the active state.
+        if attr == 29 {
+            let mut free_idx = None;
+            for (idx, e) in self.dpy_attrs.iter_mut().enumerate() {
+                if e.in_use
+                    && e.rm_device_id == rm_device_id
+                    && e.dpy_id == dpy_id
+                    && e.attr == attr
+                {
+                    e.value = value;
+                    return Ok(());
+                }
+                if !e.in_use && free_idx.is_none() {
+                    free_idx = Some(idx);
+                }
+            }
+            let idx = free_idx.ok_or(ENOSPC)?;
+            self.dpy_attrs[idx] = DpyAttrOverride {
+                in_use: true,
+                rm_device_id,
+                dpy_id,
+                attr,
+                value,
+            };
+            return Ok(());
+        }
+        // Other DPY attribute writes are not wired to display hardware yet; do not store fake
         // readback overrides and report honest -EOPNOTSUPP.
         Err(EOPNOTSUPP)
     }
@@ -2318,34 +2374,40 @@ mod tests {
 
     #[test]
     fn crc32_notifier_decoder_matches_stock_580_nvkms_dma() {
+        // Exact stock 580.178.04 clc37dcrcnotif.h descriptors:
+        // STATUS_0: DONE=0:0, OVERFLOW=5:3, COUNT=27:16; ENTRY0: words 11..=13, stride 10.
         let count_f = Crc32BitField {
             word_offset: 0,
-            base_bit: 0,
-            extent_bit: 7,
+            base_bit: 16,
+            extent_bit: 27,
         };
         let overflow_f = Crc32BitField {
             word_offset: 0,
-            base_bit: 8,
-            extent_bit: 8,
+            base_bit: 3,
+            extent_bit: 5,
         };
         let comp_f = Crc32BitField {
-            word_offset: 1,
+            word_offset: 11,
             base_bit: 0,
             extent_bit: 31,
         };
         let rg_f = Crc32BitField {
-            word_offset: 2,
+            word_offset: 12,
             base_bit: 0,
             extent_bit: 31,
         };
         let out_f = Crc32BitField {
-            word_offset: 3,
+            word_offset: 13,
             base_bit: 0,
             extent_bit: 31,
         };
-        let words = [0x0000_0001u32, 0x1122_3344, 0x5566_7788, 0x99aa_bbcc];
+        let mut words = [0u32; 16];
+        words[0] = (1u32 << 16) | 1u32; // COUNT=1, DONE=1, OVERFLOW=0
+        words[11] = 0x1122_3344;
+        words[12] = 0x5566_7788;
+        words[13] = 0x99aa_bbcc;
         let (cnt, snap) =
-            decode_crc32_notifier(&words, 4, 1, 0, count_f, overflow_f, comp_f, rg_f, out_f)
+            decode_crc32_notifier(&words, 10, 1, 0, count_f, overflow_f, comp_f, rg_f, out_f)
                 .unwrap();
         assert_eq!(cnt, 1);
         let snap = snap.unwrap();
@@ -2353,12 +2415,13 @@ mod tests {
         assert_eq!(snap.raster_generator_crc32, 0x5566_7788);
         assert_eq!(snap.output_crc32, 0x99aa_bbcc);
 
-        // Overflow flag aborts readout with count=0, matching nvkms-dma.c:428-438.
-        let overflow_words = [0x0000_0102u32, 1, 2, 3];
+        // Overflow flag (bits 5:3) aborts readout with count=0, matching nvkms-dma.c:428-438.
+        let mut overflow_words = words;
+        overflow_words[0] = (1u32 << 16) | (1u32 << 3) | 1u32; // COMPOSITOR_OVERFLOW
         assert_eq!(
             decode_crc32_notifier(
                 &overflow_words,
-                4,
+                10,
                 1,
                 0,
                 count_f,
