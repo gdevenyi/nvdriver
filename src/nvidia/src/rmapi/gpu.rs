@@ -117,6 +117,16 @@ pub const CLASS_CONFIDENTIAL_COMPUTE: u32 = 0xcb33;
 pub const CMD_DEBUG_SET_EXCEPTION_MASK: u32 = 0x83de_0309;
 pub const CMD_DEBUG_READ_ALL_SM_ERROR_STATES: u32 = 0x83de_030c;
 
+/// Returns `true` when `PMC_BOOT_0` identifies a Maxwell/Pascal chip that repurposes BAR1
+/// for dedicated channel USERD doorbells when runtime engines are enabled (`GM107`, `GM108`,
+/// `GM200`, `GM204`, `GM206`, `GP100`, `GP104`).
+pub const fn is_dedicated_userd_boot0(boot0: u32) -> bool {
+    matches!(
+        (boot0 >> 20) & 0x1ff,
+        0x117 | 0x118 | 0x120 | 0x124 | 0x126 | 0x130 | 0x134
+    )
+}
+
 pub const CMD_NUM_SUBDEVICES: u32 = 0x80_0280;
 pub const CMD_GPU_GET_SUBDEVICE_MASKS: u32 = 0x80_0281;
 pub const CMD_GPU_SET_DISPLAY_OWNER: u32 = 0x80_0282;
@@ -7823,6 +7833,15 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                     &gpu.live_ecc_per_fbpa_dbe,
                     params,
                 )
+            }
+            // GP100: no thermal policy (the GV100 table gives "GPU/Memory Max Operating Temp"
+            // 83/85 C; stock 580.178.04 shows N/A for both on a Tesla P100 [O]) and only the two
+            // GPU thermal channels, no memory channel.
+            CMD_THERMAL_POLICY_GET_INFO | CMD_THERMAL_POLICY_GET_CONTROL if gpu.is_gp100() => {
+                status::NOT_SUPPORTED
+            }
+            CMD_THERMAL_CHANNEL_GET_INFO if gpu.is_gp100() => {
+                crate::rmapi::nvml_ctrl::thermal_channel_info_gp100(params)
             }
             CMD_THERMAL_POLICY_GET_INFO => crate::rmapi::nvml_ctrl::thermal_policy_info(params),
             CMD_THERMAL_POLICY_GET_CONTROL => {

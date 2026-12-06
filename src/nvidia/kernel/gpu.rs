@@ -119,6 +119,7 @@ pub const PM_FLAG_SUSPENDED: u32 = 1 << 0;
 pub const PM_FLAG_HIBERNATED: u32 = 1 << 1;
 pub const PM_FLAG_RUNTIME_SUSPENDED: u32 = 1 << 2;
 pub const PM_FLAG_RUNTIME_ENGINES_SAVED: u32 = 1 << 3;
+pub const PM_FLAG_RESUME_FAILED: u32 = 1 << 4;
 
 /// Resume output flag bits returned to the Linux PCI PM adapter.
 pub const PM_RESUME_FLAG_FROM_HIBERNATE: u32 = 1 << 0;
@@ -130,6 +131,9 @@ pub enum SuspendDecision {
     Nested,
     /// Caller must notify modeset suspend, quiesce engines, and save PCI state.
     Perform,
+    /// Prior system resume failed before hardware recovery completed; stay unresumed
+    /// without incrementing `suspend_count` so the next resume attempts full recovery.
+    RecoveryPending,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -199,7 +203,11 @@ impl PmState {
     }
 
     pub fn is_suspended(&self) -> bool {
-        self.flags() & PM_FLAG_SUSPENDED != 0
+        self.flags() & (PM_FLAG_SUSPENDED | PM_FLAG_RESUME_FAILED) != 0
+    }
+
+    pub fn is_resume_failed(&self) -> bool {
+        self.flags() & PM_FLAG_RESUME_FAILED != 0
     }
 
     pub fn is_runtime_suspended(&self) -> bool {
@@ -224,6 +232,17 @@ impl PmState {
             return Err(-22);
         }
         let cur = self.flags.load(Ordering::Acquire);
+        if cur & PM_FLAG_RESUME_FAILED != 0 {
+            let mut next = cur & !PM_FLAG_SUSPENDED;
+            if matches!(action, PmAction::Hibernate) {
+                next |= PM_FLAG_HIBERNATED;
+            }
+            if runtime_was_active {
+                next |= PM_FLAG_RUNTIME_ENGINES_SAVED;
+            }
+            self.flags.store(next, Ordering::Release);
+            return Ok(SuspendDecision::RecoveryPending);
+        }
         if cur & PM_FLAG_SUSPENDED != 0 {
             let incremented =
                 self.suspend_count
@@ -245,27 +264,52 @@ impl PmState {
     }
 
     /// Rolls back a failed `begin_suspend`, matching `nv_pmops_suspend`/`nv_pmops_freeze`.
+    /// Preserves `PM_FLAG_RESUME_FAILED` so a prior failed resume cannot be cleared by rollback.
     pub fn rollback_suspend(&self) {
+        let cur = self.flags.load(Ordering::Acquire);
+        if cur & PM_FLAG_RESUME_FAILED != 0 {
+            return;
+        }
         self.flags.store(0, Ordering::Release);
         self.suspend_count.store(0, Ordering::Release);
     }
 
     /// Mirrors 580.178.04 `nvidia_resume` (`nv.c:4575-4594`) and `_nv000816rm`.
+    /// Transitions out of `PM_FLAG_SUSPENDED` into `PM_FLAG_RESUME_FAILED` until
+    /// [`Self::finish_resume`] commits recovery so a failed resume is never conflated
+    /// with a nested suspension if another suspend/resume cycle starts later.
     pub fn begin_resume(&self) -> ResumeDecision {
         let cur = self.flags.load(Ordering::Acquire);
-        if cur & PM_FLAG_SUSPENDED == 0 {
+        if cur & (PM_FLAG_SUSPENDED | PM_FLAG_RESUME_FAILED) == 0 {
             return ResumeDecision::AlreadyRunning;
         }
-        if self
-            .suspend_count
-            .try_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1))
-            .is_ok()
+        if cur & PM_FLAG_SUSPENDED != 0
+            && self
+                .suspend_count
+                .try_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1))
+                .is_ok()
         {
             return ResumeDecision::NestedRemaining;
         }
+        self.flags.store(
+            (cur & !PM_FLAG_SUSPENDED) | PM_FLAG_RESUME_FAILED,
+            Ordering::Release,
+        );
         ResumeDecision::Perform {
             from_hibernate: cur & PM_FLAG_HIBERNATED != 0,
             restart_runtime: cur & PM_FLAG_RUNTIME_ENGINES_SAVED != 0,
+        }
+    }
+
+    /// Records a failed system resume recovery while preserving `PM_FLAG_HIBERNATED`
+    /// and `PM_FLAG_RUNTIME_ENGINES_SAVED` and keeping `PM_FLAG_SUSPENDED` clear.
+    pub fn fail_resume(&self) {
+        let cur = self.flags.load(Ordering::Acquire);
+        if cur & (PM_FLAG_SUSPENDED | PM_FLAG_RESUME_FAILED) != 0 {
+            self.flags.store(
+                (cur & !PM_FLAG_SUSPENDED) | PM_FLAG_RESUME_FAILED,
+                Ordering::Release,
+            );
         }
     }
 
@@ -284,7 +328,7 @@ impl PmState {
         teardown_pending: bool,
     ) -> Result<RuntimeSuspendDecision, i32> {
         let cur = self.flags.load(Ordering::Acquire);
-        if cur & (PM_FLAG_SUSPENDED | PM_FLAG_RUNTIME_SUSPENDED) != 0 {
+        if cur & (PM_FLAG_SUSPENDED | PM_FLAG_RESUME_FAILED | PM_FLAG_RUNTIME_SUSPENDED) != 0 {
             return Ok(RuntimeSuspendDecision::Noop);
         }
         if active_refs > 1 || teardown_pending {
@@ -304,7 +348,9 @@ impl PmState {
     /// [`Self::finish_runtime_resume`] commits recovery.
     pub fn begin_runtime_resume(&self) -> RuntimeResumeDecision {
         let cur = self.flags.load(Ordering::Acquire);
-        if cur & PM_FLAG_SUSPENDED != 0 || cur & PM_FLAG_RUNTIME_SUSPENDED == 0 {
+        if cur & (PM_FLAG_SUSPENDED | PM_FLAG_RESUME_FAILED) != 0
+            || cur & PM_FLAG_RUNTIME_SUSPENDED == 0
+        {
             return RuntimeResumeDecision::Noop;
         }
         let restart_runtime = cur & PM_FLAG_RUNTIME_ENGINES_SAVED != 0;
@@ -1453,6 +1499,7 @@ pub unsafe extern "C" fn nv_rs_gpu_pm_suspend_begin(
         match (&*ptr::addr_of!((*storage).pm)).begin_suspend(pm_action, runtime_was_active) {
             Ok(SuspendDecision::Nested) => 0,
             Ok(SuspendDecision::Perform) => 1,
+            Ok(SuspendDecision::RecoveryPending) => 2,
             Err(errno) => errno,
         }
     }
@@ -1517,6 +1564,20 @@ pub unsafe extern "C" fn nv_rs_gpu_pm_resume_begin(
                 1
             }
         }
+    }
+}
+
+/// Record a failed S3/S4 resume so subsequent suspend/resume cycles retry recovery
+/// rather than being misclassified as nested suspension.
+/// # Safety
+/// `storage` is a live `KernelGpu` owned by the PCI driver.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_gpu_pm_resume_fail(storage: *mut KernelGpu) {
+    unsafe {
+        if !valid(storage) {
+            return;
+        }
+        (&*ptr::addr_of!((*storage).pm)).fail_resume();
     }
 }
 
@@ -1886,5 +1947,86 @@ mod pm_tests {
         assert!(!pm.is_runtime_suspended());
         assert_eq!(pm.transitions(), 2);
         assert_eq!(pm.begin_runtime_resume(), RuntimeResumeDecision::Noop);
+    }
+
+    #[test]
+    fn failed_system_resume_does_not_misclassify_next_suspend_cycle_as_nested() {
+        let pm = PmState::new();
+        assert_eq!(
+            pm.begin_suspend(PmAction::Standby, true),
+            Ok(SuspendDecision::Perform)
+        );
+        // First resume fails (e.g. BAR0 verification fails) before finish_resume().
+        assert_eq!(
+            pm.begin_resume(),
+            ResumeDecision::Perform {
+                from_hibernate: false,
+                restart_runtime: true,
+            }
+        );
+        pm.fail_resume();
+        assert!(pm.is_suspended());
+        assert!(pm.is_resume_failed());
+        assert_eq!(pm.suspend_count(), 0);
+
+        // Next ordinary suspend/resume cycle must NOT increment suspend_count or return Nested;
+        // its matching resume must attempt full recovery with restart_runtime preserved.
+        assert_eq!(
+            pm.begin_suspend(PmAction::Standby, false),
+            Ok(SuspendDecision::RecoveryPending)
+        );
+        assert_eq!(pm.suspend_count(), 0);
+        assert!(pm.is_resume_failed());
+        assert_eq!(
+            pm.begin_resume(),
+            ResumeDecision::Perform {
+                from_hibernate: false,
+                restart_runtime: true,
+            }
+        );
+        // Simulate a second failure followed by a Hibernate cycle: from_hibernate upgrades cleanly.
+        pm.fail_resume();
+        assert_eq!(
+            pm.begin_suspend(PmAction::Hibernate, false),
+            Ok(SuspendDecision::RecoveryPending)
+        );
+        assert_eq!(pm.suspend_count(), 0);
+        assert_eq!(
+            pm.begin_resume(),
+            ResumeDecision::Perform {
+                from_hibernate: true,
+                restart_runtime: true,
+            }
+        );
+        pm.finish_resume();
+        assert!(!pm.is_suspended());
+        assert!(!pm.is_resume_failed());
+        assert_eq!(pm.suspend_count(), 0);
+        assert_eq!(pm.transitions(), 1);
+
+        // Direct resume retry without an intervening suspend also keeps working.
+        assert_eq!(
+            pm.begin_suspend(PmAction::Hibernate, true),
+            Ok(SuspendDecision::Perform)
+        );
+        assert_eq!(
+            pm.begin_resume(),
+            ResumeDecision::Perform {
+                from_hibernate: true,
+                restart_runtime: true,
+            }
+        );
+        pm.fail_resume();
+        assert_eq!(
+            pm.begin_resume(),
+            ResumeDecision::Perform {
+                from_hibernate: true,
+                restart_runtime: true,
+            }
+        );
+        pm.finish_resume();
+        assert!(!pm.is_suspended());
+        assert!(!pm.is_resume_failed());
+        assert_eq!(pm.transitions(), 2);
     }
 }

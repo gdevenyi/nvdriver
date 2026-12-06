@@ -1654,6 +1654,24 @@ impl Backend for KernelUvmBackend {
                 return Ok(NvStatus(0x65));
             }
         }
+        if st == status::OK {
+            // If an already-scheduled native channel was previously disabled by
+            // `stop_channel_context` during a failed flush rollback, re-enable it now
+            // that bind and TLB invalidation have succeeded.
+            let reenable_st = unsafe { rmapi_node::reenable_channel_if_needed(client, handle) };
+            if reenable_st != status::OK {
+                let stop = unsafe { rmapi_node::stop_channel_context(client, handle, true) };
+                if let Some(tree) = find_tree_by_client_and_gpu_mut(client, gpu_id) {
+                    if stop == ChannelStop::Unconfirmed {
+                        tree.keep_channel_mappings = true;
+                    }
+                    if tree.hold == TreeHold::Normal {
+                        tree.hold = TreeHold::Unstopped;
+                    }
+                }
+                return Ok(reenable_st);
+            }
+        }
         Ok(st)
     }
 

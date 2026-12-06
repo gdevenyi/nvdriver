@@ -36,6 +36,7 @@ pub const MAX_UVM_CHANNELS: usize = 256;
 pub const MAX_UVM_PAGING_CHANNELS: usize = 32;
 pub const MAX_UVM_ALLOCS: usize = 1024;
 pub const MAX_UVM_QUARANTINED_ALLOCS: usize = 1024;
+pub const MAX_UVM_QUARANTINED_PDBS: usize = 32;
 const MAX_FREE_INTERNAL_VAS: usize = MAX_UVM_ALLOCS + MAX_UVM_QUARANTINED_ALLOCS + MAX_UVM_CHANNELS;
 pub const MAX_UVM_ACCESS_CNTRS: usize = 32;
 pub const MAX_UVM_ACCESS_BITS_BUFS: usize = 32;
@@ -331,6 +332,7 @@ struct RegisteredGpu {
     desc: UvmGpuDescriptor,
     refcount: u32,
     pma_next_phys: u64,
+    pma_quarantine_overflow: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -365,6 +367,8 @@ struct AddressSpaceSlot {
     user_client: u32,
     user_va_space: u32,
     has_quarantine_overflow: bool,
+    has_unstopped_channels: bool,
+    unstopped_pdb_phys: u64,
 }
 
 #[allow(dead_code)]
@@ -437,6 +441,18 @@ struct QuarantinedAllocSlot {
     gpu_va: u64,
     length: u64,
     ptes_cleared: bool,
+}
+
+/// Candidate page-directory root that was already installed on an unstopped channel
+/// during a failed `nvUvmInterfaceSetPageDirectory` (`FailedChannelsUnstopped`), kept
+/// quarantined from PMA reuse and backing teardown until affected channels are confirmed
+/// stopped or GPU quiescence is established.
+#[derive(Clone, Copy)]
+struct QuarantinedPdbSlot {
+    va_space_handle: u64,
+    gpu_id: u32,
+    phys_address: u64,
+    bytes: u64,
 }
 
 #[allow(dead_code)]
@@ -531,6 +547,7 @@ pub struct UvmInterfaceRegistry {
     paging_channels: [Option<PagingChannelSlot>; MAX_UVM_PAGING_CHANNELS],
     allocs: [Option<MemoryAllocSlot>; MAX_UVM_ALLOCS],
     quarantined_allocs: [Option<QuarantinedAllocSlot>; MAX_UVM_QUARANTINED_ALLOCS],
+    quarantined_pdbs: [Option<QuarantinedPdbSlot>; MAX_UVM_QUARANTINED_PDBS],
     free_internal_vas: [Option<(u64, u64)>; MAX_FREE_INTERNAL_VAS],
     active_internal_va_allocs: usize,
     reclaimed_vas_queue: [u64; MAX_UVM_ADDRESS_SPACES],
@@ -570,6 +587,7 @@ impl UvmInterfaceRegistry {
             paging_channels: [None; MAX_UVM_PAGING_CHANNELS],
             allocs: [None; MAX_UVM_ALLOCS],
             quarantined_allocs: [None; MAX_UVM_QUARANTINED_ALLOCS],
+            quarantined_pdbs: [None; MAX_UVM_QUARANTINED_PDBS],
             free_internal_vas: [None; MAX_FREE_INTERNAL_VAS],
             active_internal_va_allocs: 0,
             reclaimed_vas_queue: [0; MAX_UVM_ADDRESS_SPACES],
@@ -669,6 +687,7 @@ impl UvmInterfaceRegistry {
                     },
                     refcount: 0,
                     pma_next_phys,
+                    pma_quarantine_overflow: false,
                 });
                 copy_desc(&mut g.desc, &desc);
                 return Ok(idx);
@@ -985,23 +1004,28 @@ impl UvmInterfaceRegistry {
     }
 
     /// `nvUvmInterfaceGetEccInfo` (`nv_uvm_interface.c:813-830`).
+    /// Never advertises `b_ecc_enabled = 1` without valid architecture-specific ECC backing
+    /// (nonzero mask + valid BAR0 read location + valid error notifier pointer).
     pub fn get_ecc_info(&self, device: u64) -> Result<UvmGpuEccInfo, NvStatus> {
         let g = self.device_gpu(device)?;
-        if g.bar0_vaddr != 0 && g.ecc_enabled {
-            return Ok(UvmGpuEccInfo {
-                ecc_mask: 0x0200_3000,
-                ecc_offset: 0x100,
-                ecc_read_location: g.bar0_vaddr as *mut u8,
-                ecc_error_notifier: ptr::addr_of!(ECC_ERROR_ZERO).cast_mut(),
-                b_ecc_enabled: 1,
-            });
+        if g.ecc_enabled {
+            if g.bar0_vaddr != 0 && matches!(g.family, ArchFamily::Volta) {
+                return Ok(UvmGpuEccInfo {
+                    ecc_mask: 0x0200_3000,
+                    ecc_offset: 0x100,
+                    ecc_read_location: g.bar0_vaddr as *mut u8,
+                    ecc_error_notifier: ptr::addr_of!(ECC_ERROR_ZERO).cast_mut(),
+                    b_ecc_enabled: 1,
+                });
+            }
+            return Err(NV_ERR_NOT_SUPPORTED);
         }
         Ok(UvmGpuEccInfo {
             ecc_mask: 0,
             ecc_offset: 0,
             ecc_read_location: ptr::null_mut(),
             ecc_error_notifier: ptr::null_mut(),
-            b_ecc_enabled: u8::from(g.ecc_enabled),
+            b_ecc_enabled: 0,
         })
     }
 
@@ -1073,6 +1097,8 @@ impl UvmInterfaceRegistry {
                     user_client: 0,
                     user_va_space: 0,
                     has_quarantine_overflow: false,
+                    has_unstopped_channels: false,
+                    unstopped_pdb_phys: 0,
                 });
                 let (time0_offset, time1_offset) = if g.bar0_vaddr != 0 {
                     // Exact Maxwell–Blackwell NV_USERMODE_TIME_0 / TIME_1 (REA _nv029315rm).
@@ -1167,7 +1193,7 @@ impl UvmInterfaceRegistry {
         phys_address: u64,
         num_entries: u32,
     ) -> Result<(), NvStatus> {
-        if num_entries == 0 || (phys_address & 0xfff) != 0 {
+        if phys_address == 0 || num_entries == 0 || (phys_address & 0xfff) != 0 {
             return Err(NvStatus::INVALID_ARGUMENT);
         }
         if self
@@ -1191,7 +1217,7 @@ impl UvmInterfaceRegistry {
         vidmem_aperture: bool,
         pasid: u32,
     ) -> Result<u64, NvStatus> {
-        if num_entries == 0 || (phys_address & 0xfff) != 0 {
+        if phys_address == 0 || num_entries == 0 || (phys_address & 0xfff) != 0 {
             return Err(NvStatus::INVALID_ARGUMENT);
         }
         for slot in self.address_spaces.iter_mut().flatten() {
@@ -2248,6 +2274,156 @@ impl UvmInterfaceRegistry {
         }
     }
 
+    /// Marks `va_space` as having unstopped channels whose stop could not be confirmed.
+    pub fn mark_vas_unstopped_channels(&mut self, va_space: u64) {
+        if va_space == 0 {
+            return;
+        }
+        for vas in self.address_spaces.iter_mut().flatten() {
+            if vas.handle == va_space {
+                vas.has_unstopped_channels = true;
+                return;
+            }
+        }
+    }
+
+    /// Returns `true` when `va_space` has unstopped channels recorded by a failed root switch.
+    pub fn vas_has_unstopped_channels(&self, va_space: u64) -> bool {
+        va_space != 0
+            && self
+                .address_spaces
+                .iter()
+                .flatten()
+                .any(|s| s.handle == va_space && s.has_unstopped_channels)
+    }
+
+    /// Returns any candidate PDB physical address pinned on `va_space` by `FailedChannelsUnstopped`.
+    pub fn vas_unstopped_pdb_phys(&self, va_space: u64) -> u64 {
+        if va_space == 0 {
+            return 0;
+        }
+        self.address_spaces
+            .iter()
+            .flatten()
+            .find(|s| s.handle == va_space)
+            .map_or(0, |s| s.unstopped_pdb_phys)
+    }
+
+    /// Quarantines a candidate page-directory root `[phys_address .. phys_address + bytes)`
+    /// that was already installed on an unstopped channel during a failed
+    /// `nvUvmInterfaceSetPageDirectory` (`FailedChannelsUnstopped { new_pdb_installed: true }`).
+    /// Updates `hw_pde3` and live channel `hw_vas_pde3` to `phys_address`, quarantines any
+    /// overlapping RM allocation records, and records the physical range in `quarantined_pdbs`
+    /// so PMA cannot reuse it until channels are confirmed stopped or GPU quiescence completes.
+    pub fn quarantine_unstopped_pdb(
+        &mut self,
+        va_space: u64,
+        gpu_id: u32,
+        phys_address: u64,
+        bytes: u64,
+    ) -> bool {
+        if va_space == 0 || phys_address == 0 || bytes == 0 {
+            return false;
+        }
+        self.set_vas_hw_pde3(va_space, phys_address);
+        for vas in self.address_spaces.iter_mut().flatten() {
+            if vas.handle == va_space {
+                vas.has_unstopped_channels = true;
+                vas.unstopped_pdb_phys = phys_address;
+                break;
+            }
+        }
+        // Quarantine any live allocation in `va_space` whose GPU VA or contiguous phys offset
+        // overlaps `[phys_address .. phys_address + bytes)` so `memory_free` retains its backing.
+        let end = phys_address.saturating_add(bytes);
+        let mut idx = 0usize;
+        while idx < MAX_UVM_ALLOCS {
+            let hit = self.allocs[idx].filter(|a| {
+                if a.quarantined || a.va_space_handle != va_space {
+                    return false;
+                }
+                let va_end = a.gpu_va.saturating_add(a.length);
+                let low = a.gpu_va & 0xffff_ffff;
+                let low_end = low.saturating_add(a.length);
+                (a.gpu_va < end && phys_address < va_end) || (low < end && phys_address < low_end)
+            });
+            if let Some(a) = hit {
+                if !self.quarantine_memory_alloc(va_space, a.gpu_va, gpu_id, false) {
+                    self.mark_vas_quarantine_overflow(va_space);
+                }
+            }
+            idx += 1;
+        }
+        // Record or merge the physical range in `quarantined_pdbs`.
+        for slot in self.quarantined_pdbs.iter_mut().flatten() {
+            if slot.gpu_id == gpu_id && slot.phys_address == phys_address {
+                slot.va_space_handle = va_space;
+                slot.bytes = slot.bytes.max(bytes);
+                return true;
+            }
+        }
+        for slot in self.quarantined_pdbs.iter_mut() {
+            if slot.is_none() {
+                *slot = Some(QuarantinedPdbSlot {
+                    va_space_handle: va_space,
+                    gpu_id,
+                    phys_address,
+                    bytes,
+                });
+                return true;
+            }
+        }
+        // Table overflow: fail closed on PMA allocations for this GPU until quiescence.
+        self.mark_vas_quarantine_overflow(va_space);
+        for g in self.gpus.iter_mut().flatten() {
+            if g.desc.gpu_id == gpu_id {
+                g.pma_quarantine_overflow = true;
+            }
+        }
+        false
+    }
+
+    /// Releases unstopped-PDB quarantine records belonging to `va_space` (excluding `keep_phys`
+    /// if non-zero) once affected channels are confirmed stopped/switched and TLB-flushed.
+    pub fn release_vas_unstopped_pdb(&mut self, va_space: u64, keep_phys: u64) {
+        if va_space == 0 {
+            return;
+        }
+        for slot in self.quarantined_pdbs.iter_mut() {
+            if let Some(q) = *slot {
+                if q.va_space_handle == va_space && (keep_phys == 0 || q.phys_address != keep_phys)
+                {
+                    *slot = None;
+                }
+            }
+        }
+        for vas in self.address_spaces.iter_mut().flatten() {
+            if vas.handle == va_space {
+                vas.has_unstopped_channels = false;
+                vas.unstopped_pdb_phys = 0;
+            }
+        }
+    }
+
+    /// Detaches any `va_space`-scoped unstopped-PDB quarantine records to GPU-level retention
+    /// so they remain pinned until confirmed GPU quiescence.
+    pub fn detach_quarantined_pdbs_for_vas(&mut self, va_space: u64) {
+        if va_space == 0 {
+            return;
+        }
+        for slot in self.quarantined_pdbs.iter_mut().flatten() {
+            if slot.va_space_handle == va_space {
+                slot.va_space_handle = 0;
+            }
+        }
+        for vas in self.address_spaces.iter_mut().flatten() {
+            if vas.handle == va_space {
+                vas.has_unstopped_channels = false;
+                vas.unstopped_pdb_phys = 0;
+            }
+        }
+    }
+
     pub fn has_quarantined_allocs_for_vas(&self, va_space: u64) -> bool {
         if va_space == 0 {
             return false;
@@ -2479,6 +2655,16 @@ impl UvmInterfaceRegistry {
                 }
             }
         }
+        for slot in self.quarantined_pdbs.iter_mut() {
+            if slot.is_some_and(|q| q.gpu_id == gpu_id) {
+                *slot = None;
+            }
+        }
+        for g in self.gpus.iter_mut().flatten() {
+            if g.desc.gpu_id == gpu_id {
+                g.pma_quarantine_overflow = false;
+            }
+        }
         let devices = &self.devices;
         let gpus = &self.gpus;
         for vas in self.address_spaces.iter_mut().flatten() {
@@ -2490,6 +2676,8 @@ impl UvmInterfaceRegistry {
                 .is_some_and(|g| g.desc.gpu_id == gpu_id);
             if owned_by_gpu {
                 vas.has_quarantine_overflow = false;
+                vas.has_unstopped_channels = false;
+                vas.unstopped_pdb_phys = 0;
             }
         }
     }
@@ -2503,6 +2691,12 @@ impl UvmInterfaceRegistry {
                 self.quarantined_allocs[idx] = None;
             }
         }
+        for slot in self.quarantined_pdbs.iter_mut() {
+            *slot = None;
+        }
+        for g in self.gpus.iter_mut().flatten() {
+            g.pma_quarantine_overflow = false;
+        }
         for idx in 0..MAX_UVM_ALLOCS {
             if let Some(a) = self.allocs[idx] {
                 if a.quarantined {
@@ -2513,6 +2707,8 @@ impl UvmInterfaceRegistry {
         }
         for vas in self.address_spaces.iter_mut().flatten() {
             vas.has_quarantine_overflow = false;
+            vas.has_unstopped_channels = false;
+            vas.unstopped_pdb_phys = 0;
         }
     }
 
@@ -3189,6 +3385,37 @@ impl UvmInterfaceRegistry {
         Ok((size >> 12) as u32)
     }
 
+    fn next_unquarantined_pma_page(
+        &self,
+        gpu_id: u32,
+        mut cursor: u64,
+        page_size: u64,
+        fb_size_bytes: u64,
+    ) -> Option<(u64, u64)> {
+        loop {
+            let aligned = cursor.checked_add(page_size - 1)? & !(page_size - 1);
+            let next = aligned.checked_add(page_size)?;
+            if fb_size_bytes != 0 && next > fb_size_bytes {
+                return None;
+            }
+            let mut bumped = false;
+            for q in self.quarantined_pdbs.iter().flatten() {
+                if q.gpu_id != gpu_id || q.bytes == 0 {
+                    continue;
+                }
+                let q_end = q.phys_address.saturating_add(q.bytes);
+                if aligned < q_end && q.phys_address < next {
+                    cursor = q_end;
+                    bumped = true;
+                    break;
+                }
+            }
+            if !bumped {
+                return Some((aligned, next));
+            }
+        }
+    }
+
     /// `nvUvmInterfacePmaAllocPages` (`nv_uvm_interface.c:450-474`).
     pub fn pma_alloc_pages(&mut self, pma: u64, page_size: u64, out_pages: &mut [u64]) -> NvStatus {
         let Some(gpu_idx) = self
@@ -3200,33 +3427,38 @@ impl UvmInterfaceRegistry {
         else {
             return NV_ERR_INVALID_OBJECT_HANDLE;
         };
-        let Some(gpu) = self.gpus[gpu_idx].as_mut() else {
+        let Some(gpu) = self.gpus[gpu_idx].as_ref() else {
             return NV_ERR_GPU_UUID_NOT_FOUND;
         };
         if page_size == 0 || !page_size.is_power_of_two() || out_pages.is_empty() {
             return NvStatus::INVALID_ARGUMENT;
         }
-        // Preflight overflow & VRAM bounds before mutating `pma_next_phys` or `out_pages`.
-        let mut cursor = gpu.pma_next_phys;
+        if gpu.pma_quarantine_overflow {
+            return NV_ERR_INSUFFICIENT_RESOURCES;
+        }
+        let gpu_id = gpu.desc.gpu_id;
+        let fb_size_bytes = gpu.desc.fb_size_bytes;
+        let start_cursor = gpu.pma_next_phys;
+        // Preflight overflow, VRAM bounds, and quarantined PDB overlap before mutating `pma_next_phys`.
+        let mut cursor = start_cursor;
         for _ in 0..out_pages.len() {
-            let Some(aligned) = cursor
-                .checked_add(page_size - 1)
-                .map(|v| v & !(page_size - 1))
+            let Some((_, next)) =
+                self.next_unquarantined_pma_page(gpu_id, cursor, page_size, fb_size_bytes)
             else {
                 return NV_ERR_INSUFFICIENT_RESOURCES;
             };
-            let Some(next) = aligned.checked_add(page_size) else {
-                return NV_ERR_INSUFFICIENT_RESOURCES;
-            };
-            if gpu.desc.fb_size_bytes != 0 && next > gpu.desc.fb_size_bytes {
-                return NV_ERR_INSUFFICIENT_RESOURCES;
-            }
             cursor = next;
         }
+        cursor = start_cursor;
         for slot in out_pages.iter_mut() {
-            let aligned = (gpu.pma_next_phys + page_size - 1) & !(page_size - 1);
+            let (aligned, next) = self
+                .next_unquarantined_pma_page(gpu_id, cursor, page_size, fb_size_bytes)
+                .unwrap();
             *slot = aligned;
-            gpu.pma_next_phys = aligned + page_size;
+            cursor = next;
+        }
+        if let Some(gpu) = self.gpus[gpu_idx].as_mut() {
+            gpu.pma_next_phys = cursor;
         }
         NvStatus::OK
     }
@@ -3718,8 +3950,9 @@ mod tests {
         assert_eq!(reg.register_uvm_callbacks(0xfeed_face), NV_ERR_IN_USE);
         assert!(reg.uvm_callbacks_registered());
 
-        reg.add_probed_gpu(UvmGpuDescriptor::tesla_v100_32gb(uuid0))
-            .unwrap();
+        let mut v100_0 = UvmGpuDescriptor::tesla_v100_32gb(uuid0);
+        v100_0.bar0_vaddr = 0x1000;
+        reg.add_probed_gpu(v100_0).unwrap();
         reg.add_probed_gpu(UvmGpuDescriptor::tesla_v100_32gb(uuid1))
             .unwrap();
 
@@ -5223,5 +5456,141 @@ mod tests {
         assert!(reg.vas_has_teardown_failed_channel(vas, 9, 0x9000));
         assert_eq!(reg.purge_teardown_failed_channels(9), 1);
         assert!(!reg.vas_has_teardown_failed_channel(vas, 9, 0x9000));
+    }
+
+    #[test]
+    fn set_page_directory_rejects_zero_phys_address_without_mutating_registry() {
+        let mut reg = UvmInterfaceRegistry::new(false, false);
+        let uuid = [0x91; 16];
+        reg.add_probed_gpu(UvmGpuDescriptor::tesla_v100_32gb(uuid))
+            .unwrap();
+        let (s, _) = reg.session_create().unwrap();
+        let d = reg.device_create(s, &uuid).unwrap();
+        let (vas, _) = reg
+            .address_space_create(d, 0x1000_0000, 0x1_0000_0000, false)
+            .unwrap();
+        assert_eq!(
+            reg.set_page_directory(vas, 0x20_0000, 512, true, 0),
+            Ok(0x20_0000)
+        );
+        // Zero physical address must be rejected by both validate and set without mutating state.
+        assert_eq!(
+            reg.validate_set_page_directory(vas, 0, 512),
+            Err(NvStatus::INVALID_ARGUMENT)
+        );
+        assert_eq!(
+            reg.set_page_directory(vas, 0, 512, true, 0),
+            Err(NvStatus::INVALID_ARGUMENT)
+        );
+        // Existing page directory remains intact.
+        let slot = reg
+            .address_spaces
+            .iter()
+            .flatten()
+            .find(|s| s.handle == vas)
+            .unwrap();
+        assert_eq!(slot.page_dir_phys, Some(0x20_0000));
+    }
+
+    #[test]
+    fn get_ecc_info_rejects_ecc_enabled_without_valid_backing_and_keeps_disabled_ok() {
+        use crate::gpu::legacy_hal::chip::{profile_for_chip, ChipId};
+
+        let mut reg = UvmInterfaceRegistry::new(false, false);
+        let uuid_ecc_on = [0x92; 16];
+        let uuid_ecc_off = [0x93; 16];
+        let uuid_v100_bar0 = [0x94; 16];
+
+        // ECC-enabled Pascal GPU with bar0_vaddr == 0 has no ECC backing -> NV_ERR_NOT_SUPPORTED.
+        let mut gp100_on = UvmGpuDescriptor::for_legacy_chip(
+            uuid_ecc_on,
+            0x15f8_10de,
+            16 * 1024 * 1024 * 1024,
+            profile_for_chip(ChipId::Gp100),
+            LegacyUvmGeometry {
+                ecc_enabled: true,
+                ..LegacyUvmGeometry::default()
+            },
+        );
+        gp100_on.live_probe = true;
+        reg.add_probed_gpu(gp100_on).unwrap();
+
+        // ECC-disabled Pascal GPU works normally with b_ecc_enabled == 0.
+        let mut gp100_off = UvmGpuDescriptor::for_legacy_chip(
+            uuid_ecc_off,
+            0x15f8_10de,
+            16 * 1024 * 1024 * 1024,
+            profile_for_chip(ChipId::Gp100),
+            LegacyUvmGeometry {
+                ecc_enabled: false,
+                ..LegacyUvmGeometry::default()
+            },
+        );
+        gp100_off.live_probe = true;
+        reg.add_probed_gpu(gp100_off).unwrap();
+
+        // ECC-enabled GV100 with live BAR0 backing returns valid nonzero mask + non-null pointers.
+        let mut v100 = UvmGpuDescriptor::tesla_v100_32gb(uuid_v100_bar0);
+        v100.bar0_vaddr = 0x2000;
+        reg.add_probed_gpu(v100).unwrap();
+
+        let (s, _) = reg.session_create().unwrap();
+        let d_on = reg.device_create(s, &uuid_ecc_on).unwrap();
+        let d_off = reg.device_create(s, &uuid_ecc_off).unwrap();
+        let d_v100 = reg.device_create(s, &uuid_v100_bar0).unwrap();
+
+        assert_eq!(reg.get_ecc_info(d_on), Err(NV_ERR_NOT_SUPPORTED));
+        let off = reg.get_ecc_info(d_off).unwrap();
+        assert_eq!(off.b_ecc_enabled, 0);
+        assert_eq!(off.ecc_mask, 0);
+        assert!(off.ecc_read_location.is_null());
+        assert!(off.ecc_error_notifier.is_null());
+
+        let v = reg.get_ecc_info(d_v100).unwrap();
+        assert_eq!(v.b_ecc_enabled, 1);
+        assert_ne!(v.ecc_mask, 0);
+        assert!(!v.ecc_read_location.is_null());
+        assert!(!v.ecc_error_notifier.is_null());
+    }
+
+    #[test]
+    fn quarantine_unstopped_pdb_pins_candidate_backing_until_stop_or_quiescence() {
+        let mut reg = UvmInterfaceRegistry::new(false, false);
+        let uuid = [0x95; 16];
+        let mut desc = UvmGpuDescriptor::tesla_v100_32gb(uuid);
+        desc.gpu_id = 11;
+        desc.live_probe = true;
+        reg.add_probed_gpu(desc).unwrap();
+        reg.set_gpu_pma_base(&uuid, 0x100_0000);
+        let (s, _) = reg.session_create().unwrap();
+        let d = reg.device_create(s, &uuid).unwrap();
+        let (vas, _) = reg
+            .address_space_create(d, 0x1000_0000, 0x1_0000_0000, false)
+            .unwrap();
+        reg.set_vas_hw_pdb(vas, 0x5000, 0x6000);
+
+        // Quarantine candidate PDB at 0x100_0000 (128 KiB) as unstopped on GPU 11.
+        assert!(reg.quarantine_unstopped_pdb(vas, 11, 0x100_0000, 0x2_0000));
+        assert!(reg.vas_has_unstopped_channels(vas));
+        assert_eq!(reg.vas_unstopped_pdb_phys(vas), 0x100_0000);
+        assert_eq!(reg.vas_hw_info(vas).unwrap().2, 0x100_0000);
+
+        // PMA must skip past [0x100_0000 .. 0x102_0000) while quarantined.
+        let mut pages = [0u64; 1];
+        assert_eq!(reg.pma_alloc_pages(d, 0x1_0000, &mut pages), NvStatus::OK);
+        assert_eq!(pages[0], 0x102_0000);
+
+        // Detaching on unconfirmed teardown keeps the PDB pinned at GPU scope until quiescence.
+        reg.detach_quarantined_pdbs_for_vas(vas);
+        assert!(!reg.vas_has_unstopped_channels(vas));
+        reg.gpus[0].as_mut().unwrap().pma_next_phys = 0x100_0000;
+        assert_eq!(reg.pma_alloc_pages(d, 0x1_0000, &mut pages), NvStatus::OK);
+        assert_eq!(pages[0], 0x102_0000);
+
+        // Confirmed GPU quiescence releases the pinned PDB range.
+        reg.reclaim_quarantined_allocs_for_gpu(11);
+        reg.gpus[0].as_mut().unwrap().pma_next_phys = 0x100_0000;
+        assert_eq!(reg.pma_alloc_pages(d, 0x1_0000, &mut pages), NvStatus::OK);
+        assert_eq!(pages[0], 0x100_0000);
     }
 }

@@ -967,6 +967,10 @@ pub struct Channel {
     /// True once `schedule` (or `schedule_joined`) has executed the enable/disable-ref step for
     /// this channel in the current scheduled lifetime (cleared on RC recovery or channel stop).
     pub enable_staged: bool,
+    /// True when an already-scheduled channel was hardware-disabled by `stop_channel_context`
+    /// (e.g. UVM bind rollback after a failed TLB flush) so a successful registration retry
+    /// re-enables it in hardware and `CMD_SCHEDULE` does not skip enabling.
+    pub reenable_on_bind: bool,
     /// Physical channel +0x3b0 (allocation flags bit 6): skips schedule-at-allocation
     /// and skips the `_nv028267rm` teardown ops on channel stop.
     pub flag_3b0: bool,
@@ -2047,6 +2051,7 @@ impl<A: RmAlloc> Table<A> {
             enabled: false,
             on_runlist: false,
             enable_staged: false,
+            reenable_on_bind: false,
             flag_3b0,
             rm_group,
             retire_pending: false,
@@ -2103,6 +2108,7 @@ impl<A: RmAlloc> Table<A> {
             channel.enabled = true;
             channel.on_runlist = true;
             channel.enable_staged = true;
+            channel.reenable_on_bind = false;
         }
         self.submit_runlist(engine, channel.gpu, channel.runlist)
     }
@@ -3079,6 +3085,7 @@ impl<A: RmAlloc> Table<A> {
         let mut was_enabled = [0u64; 2];
         let mut was_on_runlist = [0u64; 2];
         let mut was_enable_staged = [0u64; 2];
+        let mut was_reenable_on_bind = [0u64; 2];
         let mut did_dec_disable = [0u64; 2];
         let set_bit = |bits: &mut [u64; 2], idx: usize| {
             if idx < MAX_GROUP_CHANNELS {
@@ -3104,6 +3111,9 @@ impl<A: RmAlloc> Table<A> {
             }
             if channel.enable_staged {
                 set_bit(&mut was_enable_staged, touched);
+            }
+            if channel.reenable_on_bind {
+                set_bit(&mut was_reenable_on_bind, touched);
             }
             let need_bind = !(group_was_pending && channel.bound && channel.on_runlist);
             let need_enable = !skip_enable && !(group_was_pending && channel.enable_staged);
@@ -3138,6 +3148,7 @@ impl<A: RmAlloc> Table<A> {
                     channel.enabled = true;
                 }
                 channel.enable_staged = true;
+                channel.reenable_on_bind = false;
             }
             touched += 1;
         }
@@ -3153,6 +3164,7 @@ impl<A: RmAlloc> Table<A> {
                 &was_enabled,
                 &was_on_runlist,
                 &was_enable_staged,
+                &was_reenable_on_bind,
                 &did_dec_disable,
             );
             return err;
@@ -3177,6 +3189,7 @@ impl<A: RmAlloc> Table<A> {
                 &was_enabled,
                 &was_on_runlist,
                 &was_enable_staged,
+                &was_reenable_on_bind,
                 &did_dec_disable,
             );
         } else if let Some(group) = self.group_mut(client, handle) {
@@ -3198,6 +3211,7 @@ impl<A: RmAlloc> Table<A> {
         was_enabled: &[u64; 2],
         was_on_runlist: &[u64; 2],
         was_enable_staged: &[u64; 2],
+        was_reenable_on_bind: &[u64; 2],
         did_dec_disable: &[u64; 2],
     ) {
         let get_bit = |bits: &[u64; 2], idx: usize| -> bool {
@@ -3220,6 +3234,7 @@ impl<A: RmAlloc> Table<A> {
                 channel.disables = channel.disables.saturating_add(1);
             }
             channel.enable_staged = get_bit(was_enable_staged, m);
+            channel.reenable_on_bind = get_bit(was_reenable_on_bind, m);
             if !get_bit(was_bound, m) && channel.bound {
                 let _ = engine.unbind(channel.gpu, channel.id);
                 channel.bound = false;
@@ -3636,6 +3651,7 @@ impl<A: RmAlloc> Table<A> {
                     ch.enabled = false;
                     ch.on_runlist = false;
                     ch.enable_staged = false;
+                    ch.reenable_on_bind = false;
                     ch.disables = ch.disables.saturating_add(1);
                     let _ = engine.disable(gpu, chid);
                 }
@@ -4207,6 +4223,7 @@ impl<A: RmAlloc> Table<A> {
             if let Some(channel) = self.channels[index].as_mut() {
                 channel.enabled = false;
                 channel.enable_staged = false;
+                channel.reenable_on_bind = false;
             }
             if let Some(group_id) = group_id {
                 let preempt_st = engine.preempt_group(gpu, group_id, true, None);
@@ -4533,6 +4550,65 @@ impl<A: RmAlloc> Table<A> {
             }
             None => false,
         }
+    }
+
+    /// Reflects a hardware channel disable+eviction performed by `stop_channel_context`
+    /// (e.g. UVM registration rollback on failed TLB flush) into RM scheduling state:
+    /// clears `context_bound`, marks any previously scheduled channel disabled with
+    /// `reenable_on_bind = true`, and flags `group.schedule_pending` on in-use groups so
+    /// either a successful registration retry or an explicit `CMD_SCHEDULE` restores it.
+    pub fn mark_channel_stopped_evicted(&mut self, client: u32, channel: u32) -> bool {
+        let Some(ch) = self.channel_mut(client, channel) else {
+            return false;
+        };
+        ch.context_bound = false;
+        let group_handle = ch.group;
+        let was_scheduled = ch.enabled || ch.enable_staged || ch.reenable_on_bind;
+        if was_scheduled {
+            ch.enabled = false;
+            ch.enable_staged = false;
+            ch.reenable_on_bind = true;
+            if let Some(group) = self.group_mut(client, group_handle) {
+                if group.in_use {
+                    group.schedule_pending = true;
+                }
+            }
+        }
+        true
+    }
+
+    /// Returns `true` when `(client, channel)` was hardware-disabled by `stop_channel_context`
+    /// after being scheduled and must be re-enabled once UVM bind + TLB flush succeed.
+    pub fn channel_needs_reenable_on_bind(&self, client: u32, channel: u32) -> bool {
+        self.channel(client, channel)
+            .is_some_and(|ch| !ch.retire_pending && ch.reenable_on_bind && ch.disables == 0)
+    }
+
+    /// Records that a channel disabled by `stop_channel_context` has been hardware re-enabled
+    /// after a successful UVM registration retry, clearing `group.schedule_pending` once every
+    /// non-retired member of the group is staged again.
+    pub fn mark_channel_reenabled(&mut self, client: u32, channel: u32) -> bool {
+        let group_handle = match self.channel_mut(client, channel) {
+            Some(ch) => {
+                ch.enabled = true;
+                ch.enable_staged = true;
+                ch.reenable_on_bind = false;
+                ch.group
+            }
+            None => return false,
+        };
+        let all_staged = self
+            .channels
+            .iter()
+            .flatten()
+            .filter(|ch| !ch.retire_pending && ch.client == client && ch.group == group_handle)
+            .all(|ch| ch.enable_staged);
+        if all_staged {
+            if let Some(group) = self.group_mut(client, group_handle) {
+                group.schedule_pending = false;
+            }
+        }
+        true
     }
 
     /// What `nvGpuOpsRetainChannel` reads of a user channel.
@@ -4869,6 +4945,7 @@ mod unit_tests {
                 enabled: false,
                 on_runlist: false,
                 enable_staged: false,
+                reenable_on_bind: false,
                 context_bound: false,
                 rm_group: 0,
                 retire_pending: false,
@@ -5141,6 +5218,7 @@ mod unit_tests {
             enabled: false,
             on_runlist: false,
             enable_staged: false,
+            reenable_on_bind: false,
             context_bound: false,
             rm_group: 0,
             retire_pending: false,
@@ -5325,6 +5403,7 @@ mod unit_tests {
             enabled: false,
             on_runlist: false,
             enable_staged: false,
+            reenable_on_bind: false,
             context_bound: false,
             rm_group: 0,
             retire_pending: false,
@@ -5553,6 +5632,7 @@ mod unit_tests {
                 enabled: true,
                 on_runlist: true,
                 enable_staged: true,
+                reenable_on_bind: false,
                 context_bound: false,
                 rm_group: 0,
                 retire_pending: false,
@@ -5796,6 +5876,7 @@ mod unit_tests {
             enabled: true,
             on_runlist: true,
             enable_staged: true,
+            reenable_on_bind: false,
             context_bound: false,
             rm_group: 0,
             retire_pending: false,
@@ -5872,6 +5953,7 @@ mod unit_tests {
             enabled: true,
             on_runlist: true,
             enable_staged: true,
+            reenable_on_bind: false,
             context_bound: false,
             rm_group: 0,
             retire_pending: false,
@@ -6203,6 +6285,7 @@ mod unit_tests {
             enabled: true,
             on_runlist: true,
             enable_staged: true,
+            reenable_on_bind: false,
             context_bound: false,
             rm_group: 0,
             retire_pending: false,
@@ -6244,6 +6327,7 @@ mod unit_tests {
             enabled: true,
             on_runlist: true,
             enable_staged: true,
+            reenable_on_bind: false,
             context_bound: false,
             rm_group: 0,
             retire_pending: false,
@@ -6285,5 +6369,62 @@ mod unit_tests {
                 scatter_id: 0,
             }
         ));
+    }
+
+    #[test]
+    fn stop_channel_evicted_reflects_disable_and_allows_retry_or_reschedule() {
+        let client = 0xc1d0_0099;
+        let group = 0x9900_0001;
+        let chan = 0x9900_0002;
+        let resolver = DummyResolver;
+        let make_scheduled = || {
+            let mut table = Table::new();
+            seed_group_and_channel(&mut table, client, group, chan);
+            let mut eng = ScheduleRetryEngine::new(None);
+            assert_eq!(
+                table.schedule(&mut eng, &resolver, client, group, &[1, 0, 0]),
+                status::OK
+            );
+            assert!(table.set_context_bound(client, chan, true));
+            table
+        };
+
+        // Path A: registration retry path via `mark_channel_reenabled`.
+        let mut t1 = make_scheduled();
+        assert!(t1.mark_channel_stopped_evicted(client, chan));
+        let ch = t1.channel(client, chan).unwrap();
+        assert!(!ch.context_bound);
+        assert!(!ch.enabled);
+        assert!(!ch.enable_staged);
+        assert!(ch.reenable_on_bind);
+        assert!(t1.channel_needs_reenable_on_bind(client, chan));
+        assert!(t1.group(client, group).unwrap().schedule_pending);
+
+        // Repeated stop preserves reenable_on_bind across multiple failed flush retries.
+        assert!(t1.mark_channel_stopped_evicted(client, chan));
+        assert!(t1.channel_needs_reenable_on_bind(client, chan));
+
+        assert!(t1.mark_channel_reenabled(client, chan));
+        let ch = t1.channel(client, chan).unwrap();
+        assert!(ch.enabled);
+        assert!(ch.enable_staged);
+        assert!(!ch.reenable_on_bind);
+        assert!(!t1.channel_needs_reenable_on_bind(client, chan));
+        assert!(!t1.group(client, group).unwrap().schedule_pending);
+
+        // Path B: explicit CMD_SCHEDULE (`[1, 0, 0]`) must NOT return early and must re-enable.
+        let mut t2 = make_scheduled();
+        assert!(t2.mark_channel_stopped_evicted(client, chan));
+        let mut eng = ScheduleRetryEngine::new(None);
+        assert_eq!(
+            t2.schedule(&mut eng, &resolver, client, group, &[1, 0, 0]),
+            status::OK
+        );
+        assert_eq!(eng.enables, 1);
+        let ch2 = t2.channel(client, chan).unwrap();
+        assert!(ch2.enabled);
+        assert!(ch2.enable_staged);
+        assert!(!ch2.reenable_on_bind);
+        assert!(!t2.group(client, group).unwrap().schedule_pending);
     }
 }

@@ -4824,7 +4824,7 @@ fn register_channel_keeps_mappings_when_bind_flush_fails_and_stop_unconfirmed() 
         "must mark GPU VA space unstopped when RM channel remains bound: {log:?}"
     );
     // The channel's resource VA remains occupied in the VA space so later ranges cannot
-    // overwrite the kept PTEs.
+    // overwrite the kept PTEs while the old GPU VA space is still registered.
     assert_ne!(
         range(
             &mut file,
@@ -4833,6 +4833,47 @@ fn register_channel_keeps_mappings_when_bind_flush_fails_and_stop_unconfirmed() 
             0x1000_0000,
             0x1000
         ),
+        0
+    );
+
+    // Detaching the old GPU VA space must keep the old page tree untouched (no unmap of the
+    // retained channel resource) while releasing the retained RangeKind::Channel bookkeeping
+    // so the reusable VaSpace can re-register and reuse the fixed window.
+    assert_eq!(
+        call(
+            &mut file,
+            &mut mock,
+            ioctl::UVM_UNREGISTER_GPU_VASPACE,
+            &[(0, &UUID_A)]
+        )
+        .0,
+        0
+    );
+    let detach_log = mock.taken();
+    assert!(
+        detach_log.iter().any(|e| e == "keep_gpu_va_space 101"),
+        "expected keep_gpu_va_space for unstopped old tree: {detach_log:?}"
+    );
+    assert!(
+        !detach_log
+            .iter()
+            .any(|e| e.starts_with("unmap_channel_resource ")),
+        "must not unmap retained channel resources on kept old tree: {detach_log:?}"
+    );
+    assert!(
+        file.va_space()
+            .unwrap()
+            .ranges()
+            .all(|r| !matches!(r.kind, RangeKind::Channel { .. })),
+        "retained RangeKind::Channel bookkeeping must be cleared when old GPU VA space detaches"
+    );
+
+    // Re-registering a fresh GPU VA space and reusing the exact same window now succeeds.
+    mock.fail = None;
+    mock.keep_channel_mappings_on_bind_fail = false;
+    assert_eq!(register_va_space(&mut file, &mut mock, &UUID_A), 0);
+    assert_eq!(
+        register_channel(&mut file, &mut mock, &UUID_A, 0x44, 0x1000_0000, 0x10_0000),
         0
     );
 }

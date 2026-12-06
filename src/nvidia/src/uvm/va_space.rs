@@ -518,6 +518,7 @@ pub enum RangeKind {
     Channel {
         gpu: u8,
         ref_count: u32,
+        retained_unstopped_refs: u32,
         runlist_id: u32,
         tsg: Option<u32>,
         descriptor: u64,
@@ -1390,6 +1391,7 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
                 self.detach_channel(backend, index, keep)?;
             }
         }
+        self.release_retained_unstopped_channel_ranges(gpu);
         self.unmap_maps_within(backend, gpu, (!keep).then_some(token), 0, u64::MAX)?;
         for range in self.ranges[..self.range_count].iter_mut().flatten() {
             let length = range.end - range.start + 1;
@@ -1948,6 +1950,7 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
         // Error paths: drop the range references taken above and the retained channel, unless
         // a bound RM channel could not be confirmed stopped (keep its ranges/PTEs in place).
         if backend.gpu_va_space_keeps_channel_mappings(token) {
+            self.retain_unstopped_channel_ranges(&channel);
             self.hold_unstopped(backend, channel.gpu)?;
         } else {
             self.release_channel_ranges(backend, &channel)?;
@@ -1998,6 +2001,7 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
                     runlist_id,
                     tsg,
                     descriptor,
+                    ..
                 } = &mut range.kind
                 {
                     if *owner == gpu
@@ -2032,12 +2036,68 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
         let kind = RangeKind::Channel {
             gpu,
             ref_count: 1,
+            retained_unstopped_refs: 0,
             runlist_id: info.runlist_id,
             tsg: info.tsg,
             descriptor: resource.descriptor,
         };
         self.insert(start, start + resource.size - 1, kind)?;
         Ok((start, true))
+    }
+
+    /// Records range references retained by a failed `register_channel` whose RM channel
+    /// stop was unconfirmed (and therefore was not stored in `self.channels`) so
+    /// `remove_gpu_va_space` can release the `RangeKind::Channel` reservations without
+    /// unmapping the kept old page tree.
+    fn retain_unstopped_channel_ranges(&mut self, channel: &Channel) {
+        for &start in &channel.ranges[..channel.resource_count] {
+            let Some(index) = self.find(start) else {
+                continue;
+            };
+            let Some(mut range) = self.ranges[index] else {
+                continue;
+            };
+            let RangeKind::Channel {
+                retained_unstopped_refs,
+                ..
+            } = &mut range.kind
+            else {
+                continue;
+            };
+            *retained_unstopped_refs = retained_unstopped_refs.saturating_add(1);
+            self.ranges[index] = Some(range);
+        }
+    }
+
+    /// Releases `RangeKind::Channel` range references retained by failed channel registrations
+    /// on `gpu` when detaching its old GPU VA space, without calling `unmap_channel_resource`.
+    fn release_retained_unstopped_channel_ranges(&mut self, gpu: u8) {
+        let mut idx = self.range_count;
+        while idx > 0 {
+            idx -= 1;
+            let Some(mut range) = self.ranges[idx] else {
+                continue;
+            };
+            let RangeKind::Channel {
+                gpu: owner,
+                ref_count,
+                retained_unstopped_refs,
+                ..
+            } = &mut range.kind
+            else {
+                continue;
+            };
+            if *owner != gpu || *retained_unstopped_refs == 0 {
+                continue;
+            }
+            *ref_count = ref_count.saturating_sub(*retained_unstopped_refs);
+            *retained_unstopped_refs = 0;
+            if *ref_count == 0 {
+                self.remove_range(idx);
+            } else {
+                self.ranges[idx] = Some(range);
+            }
+        }
     }
 
     /// `destroy_va_ranges` of `uvm_user_channel_detach`.

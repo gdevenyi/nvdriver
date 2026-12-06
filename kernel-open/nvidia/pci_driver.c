@@ -26,6 +26,7 @@ extern int nv_rs_gpu_pm_suspend_begin(void *storage, u32 action,
 extern void nv_rs_gpu_pm_suspend_rollback(void *storage);
 extern int nv_rs_gpu_pm_resume_begin(void *storage, u32 *out_flags,
                                      u32 *out_gpu_id);
+extern void nv_rs_gpu_pm_resume_fail(void *storage);
 extern void nv_rs_gpu_pm_resume_finish(void *storage);
 extern int nv_rs_gpu_pm_runtime_suspend(void *storage, bool runtime_was_active);
 extern int nv_rs_gpu_pm_runtime_resume(void *storage, u32 *out_flags);
@@ -63,22 +64,12 @@ static bool nv_rs_pci_bus_nb_registered;
 static void nv_rs_unbound_uvm_work_fn(struct work_struct *work);
 static DECLARE_DELAYED_WORK(nv_rs_unbound_uvm_work, nv_rs_unbound_uvm_work_fn);
 
-/* Requires physical proof that the PCI function is disconnected (either the PCI
- * core marked the device disconnected or config-space Vendor ID is unreachable /
- * 0xffff) so orderly device-model removal of a still-present GPU cannot release
- * retained backing while teardown or DMA remains unconfirmed. */
+/* Requires permanent disconnection established by the PCI core so a transient
+ * config-space error or 0xffff read on a still-present GPU cannot discard
+ * pending teardown or release quarantined backing prematurely. */
 static bool nv_rs_pci_confirmed_disconnected(struct pci_dev *pdev)
 {
-    u16 vid = 0;
-
-    if (!pdev)
-        return false;
-    if (pci_dev_is_disconnected(pdev))
-        return true;
-    if (!pdev->bus)
-        return false;
-    return pci_read_config_word(pdev, PCI_VENDOR_ID, &vid) != PCIBIOS_SUCCESSFUL ||
-           vid == 0xffff;
+    return pdev && pci_dev_is_disconnected(pdev);
 }
 
 static void nv_rs_unbound_uvm_work_fn(struct work_struct *work)
@@ -690,6 +681,15 @@ static int nv_rs_pm_do_suspend(struct device *dev, u32 action)
         }
         return 0;
     }
+    if (decision == 2) {
+        /* Prior system resume failed before recovery completed; do not count this as a
+         * nested suspension (suspend_count stays 0) so the next resume performs full
+         * BAR0 verification, pending teardown retry, and engine restart. */
+        pci_clear_master(pdev);
+        pci_save_state(pdev);
+        pci_set_power_state(pdev, PCI_D3hot);
+        return 0;
+    }
 
     /* Notify modeset first (nv.c:4527), then quiesce runtime engines/channels. */
     nv_rs_modeset_notify_suspend(gpu_id);
@@ -740,6 +740,7 @@ static int nv_rs_pm_do_resume(struct device *dev)
     error = pci_enable_device_mem(pdev);
     if (error) {
         dev_err(dev, "pci_enable_device_mem failed on PM resume (%d)\n", error);
+        nv_rs_gpu_pm_resume_fail(gpu);
         return -EIO;
     }
     pci_clear_master(pdev);
@@ -748,6 +749,7 @@ static int nv_rs_pm_do_resume(struct device *dev)
     if (error) {
         dev_err(dev, "GPU BAR0 PMC_BOOT_0 verification failed on PM resume (%d)\n", error);
         pci_disable_device(pdev);
+        nv_rs_gpu_pm_resume_fail(gpu);
         return -EIO;
     }
 #ifndef NV_RS_PCI_TEST_EDU
@@ -760,6 +762,7 @@ static int nv_rs_pm_do_resume(struct device *dev)
             dev_err(dev, "pending teardown retry failed on PM resume (%d); keeping bus master off\n",
                     error);
             pci_disable_device(pdev);
+            nv_rs_gpu_pm_resume_fail(gpu);
             return -EIO;
         }
     }
@@ -779,6 +782,7 @@ static int nv_rs_pm_do_resume(struct device *dev)
             dev_err(dev, "runtime engine bring-up failed on PM resume (%d)\n", error);
             pci_clear_master(pdev);
             pci_disable_device(pdev);
+            nv_rs_gpu_pm_resume_fail(gpu);
             return -EIO;
         }
     }

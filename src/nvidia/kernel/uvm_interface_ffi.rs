@@ -21,7 +21,7 @@ use nv_rs_core::uvm::interface_abi::{
 };
 use nv_rs_core::uvm::interface_dispatch::{
     LegacyUvmGeometry, UvmGpuDescriptor, UvmGpuPlatformInfo, UvmInterfaceRegistry,
-    NV_ERR_NOT_SUPPORTED,
+    NV_ERR_INSUFFICIENT_RESOURCES, NV_ERR_NOT_SUPPORTED,
 };
 
 unsafe extern "C" {
@@ -433,7 +433,31 @@ unsafe fn teardown_vas_in_registry(iface: &mut UvmInterfaceRegistry, va_space: u
     while let Some(gpu_va) = iface.next_live_hw_mapped_alloc_in_vas(va_space) {
         let _ = unsafe { unmap_and_free_alloc(iface, va_space, gpu_va) };
     }
-    unsafe { reclaim_or_detach_vas_quarantine(iface, va_space) }
+    let hw_info = iface.vas_hw_info(va_space);
+    let has_failed_ch = hw_info.is_some_and(|(gpu_id, _, pde3, _)| {
+        iface.vas_has_teardown_failed_channel(va_space, gpu_id, pde3)
+    });
+    let unstopped_pdb = iface.vas_unstopped_pdb_phys(va_space);
+    let has_unstopped = iface.vas_has_unstopped_channels(va_space);
+    if has_failed_ch {
+        iface.detach_quarantined_allocs_for_vas(va_space);
+        iface.detach_quarantined_pdbs_for_vas(va_space);
+        return false;
+    }
+    let allocs_reclaimed = unsafe { reclaim_or_detach_vas_quarantine(iface, va_space) };
+    if unstopped_pdb != 0 || has_unstopped {
+        if let Some((gpu_id, _, _, _)) = hw_info {
+            let flushed = unstopped_pdb == 0
+                || unsafe { crate::rmapi_node::uvm_hw_flush_vas_tlb(gpu_id, unstopped_pdb) };
+            if flushed && allocs_reclaimed {
+                iface.release_vas_unstopped_pdb(va_space, 0);
+                return true;
+            }
+        }
+        iface.detach_quarantined_pdbs_for_vas(va_space);
+        return false;
+    }
+    allocs_reclaimed
 }
 
 #[unsafe(no_mangle)]
@@ -663,7 +687,25 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_get_ecc_info(
                 *out_info = info;
                 NvStatus::OK.0
             }
-            Err(st) => st.0,
+            Err(st) => {
+                #[cfg(not(test))]
+                if st == NV_ERR_NOT_SUPPORTED {
+                    unsafe extern "C" {
+                        fn nv_rs_disable_ecc() -> bool;
+                    }
+                    if nv_rs_disable_ecc() {
+                        *out_info = UvmGpuEccInfo {
+                            ecc_mask: 0,
+                            ecc_offset: 0,
+                            ecc_read_location: ptr::null_mut(),
+                            ecc_error_notifier: ptr::null_mut(),
+                            b_ecc_enabled: 0,
+                        };
+                        return NvStatus::OK.0;
+                    }
+                }
+                st.0
+            }
         }
     }
 }
@@ -865,8 +907,15 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_address_space_create(
         match iface.address_space_create(device, va_base, va_size, enable_ats) {
             Ok((handle, info)) => {
                 if let Some((gpu_id, _bar0)) = iface.device_hw_ids(device) {
-                    if let Some((pde3, pde0)) = crate::rmapi_node::uvm_hw_create_vas(gpu_id) {
-                        iface.set_vas_hw_pdb(handle, pde3, pde0);
+                    match crate::rmapi_node::uvm_hw_create_vas(gpu_id) {
+                        crate::rmapi_node::UvmCreateVasOutcome::Created(pde3, pde0) => {
+                            iface.set_vas_hw_pdb(handle, pde3, pde0);
+                        }
+                        crate::rmapi_node::UvmCreateVasOutcome::SoftwareOnly => {}
+                        crate::rmapi_node::UvmCreateVasOutcome::Failed => {
+                            let _ = iface.address_space_destroy(handle);
+                            return NV_ERR_INSUFFICIENT_RESOURCES.0;
+                        }
                     }
                 }
                 *va_space_out = handle;
@@ -932,7 +981,7 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_set_page_directory(
         }
         if user_vas.is_none() {
             if let Some((gpu_id, _bar0, old_pde3, _pde0)) = prev_hw {
-                if old_pde3 != 0 && phys_address != 0 {
+                if old_pde3 != 0 {
                     let scratch = &mut *ptr::addr_of_mut!(UVM_CH_SCRATCH);
                     let n = iface.collect_vas_channels(va_space, scratch);
                     match crate::rmapi_node::uvm_hw_set_page_directory(
@@ -943,7 +992,9 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_set_page_directory(
                         vidmem_aperture,
                         &scratch[..n],
                     ) {
-                        crate::rmapi_node::SetPageDirOutcome::Ok => {}
+                        crate::rmapi_node::SetPageDirOutcome::Ok => {
+                            iface.release_vas_unstopped_pdb(va_space, phys_address);
+                        }
                         crate::rmapi_node::SetPageDirOutcome::InvalidArg => {
                             return NvStatus::INVALID_ARGUMENT.0;
                         }
@@ -953,8 +1004,27 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_set_page_directory(
                         crate::rmapi_node::SetPageDirOutcome::FailedRolledBack => {
                             return NvStatus(0x33).0;
                         }
-                        crate::rmapi_node::SetPageDirOutcome::FailedUnconfirmed
-                        | crate::rmapi_node::SetPageDirOutcome::FailedChannelsUnstopped => {
+                        crate::rmapi_node::SetPageDirOutcome::FailedUnconfirmed => {
+                            return NvStatus(0x65).0;
+                        }
+                        crate::rmapi_node::SetPageDirOutcome::FailedChannelsUnstopped {
+                            new_pdb_installed,
+                        } => {
+                            if new_pdb_installed {
+                                let root_bytes = u64::from(num_entries)
+                                    .saturating_mul(8)
+                                    .div_ceil(0x1000)
+                                    .saturating_mul(0x1000)
+                                    .max(0x1000);
+                                let _ = iface.quarantine_unstopped_pdb(
+                                    va_space,
+                                    gpu_id,
+                                    phys_address,
+                                    root_bytes,
+                                );
+                            } else {
+                                iface.mark_vas_unstopped_channels(va_space);
+                            }
                             return NvStatus(0x65).0;
                         }
                     }
@@ -1767,6 +1837,12 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_bind_channel_resources(
                         crate::rmapi_node::uvm_hw_map_global_ctx_in_pde3(gpu_id, pde3);
                     }
                 }
+            }
+            let reenable_st =
+                crate::rmapi_node::reenable_channel_if_needed(user_client, user_channel);
+            if reenable_st != NvStatus::OK {
+                let _ = crate::rmapi_node::stop_channel_context(user_client, user_channel, true);
+                return reenable_st.0;
             }
         }
         NvStatus::OK.0

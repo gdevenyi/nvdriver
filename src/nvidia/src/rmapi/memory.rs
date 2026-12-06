@@ -3479,16 +3479,33 @@ impl<A: RmAlloc> Table<A> {
             }
         }
         for mapping in self.dma_mappings.iter().flatten() {
-            let blocks_va = if mapping.quarantined {
-                mapping.gpu == gpu && mapping.pdb == pdb
+            let block_last = if mapping.quarantined {
+                (mapping.gpu == gpu && mapping.pdb == pdb).then_some(mapping.last)
+            } else if mapping.reserves_va && same_space(mapping.client, mapping.space) {
+                let mut end = mapping.last;
+                if mapping.mapped_size > 0 && mapping.gpu == gpu && mapping.pdb == pdb {
+                    end = end.max(
+                        mapping
+                            .base
+                            .saturating_add(mapping.mapped_size)
+                            .saturating_sub(1),
+                    );
+                }
+                Some(end)
+            } else if mapping.mapped_size > 0 && mapping.gpu == gpu && mapping.pdb == pdb {
+                Some(
+                    mapping
+                        .base
+                        .saturating_add(mapping.mapped_size)
+                        .saturating_sub(1),
+                )
             } else {
-                (mapping.reserves_va && same_space(mapping.client, mapping.space))
-                    || (mapping.mapped_size > 0 && mapping.gpu == gpu && mapping.pdb == pdb)
+                None
             };
-            if blocks_va {
+            if let Some(last) = block_last {
                 let ext = Extent {
                     base: mapping.base,
-                    last: mapping.last,
+                    last,
                 };
                 if !self.scratch.try_push(ext) {
                     return None;

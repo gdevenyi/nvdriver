@@ -11524,9 +11524,24 @@ fn software_only_dma_backing_keeps_zero_mapped_size_and_checks_hw_overlap() {
 
 #[test]
 fn dedicated_userd_kernel_video_map_and_phys_reject_when_runtime_enabled() {
+    use super::gpu::is_dedicated_userd_boot0;
     use super::memory;
     use nv_rs_abi::NvStatus;
+
+    // Directly verify the production boot0 policy compiled in nv-rs-core.
+    assert!(is_dedicated_userd_boot0(0x1170_00a2)); // GM107
+    assert!(is_dedicated_userd_boot0(0x1180_00a2)); // GM108
+    assert!(is_dedicated_userd_boot0(0x1200_00a1)); // GM200
+    assert!(is_dedicated_userd_boot0(0x1240_00a1)); // GM204
+    assert!(is_dedicated_userd_boot0(0x1260_00a1)); // GM206
+    assert!(is_dedicated_userd_boot0(0x1300_00a1)); // GP100
+    assert!(is_dedicated_userd_boot0(0x1340_00a1)); // GP104
+    assert!(!is_dedicated_userd_boot0(0x1320_00a1)); // GP102 (outside list)
+    assert!(!is_dedicated_userd_boot0(0x1400_00a1)); // GV100 (Volta)
+    assert!(!is_dedicated_userd_boot0(0x1700_00a1)); // GA100 (Ampere)
+
     struct DedicatedUserdOs {
+        boot0: u32,
         runtime_engines: bool,
         kernel_map_calls: u32,
         kernel_phys_calls: u32,
@@ -11600,7 +11615,7 @@ fn dedicated_userd_kernel_video_map_and_phys_reject_when_runtime_enabled() {
         fn unmap_video(&mut self, _: u32, _: u64) {}
         fn kernel_map_video(&mut self, _: u32, offset: u64, _: u64) -> Result<u64, NvStatus> {
             self.kernel_map_calls += 1;
-            if self.runtime_engines {
+            if self.runtime_engines && super::gpu::is_dedicated_userd_boot0(self.boot0) {
                 Err(status::NOT_SUPPORTED)
             } else {
                 Ok(0xffff_c900_0000_0000 + offset)
@@ -11608,7 +11623,7 @@ fn dedicated_userd_kernel_video_map_and_phys_reject_when_runtime_enabled() {
         }
         fn kernel_video_phys(&mut self, _: u32, offset: u64, _: u64) -> Result<u64, NvStatus> {
             self.kernel_phys_calls += 1;
-            if self.runtime_engines {
+            if self.runtime_engines && super::gpu::is_dedicated_userd_boot0(self.boot0) {
                 Err(status::NOT_SUPPORTED)
             } else {
                 Ok(0x60_0000_0000 + offset)
@@ -11616,11 +11631,22 @@ fn dedicated_userd_kernel_video_map_and_phys_reject_when_runtime_enabled() {
         }
     }
 
-    // Exercise both a Pascal (GP104, 0x1340_00a1) and a Maxwell (GM107, 0x1170_00a2)
-    // dedicated-USERD GPU for kernel framebuffer mapping and physical-address requests.
-    for (boot0, pci_dev_id, label) in [
-        (0x1340_00a1u32, 0x1b80_10deu32, "GP104"),
-        (0x1170_00a2u32, 0x1381_10deu32, "GM107"),
+    // Exercise dedicated-USERD GPUs (GP104, GM107) and a non-dedicated-USERD GPU (GV100)
+    // for kernel framebuffer mapping and physical-address requests with runtime engines on.
+    for (boot0, pci_dev_id, label, expected_status) in [
+        (
+            0x1340_00a1u32,
+            0x1b80_10deu32,
+            "GP104",
+            status::NOT_SUPPORTED.0,
+        ),
+        (
+            0x1170_00a2u32,
+            0x1381_10deu32,
+            "GM107",
+            status::NOT_SUPPORTED.0,
+        ),
+        (0x1400_00a1u32, 0x1db5_10deu32, "GV100", status::OK.0),
     ] {
         let mut node = Box::new(ControlNode::<8, 64>::new());
         let mut g = v100(0);
@@ -11686,13 +11712,14 @@ fn dedicated_userd_kernel_video_map_and_phys_reject_when_runtime_enabled() {
         assert_eq!(word(&reply, 40), status::OK.0, "{label} video alloc");
 
         let mut os = DedicatedUserdOs {
+            boot0,
             runtime_engines: true,
             kernel_map_calls: 0,
             kernel_phys_calls: 0,
         };
         let mut engine = super::channel::NoEngine;
         let mut writes = UserWrites::default();
-        // 1. Kernel BAR1 video map (`0x4e`, flags = 0) rejected with NOT_SUPPORTED.
+        // 1. Kernel BAR1 video map (`0x4e`, flags = 0).
         let mut map_req = [0u8; 0x38];
         map_req[0..4].copy_from_slice(&cl.to_le_bytes());
         map_req[4..8].copy_from_slice(&dev.to_le_bytes());
@@ -11716,12 +11743,12 @@ fn dedicated_userd_kernel_video_map_and_phys_reject_when_runtime_enabled() {
         );
         assert_eq!(
             word(&map_req, 40),
-            status::NOT_SUPPORTED.0,
-            "{label} runtime-enabled kernel BAR1 map must return NOT_SUPPORTED"
+            expected_status,
+            "{label} runtime-enabled kernel BAR1 map status mismatch"
         );
         assert_eq!(os.kernel_map_calls, 1);
 
-        // 2. Kernel BAR1 physical-address request (`0x4e`, flags = 0x4000) rejected with NOT_SUPPORTED.
+        // 2. Kernel BAR1 physical-address request (`0x4e`, flags = 0x4000).
         let mut phys_req = [0u8; 0x38];
         phys_req[0..4].copy_from_slice(&cl.to_le_bytes());
         phys_req[4..8].copy_from_slice(&dev.to_le_bytes());
@@ -11746,9 +11773,105 @@ fn dedicated_userd_kernel_video_map_and_phys_reject_when_runtime_enabled() {
         );
         assert_eq!(
             word(&phys_req, 40),
-            status::NOT_SUPPORTED.0,
-            "{label} runtime-enabled kernel BAR1 phys must return NOT_SUPPORTED"
+            expected_status,
+            "{label} runtime-enabled kernel BAR1 phys status mismatch"
         );
         assert_eq!(os.kernel_phys_calls, 1);
     }
+}
+
+#[test]
+fn dma_va_alloc_other_space_blocks_only_mapped_span_not_full_reservation() {
+    use super::memory::Table;
+
+    let mut table: Table = Table::new();
+    let gpu = 0u32;
+    let pdb = 0u64;
+    let client_a = 0xc1d0_0001u32;
+    let space_a = 0x1001u32;
+    let client_b = 0xc1d0_0002u32;
+    let space_b = 0x2002u32;
+    let base = 0x1_2000_0000u64;
+    let full_size = 16 * 1024 * 1024 * 1024u64; // 16 GiB recorded reservation span
+    let mapped_size = 0x1000u64; // only 4 KiB actually mapped
+
+    // Record a mapping in client A / space A with full 16 GiB `last` span, `reserves_va = true`,
+    // and only 4 KiB `mapped_size`.
+    let (_, prev) = table
+        .record_dma_va_transactional(
+            client_a,
+            space_a,
+            gpu,
+            pdb,
+            0x7001,
+            0x8001,
+            base,
+            full_size,
+            mapped_size,
+            true,
+            None,
+        )
+        .expect("record fixed mapping");
+    assert!(prev.is_none());
+
+    // Another space sharing `(gpu, pdb)` must only avoid the 4 KiB mapped span, NOT the full
+    // 16 GiB reservation span (allocated VA lands immediately at base + 0x1_0000, not +16 GiB).
+    let (va_other, _) = table
+        .alloc_dma_va_in_space(
+            client_b,
+            space_b,
+            gpu,
+            pdb,
+            0x7002,
+            0x8002,
+            0x1_0000,
+            0x1_0000,
+            None,
+            |c, s| c == client_b && s == space_b,
+        )
+        .expect("other-space dynamic alloc");
+    assert_eq!(va_other, base + 0x1_0000);
+
+    // The same space (`client_a`, `space_a`) MUST still honor the full 16 GiB reservation span!
+    let (va_same, _) = table
+        .alloc_dma_va_in_space(
+            client_a,
+            space_a,
+            gpu,
+            pdb,
+            0x7003,
+            0x8003,
+            0x1_0000,
+            0x1_0000,
+            None,
+            |c, s| c == client_a && s == space_a,
+        )
+        .expect("same-space dynamic alloc");
+    assert_eq!(va_same, base + full_size);
+}
+
+/// GP100: stock 580.178.04 shows "GPU Max Operating Temp", "Memory Max Operating Temp" and
+/// "Memory Current Temp" N/A on a Tesla P100 [O]. The thermal policy controls (0x2080852a,
+/// 0x2080852c) are not supported and the channel info (0x2080853a) lists GPU_AVG and GPU_MAX
+/// only. GV100 keeps its tables and its memory channel.
+#[test]
+fn gp100_thermal_has_no_policy_and_no_memory_channel_gv100_unchanged() {
+    let mut p100 = Gp100Subdevice::new();
+    let mut v100 = Gp100Subdevice::with_chip(0x1400_00a1, 0x1db5_10de);
+    for (cmd, size) in [(0x2080_852a, 1784), (0x2080_852c, 1440)] {
+        let mut params = std::vec![0u8; size];
+        assert_eq!(p100.control(cmd, &mut params), status::NOT_SUPPORTED.0);
+        let mut params = std::vec![0u8; size];
+        assert_eq!(v100.control(cmd, &mut params), status::OK.0, "{cmd:#x}");
+    }
+    let mut params = std::vec![0u8; 1456];
+    assert_eq!(p100.control(0x2080_853a, &mut params), status::OK.0);
+    assert_eq!(word(&params, 0x004), 0x3, "GPU_AVG and GPU_MAX only");
+    assert_eq!(params[0x027], 0xff, "no memory primary channel");
+    assert_eq!((word(&params, 0x030), word(&params, 0x05c)), (0x1, 0x101));
+    assert!(params[0x500..0x528].iter().all(|&b| b == 0));
+    let mut params = std::vec![0u8; 1456];
+    assert_eq!(v100.control(0x2080_853a, &mut params), status::OK.0);
+    assert_eq!(word(&params, 0x004), 0x1000_0003);
+    assert_eq!(params[0x027], 0x1c);
 }

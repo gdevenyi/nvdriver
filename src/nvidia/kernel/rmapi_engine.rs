@@ -441,9 +441,12 @@ pub enum SetPageDirOutcome {
     /// Hardware switch and rollback confirmation both failed (or channels failed to resume),
     /// and every affected channel was confirmed stopped/disabled (`0x65`).
     FailedUnconfirmed,
-    /// Resume/quiesce failed and at least one channel whose enable was attempted could not be
-    /// confirmed stopped; affected channels may still be running (`0x65`).
-    FailedChannelsUnstopped,
+    /// Resume/quiesce failed and at least one channel could not be confirmed stopped;
+    /// affected channels may still be running (`0x65`). `new_pdb_installed` is `true`
+    /// only when the candidate `new_pde3` PDB was already installed and TLB-flushed on
+    /// the affected channels before channel resume/stop failed, so the caller must keep
+    /// the candidate page-table backing alive until channels are stopped or GPU quiesces.
+    FailedChannelsUnstopped { new_pdb_installed: bool },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -634,9 +637,10 @@ pub struct LiveEngine {
     /// context creation completed, so `deactivate()` unloads FECS and drains PGRAPH before reuse.
     pub fecs_scratch_inst: u64,
     /// Hardware channel IDs left unconfirmed after a page-directory switch/rollback, together
-    /// with each channel's original pre-switch CCSR enabled intent (`chid == u32::MAX` marks
-    /// cleared slots) so retries preserve original run state without re-enabling disabled channels.
-    pub unconfirmed_pdb_channels: KernelVec<(u32, bool)>,
+    /// with each channel's original pre-switch CCSR enabled intent and whether a confirmed stop
+    /// is still missing (`(chid, resume_enabled, unstopped)`, with `chid == u32::MAX` marking
+    /// cleared slots) so retries preserve both original run state and unstopped status.
+    pub unconfirmed_pdb_channels: KernelVec<(u32, bool, bool)>,
     /// Storm-guarded PGRAPH-only (`0x1000`) IRQ servicer (armed only when `live_pci_irq=1`).
     pub irq_servicer: StormGuardedServicer,
     pub irq_armed: bool,
@@ -864,12 +868,19 @@ impl LiveEngine {
         self.unconfirmed_pdb_channels
             .as_slice()
             .iter()
-            .find(|&&(id, _)| id == chid)
-            .map(|&(_, resume)| resume)
+            .find(|&&(id, _, _)| id == chid)
+            .map(|&(_, resume, _)| resume)
     }
 
     fn is_pdb_unconfirmed(&self, chid: u32) -> bool {
         self.unconfirmed_pdb_resume(chid).is_some()
+    }
+
+    fn is_pdb_unstopped(&self, chid: u32) -> bool {
+        self.unconfirmed_pdb_channels
+            .as_slice()
+            .iter()
+            .any(|&(id, _, unstopped)| id == chid && unstopped)
     }
 
     /// Pre-reserves enough free slots in `unconfirmed_pdb_channels` to record every channel
@@ -893,39 +904,57 @@ impl LiveEngine {
             .unconfirmed_pdb_channels
             .as_slice()
             .iter()
-            .filter(|&&(id, _)| id == u32::MAX)
+            .filter(|&&(id, _, _)| id == u32::MAX)
             .count();
         for _ in free_slots..needed {
-            if self.unconfirmed_pdb_channels.push((u32::MAX, false)).is_none() {
+            if self
+                .unconfirmed_pdb_channels
+                .push((u32::MAX, false, false))
+                .is_none()
+            {
                 return false;
             }
         }
         true
     }
 
-    fn mark_pdb_unconfirmed(&mut self, chid: u32, resume_enabled: bool) {
-        // Never overwrite an already-recorded channel's original pre-switch resume intent.
-        if self.is_pdb_unconfirmed(chid) {
-            return;
-        }
+    fn mark_pdb_unconfirmed(&mut self, chid: u32, resume_enabled: bool, unstopped: bool) {
+        // Never overwrite an already-recorded channel's original pre-switch resume intent,
+        // and keep an existing `unstopped` flag sticky until explicitly confirmed stopped.
         for slot in self.unconfirmed_pdb_channels.iter_mut() {
-            if slot.0 == u32::MAX {
-                *slot = (chid, resume_enabled);
+            if slot.0 == chid {
+                slot.2 |= unstopped;
                 return;
             }
         }
-        let _ = self.unconfirmed_pdb_channels.push((chid, resume_enabled));
+        for slot in self.unconfirmed_pdb_channels.iter_mut() {
+            if slot.0 == u32::MAX {
+                *slot = (chid, resume_enabled, unstopped);
+                return;
+            }
+        }
+        let _ = self
+            .unconfirmed_pdb_channels
+            .push((chid, resume_enabled, unstopped));
+    }
+
+    fn clear_pdb_unstopped(&mut self, chid: u32) {
+        for slot in self.unconfirmed_pdb_channels.iter_mut() {
+            if slot.0 == chid {
+                slot.2 = false;
+            }
+        }
     }
 
     fn clear_pdb_unconfirmed(&mut self, chid: u32) {
         for slot in self.unconfirmed_pdb_channels.iter_mut() {
             if slot.0 == chid {
-                *slot = (u32::MAX, false);
+                *slot = (u32::MAX, false, false);
             }
         }
     }
 
-    fn enable_channel_checked(&mut self, channel: u32) -> bool {
+    pub(crate) fn enable_channel_checked(&mut self, channel: u32) -> bool {
         self.record_channel(channel);
         let reg = CCSR_BASE + 4 + 8 * u64::from(channel);
         let Some(cur) = self.rd32_checked(reg) else {
@@ -1016,16 +1045,25 @@ impl LiveEngine {
         if !any_prior_unconfirmed && outcome == ResumeChannelsOutcome::AllResumed {
             return SetPageDirOutcome::FailedRolledBack;
         }
+        let unstopped = !matches!(outcome, ResumeChannelsOutcome::FailedAllStopped);
         for (j, &(_, ch, ch_inst)) in channels.iter().enumerate() {
             if ch_inst != 0 {
-                self.mark_pdb_unconfirmed(ch, Self::bit_get(was_enabled, j));
+                self.mark_pdb_unconfirmed(ch, Self::bit_get(was_enabled, j), unstopped);
             }
         }
         match outcome {
-            ResumeChannelsOutcome::FailedAllStopped => SetPageDirOutcome::FailedUnconfirmed,
-            ResumeChannelsOutcome::FailedChannelsUnstopped | ResumeChannelsOutcome::AllResumed => {
-                SetPageDirOutcome::FailedChannelsUnstopped
+            ResumeChannelsOutcome::FailedAllStopped
+                if !channels
+                    .iter()
+                    .any(|&(_, ch, inst)| inst != 0 && self.is_pdb_unstopped(ch)) =>
+            {
+                SetPageDirOutcome::FailedUnconfirmed
             }
+            ResumeChannelsOutcome::FailedAllStopped
+            | ResumeChannelsOutcome::FailedChannelsUnstopped
+            | ResumeChannelsOutcome::AllResumed => SetPageDirOutcome::FailedChannelsUnstopped {
+                new_pdb_installed: false,
+            },
         }
     }
 
@@ -2880,21 +2918,25 @@ impl LiveEngine {
             let any_prior_unconfirmed = channels
                 .iter()
                 .any(|&(_, ch, inst)| inst != 0 && self.is_pdb_unconfirmed(ch));
+            let any_prior_unstopped = channels
+                .iter()
+                .any(|&(_, ch, inst)| inst != 0 && self.is_pdb_unstopped(ch));
+            let prior_failure_outcome = if any_prior_unstopped {
+                SetPageDirOutcome::FailedChannelsUnstopped {
+                    new_pdb_installed: false,
+                }
+            } else if any_prior_unconfirmed {
+                SetPageDirOutcome::FailedUnconfirmed
+            } else {
+                SetPageDirOutcome::FailedRolledBack
+            };
             if channels.len() > 256 {
-                return if any_prior_unconfirmed {
-                    SetPageDirOutcome::FailedUnconfirmed
-                } else {
-                    SetPageDirOutcome::FailedRolledBack
-                };
+                return prior_failure_outcome;
             }
             // Reserve PDB uncertainty marker capacity BEFORE touching channel state or PDBs
             // so `mark_pdb_unconfirmed` cannot fail mid-switch.
             if !self.reserve_pdb_unconfirmed(channels) {
-                return if any_prior_unconfirmed {
-                    SetPageDirOutcome::FailedUnconfirmed
-                } else {
-                    SetPageDirOutcome::FailedRolledBack
-                };
+                return prior_failure_outcome;
             }
             // Snapshot each bound channel's desired resume intent (preserving any earlier
             // unconfirmed attempt's original pre-switch run state!) and its current live CCSR
@@ -2907,11 +2949,7 @@ impl LiveEngine {
                 }
                 let reg = CCSR_BASE + 4 + 8 * u64::from(hw_chid);
                 let Some(cur) = self.rd32_checked(reg) else {
-                    return if any_prior_unconfirmed {
-                        SetPageDirOutcome::FailedUnconfirmed
-                    } else {
-                        SetPageDirOutcome::FailedRolledBack
-                    };
+                    return prior_failure_outcome;
                 };
                 let cur_on = (cur & 1) != 0;
                 if cur_on {
@@ -2937,33 +2975,91 @@ impl LiveEngine {
                         &was_enabled,
                         any_prior_unconfirmed,
                     );
+                    if outcome == SetPageDirOutcome::FailedRolledBack {
+                        return SetPageDirOutcome::FailedRolledBack;
+                    }
                     if outcome == SetPageDirOutcome::FailedUnconfirmed {
-                        // Channel `i` itself failed the initial disable check; re-confirm it is
-                        // stopped before reporting `FailedUnconfirmed`.
-                        if !self.disable_channel_checked(hw_chid)
-                            || self.preempt_group(gpu_id, hw_tsg_id, true, None) != status::OK
+                        // Recovery failed on the prefix `..=i`; before returning
+                        // `FailedUnconfirmed`, confirm a stop across channel `i` AND every
+                        // later affected channel in `channels[i..]` so no enabled channel
+                        // after `i` is left running.
+                        let mut all_rest_stopped = true;
+                        for (j, &(rem_tsg, rem_ch, rem_inst)) in
+                            channels.iter().enumerate().skip(i)
                         {
-                            self.flush_bus();
-                            return SetPageDirOutcome::FailedChannelsUnstopped;
+                            if rem_inst == 0 {
+                                continue;
+                            }
+                            let stopped = self.disable_channel_checked(rem_ch)
+                                && self.preempt_group(gpu_id, rem_tsg, true, None) == status::OK;
+                            if stopped {
+                                self.clear_pdb_unstopped(rem_ch);
+                                self.mark_pdb_unconfirmed(
+                                    rem_ch,
+                                    Self::bit_get(&was_enabled, j),
+                                    false,
+                                );
+                            } else {
+                                all_rest_stopped = false;
+                                self.mark_pdb_unconfirmed(
+                                    rem_ch,
+                                    Self::bit_get(&was_enabled, j),
+                                    true,
+                                );
+                            }
                         }
                         self.flush_bus();
+                        if !all_rest_stopped
+                            || channels
+                                .iter()
+                                .any(|&(_, ch, ch_inst)| ch_inst != 0 && self.is_pdb_unstopped(ch))
+                        {
+                            return SetPageDirOutcome::FailedChannelsUnstopped {
+                                new_pdb_installed: false,
+                            };
+                        }
+                        return SetPageDirOutcome::FailedUnconfirmed;
                     }
-                    return outcome;
+                    // Prefix recovery already left channels unstopped; also preserve resume
+                    // intent and unstopped status for any untouched later channels.
+                    for (j, &(_, rem_ch, rem_inst)) in channels.iter().enumerate().skip(i) {
+                        if rem_inst != 0 {
+                            let rem_unstopped = j == i
+                                || Self::bit_get(&currently_enabled, j)
+                                || self.is_pdb_unstopped(rem_ch);
+                            self.mark_pdb_unconfirmed(
+                                rem_ch,
+                                Self::bit_get(&was_enabled, j),
+                                rem_unstopped,
+                            );
+                        }
+                    }
+                    self.flush_bus();
+                    return SetPageDirOutcome::FailedChannelsUnstopped {
+                        new_pdb_installed: false,
+                    };
                 }
                 if Self::bit_get(&currently_enabled, i) {
                     disabled_any = true;
                 }
                 if self.preempt_group(gpu_id, hw_tsg_id, true, None) != status::OK {
-                    // Preemption failed so channel `i` may still be in-flight on the engine;
-                    // preserve original resume intent and report unstopped state explicitly.
-                    for (j, &(_, ch, ch_inst)) in channels[..=i].iter().enumerate() {
+                    // Preemption failed so channel `i` (and any later channels not yet stopped)
+                    // may still be running; preserve original resume intent and unstopped state.
+                    for (j, &(_, ch, ch_inst)) in channels.iter().enumerate() {
                         if ch_inst != 0 {
-                            self.mark_pdb_unconfirmed(ch, Self::bit_get(&was_enabled, j));
+                            self.mark_pdb_unconfirmed(
+                                ch,
+                                Self::bit_get(&was_enabled, j),
+                                j >= i,
+                            );
                         }
                     }
                     self.flush_bus();
-                    return SetPageDirOutcome::FailedChannelsUnstopped;
+                    return SetPageDirOutcome::FailedChannelsUnstopped {
+                        new_pdb_installed: false,
+                    };
                 }
+                self.clear_pdb_unstopped(hw_chid);
             }
             if disabled_any {
                 self.flush_bus();
@@ -3014,7 +3110,7 @@ impl LiveEngine {
             );
             for (i, &(_, hw_chid, inst)) in channels.iter().enumerate() {
                 if inst != 0 {
-                    self.mark_pdb_unconfirmed(hw_chid, Self::bit_get(&was_enabled, i));
+                    self.mark_pdb_unconfirmed(hw_chid, Self::bit_get(&was_enabled, i), false);
                 }
             }
             let mut updated_ok = true;
@@ -3059,23 +3155,31 @@ impl LiveEngine {
                     // channel (`..=i`) whose enable write may have succeeded even though its
                     // readback failed, before rewriting any PDBs.
                     let mut quiesced = true;
+                    let mut unstopped_mask = [0u64; 4];
                     for (j, &(prev_tsg, prev_ch, prev_inst)) in channels[..=i].iter().enumerate() {
                         if prev_inst != 0
                             && Self::bit_get(&was_enabled, j)
                             && (!self.disable_channel_checked(prev_ch)
                                 || self.preempt_group(gpu_id, prev_tsg, true, None) != status::OK)
                         {
+                            Self::bit_set(&mut unstopped_mask, j);
                             quiesced = false;
                         }
                     }
                     for (j, &(_, ch, ch_inst)) in channels.iter().enumerate() {
                         if ch_inst != 0 {
-                            self.mark_pdb_unconfirmed(ch, Self::bit_get(&was_enabled, j));
+                            self.mark_pdb_unconfirmed(
+                                ch,
+                                Self::bit_get(&was_enabled, j),
+                                Self::bit_get(&unstopped_mask, j),
+                            );
                         }
                     }
                     self.flush_bus();
                     if !quiesced {
-                        return SetPageDirOutcome::FailedChannelsUnstopped;
+                        return SetPageDirOutcome::FailedChannelsUnstopped {
+                            new_pdb_installed: true,
+                        };
                     }
                     return self.maxwell_rollback_page_directory(
                         old_pde3,
@@ -6801,10 +6905,10 @@ impl Engine for LiveEngine {
     }
 
     fn evict_ctx(&mut self, gpu: u32, group: u32, channel: u32, instance: Instance) -> NvStatus {
-        // Disable channel and preempt its TSG BEFORE clearing NV_RAMIN_ENGINE_WFI_PTR
-        // (instance + 0x210/0x214), so FECS cleanly saves/unloads any resident GR context
-        // instead of faulting with NV_PGRAPH_INTR_FECS_ERROR (0x80000) on later preemption.
-        if self.disable(gpu, channel) != status::OK {
+        // Disable channel with CCSR readback verification and preempt its TSG BEFORE
+        // clearing NV_RAMIN_ENGINE_WFI_PTR (instance + 0x210/0x214), so FECS cleanly
+        // saves/unloads any resident GR context and unconfirmed disables never proceed.
+        if !self.disable_channel_checked(channel) {
             return NvStatus(0x65);
         }
         let preempt = self.preempt_group(gpu, group, true, None);
@@ -6857,6 +6961,9 @@ pub struct LiveEnginePool {
     /// Growable set of GPU IDs whose latest `deactivate_gpu()` (or confirmed PCI
     /// disconnect/DMA drain) confirmed full channel/runlist/PGRAPH quiescence.
     quiesced_gpus: KernelVec<u32>,
+    /// One-shot confirmed GSP DMA unmap outcome `(gpu, va, size, confirmed)` set by
+    /// `gsp_route::pre` for the immediately following `Node::unmap_memory_dma` ledger update.
+    pending_gsp_unmap: Option<(u32, u64, u64, bool)>,
 }
 
 impl LiveEnginePool {
@@ -6864,7 +6971,16 @@ impl LiveEnginePool {
         Self {
             engines: [const { LiveEngine::new() }; MAX_LIVE_GPUS],
             quiesced_gpus: KernelVec::new(),
+            pending_gsp_unmap: None,
         }
+    }
+
+    pub fn set_pending_gsp_unmap(&mut self, pending: Option<(u32, u64, u64, bool)>) {
+        self.pending_gsp_unmap = pending;
+    }
+
+    pub fn clear_pending_gsp_unmap(&mut self) {
+        self.pending_gsp_unmap = None;
     }
 
     fn clear_quiesced(&mut self, gpu_id: u32) {
@@ -8469,10 +8585,15 @@ impl Engine for LiveEnginePool {
     }
 
     fn unmap_default_vram(&mut self, gpu: u32, va: u64, size: u64) -> bool {
-        match self.by_gpu_mut(gpu) {
-            Some(e) => e.unmap_default_vram(gpu, va, size),
-            None => self.is_gpu_confirmed_quiesced(gpu),
+        if let Some(e) = self.by_gpu_mut(gpu) {
+            return e.unmap_default_vram(gpu, va, size);
         }
+        if let Some((pgpu, pva, psz, confirmed)) = self.pending_gsp_unmap.take() {
+            if pgpu == gpu && pva == va && psz == size {
+                return confirmed;
+            }
+        }
+        self.is_gpu_confirmed_quiesced(gpu)
     }
 
     fn maxwell_pdb_big_page_64k(&self, gpu: u32) -> bool {

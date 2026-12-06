@@ -3053,14 +3053,23 @@ fn pre_unmap_memory_dma(node: &Node, owner: u64, top: &[u8]) -> Option<u32> {
     let g = ga10x::get(gpu)?;
     let page_off = raw_va & 0xfff;
     let va_aligned = raw_va & !0xfff;
+    let dm_space = match dma_obj.map(|m| m.backing) {
+        Some(nv_rs_core::rmapi::memory::Backing::Virtual { space, .. }) => space,
+        _ => 0,
+    };
     // Look up the live `DmaMapping` before `Node` removes it so `req_sz == 0` uses the exact
     // recorded `mapped_size` and interior partial unmaps (which `Node` rejects) do not touch PTEs.
     let Some(dm) = node.classes.memory.dma_mappings.iter().flatten().find(|m| {
-        m.client == client && m.dma == h_dma && m.memory == h_mem && m.base == va_aligned
+        !m.quarantined
+            && m.client == client
+            && m.space == dm_space
+            && m.dma == h_dma
+            && m.memory == h_mem
+            && m.base == va_aligned
     }) else {
         return None;
     };
-    // Match `Node::unmap_memory_dma` + `take_dma_va`: full `mapped_size` when `req_sz == 0`,
+    // Match `Node::unmap_memory_dma` + `plan_dma_unmap`: full `mapped_size` when `req_sz == 0`,
     // otherwise page-rounded `page_off + req_sz` capped at `mapped_size`. Passing `va_aligned`
     // ensures `unmap_dma_ga10x_no_flush` sees `page_off == 0` and does not add `page_off` twice.
     let effective_sz = if req_sz == 0 {
@@ -3075,6 +3084,13 @@ fn pre_unmap_memory_dma(node: &Node, owner: u64, top: &[u8]) -> Option<u32> {
     if effective_sz == 0 {
         return None;
     }
+    if effective_sz < dm.mapped_size
+        && va_aligned
+            .checked_add(effective_sz)
+            .is_none_or(|nb| nb > dm.last)
+    {
+        return None;
+    }
     match unmap_dma_ga10x_no_flush(
         node,
         g,
@@ -3086,8 +3102,15 @@ fn pre_unmap_memory_dma(node: &Node, owner: u64, top: &[u8]) -> Option<u32> {
         effective_sz,
     ) {
         Ok(Some(root)) => {
-            let _ = g.mem.fb_flush();
-            let _ = g.mem.tlb_invalidate(root);
+            let confirmed = g.mem.fb_flush().is_ok() && g.mem.tlb_invalidate(root).is_ok();
+            unsafe {
+                crate::rmapi_node::set_pending_gsp_dma_unmap(Some((
+                    dm.gpu,
+                    va_aligned,
+                    effective_sz,
+                    confirmed,
+                )));
+            }
             None
         }
         Ok(None) => None,
