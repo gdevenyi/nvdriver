@@ -778,6 +778,29 @@ void nv_rs_hwmon_mark_polled(u32 gpu_id)
     }
 }
 
+void nv_rs_hwmon_invalidate_live(u32 gpu_id)
+{
+    int i;
+    int c;
+
+    for (i = 0; i < NV_RS_HWMON_MAX_GPUS; i++) {
+        struct nv_rs_hwmon_slot *slot = &nv_rs_hwmon_slots[i];
+        if (READ_ONCE(slot->in_use)) {
+            smp_rmb();
+            if (!READ_ONCE(slot->removing) && READ_ONCE(slot->gpu_id) == gpu_id) {
+                unsigned long flags;
+                spin_lock_irqsave(&slot->sample_lock, flags);
+                for (c = 0; c < NV_RS_HWMON_LIVE_COUNT; c++)
+                    atomic_andnot(nv_rs_hwmon_live_bits[c], &slot->valid_mask);
+                atomic_set(&slot->temp_mc, 0);
+                slot->mirror_seq++;
+                spin_unlock_irqrestore(&slot->sample_lock, flags);
+                return;
+            }
+        }
+    }
+}
+
 void nv_rs_hwmon_set_limits(u32 gpu_id,
                             u32 power_cap_mw,
                             u32 temp_max_c,
@@ -843,6 +866,11 @@ void nv_rs_hwmon_update_sample(u32 gpu_id, const struct nv_rs_hwmon_sample *samp
 }
 
 void nv_rs_hwmon_mark_polled(u32 gpu_id)
+{
+    (void)gpu_id;
+}
+
+void nv_rs_hwmon_invalidate_live(u32 gpu_id)
 {
     (void)gpu_id;
 }

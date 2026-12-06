@@ -894,7 +894,11 @@ pub(crate) fn classify_probe_admission(
     }
     let boot_id = nv_rs_core::gpu::chip_arch::BootId::decode(info.boot0, info.boot42);
     if supplemental_fermi_product {
-        if boot_id.arch_family() != Some(nv_rs_core::gpu::chip_arch::ArchFamily::Fermi) {
+        let boot0_arch = (((info.boot0 >> 3) & 0x20) | ((info.boot0 >> 24) & 0x1f)) << 4;
+        let boot0_is_fermi = matches!(boot0_arch, 0xc0 | 0xd0);
+        if !boot0_is_fermi
+            || boot_id.arch_family() != Some(nv_rs_core::gpu::chip_arch::ArchFamily::Fermi)
+        {
             return Err(-95);
         }
         let (architecture, implementation) = if info.boot42 != 0 {
@@ -1907,5 +1911,25 @@ mod pm_tests {
             ..gf106_valid
         };
         assert_eq!(classify_probe_admission(gf106_spoofed_volta, true), Err(-95));
+        // Contradictory boot0 vs boot42 (non-Fermi boot0 with Fermi boot42, or Fermi boot0
+        // with non-Fermi boot42) must be rejected so probe and RMAPI never disagree.
+        let gf106_mismatched_boot0 = ProbeInfo {
+            boot0: 0x1400_00a1,
+            boot42: 0x0c3a_1004,
+            ..gf106_valid
+        };
+        assert_eq!(
+            classify_probe_admission(gf106_mismatched_boot0, true),
+            Err(-95)
+        );
+        let gf106_mismatched_boot42 = ProbeInfo {
+            boot0: 0x0c32_00a1,
+            boot42: 0x1400_00a1,
+            ..gf106_valid
+        };
+        assert_eq!(
+            classify_probe_admission(gf106_mismatched_boot42, true),
+            Err(-95)
+        );
     }
 }

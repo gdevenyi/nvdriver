@@ -2892,6 +2892,8 @@ impl GpuFacts {
             (0x130, _) => (1_480_500, 1_582_000, 1_251_000),
             // GM10x / GM20x (Maxwell): 1126.5 MHz base, 1215 MHz boost, 1752 MHz MCLK.
             (0x110 | 0x120, _) => (1_126_500, 1_215_000, 1_752_000),
+            // GF10x / GF11x (Fermi): clocks are unknown (0) until measured from live hardware.
+            (0xc0 | 0xd0, _) => (0, 0, 0),
             // GV100 (Tesla V100) and default: 1290 MHz base, 1530 MHz boost, 877.5 MHz HBM2.
             _ => (1_290_000, 1_530_000, 877_500),
         }
@@ -2913,6 +2915,7 @@ impl GpuFacts {
     pub fn new(boot0: u32, device_id: u32, subsystem_id: u32, revision: u8) -> Self {
         let arch = (((boot0 >> 3) & 0x20) | ((boot0 >> 24) & 0x1f)) << 4;
         let imp = (boot0 >> 20) & 0xf;
+        let is_fermi = matches!(arch, 0xc0 | 0xd0);
         let (base_gpc_khz, _, default_mclk_khz) = Self::arch_clock_defaults(boot0);
         let default_pwr_mw =
             crate::rmapi::nvml_ctrl::pwr_limits_for_arch([arch, imp, 0]).default_mw;
@@ -2943,22 +2946,22 @@ impl GpuFacts {
             gpu_initialized: false,
             telemetry_only: false,
             uuid: [0; 16],
-            bios_version: 0x8800_4300,
-            bios_oem_version: 0x03,
-            bios_version_valid: true,
+            bios_version: if is_fermi { 0 } else { 0x8800_4300 },
+            bios_oem_version: if is_fermi { 0 } else { 0x03 },
+            bios_version_valid: !is_fermi,
             vbios_clocks: None,
             vbios_ecc_capable: None,
             live_gpc_khz: base_gpc_khz,
-            live_xbar_khz: 0x0012_c4b0, // 1230 MHz
-            live_sys_khz: 0x0012_4f80,  // 1200 MHz
-            live_nvd_khz: 0x0011_bb10,  // 1162 MHz
+            live_xbar_khz: if is_fermi { 0 } else { 0x0012_c4b0 }, // 1230 MHz
+            live_sys_khz: if is_fermi { 0 } else { 0x0012_4f80 },  // 1200 MHz
+            live_nvd_khz: if is_fermi { 0 } else { 0x0011_bb10 },  // 1162 MHz
             live_mclk_khz: default_mclk_khz,
             live_mclk_observed: false,
             live_power_mw: 0, // 0 = no live PMGR/INA3221 telemetry yet
             power_limit_mw: default_pwr_mw,
             live_gpu_util_pct: 0,
             live_mem_util_pct: 0,
-            live_volt_uv: 830_000, // 0.83 V VBIOS boot voltage
+            live_volt_uv: if is_fermi { 0 } else { 830_000 }, // 0.83 V VBIOS boot voltage
             live_ecc_dram_sbe: 0,
             live_ecc_dram_dbe: 0,
             live_ecc_per_fbpa_sbe: [core::hint::black_box(0); 16],
@@ -8202,6 +8205,9 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                             c.cuda_max_gpc_khz,
                             c.p0_mclk_khz,
                         ),
+                        None if gpu.is_fermi() => {
+                            return status::NOT_SUPPORTED;
+                        }
                         None => {
                             let (base, boost, mclk) = GpuFacts::arch_clock_defaults(gpu.boot0);
                             (base, boost, boost, mclk)

@@ -64,4 +64,8 @@ void nv_rs_hwmon_set_limits(u32 gpu_id,
 /* Record completion of a full telemetry poll so on-demand sysfs reads observe the cooldown. */
 void nv_rs_hwmon_mark_polled(u32 gpu_id);
 
+/* Invalidate cached live telemetry channels (e.g. on telemetry worker teardown) so hwmon
+ * immediately returns -ENODATA instead of serving stale readings for the remaining TTL. */
+void nv_rs_hwmon_invalidate_live(u32 gpu_id);
+
 #endif

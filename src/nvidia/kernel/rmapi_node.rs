@@ -2138,6 +2138,8 @@ pub(crate) unsafe fn deactivate_fermi_telemetry_runtime(pci: *mut core::ffi::c_v
     unsafe {
         unsafe extern "C" {
             fn nv_rs_pci_gpu_id(pci: *mut core::ffi::c_void) -> u32;
+            #[cfg(not(test))]
+            fn nv_rs_hwmon_invalidate_live(gpu_id: u32);
         }
         let node_ptr = RMAPI_NODE_PTR;
         if node_ptr.is_null() || pci.is_null() {
@@ -2152,6 +2154,8 @@ pub(crate) unsafe fn deactivate_fermi_telemetry_runtime(pci: *mut core::ffi::c_v
             facts.telemetry_only = false;
             facts.temp_celsius = 0;
         }
+        #[cfg(not(test))]
+        nv_rs_hwmon_invalidate_live(gpu_id);
         if let Some(instance) = node.gpus.instance_of(gpu_id) {
             node.cache.flush(instance as u8);
         }

@@ -604,6 +604,29 @@ static void test_removal_during_failing_poll_returns_enodata(void)
     nv_rs_hwmon_unregister_dev(&mock_dev);
 }
 
+static void test_invalidate_live_clears_cached_temperature_immediately(void)
+{
+    struct nv_rs_hwmon_slot *slot;
+    struct nv_rs_hwmon_sample m;
+
+    reset_slot();
+    mock_poll_rc = -ENODEV;
+    CHECK(nv_rs_hwmon_register_dev(&mock_dev, 23) == 0, "register invalidate-live slot");
+    slot = dev_get_drvdata(&mock_dev);
+    memset(&m, 0, sizeof(m));
+    m.valid_mask = NV_RS_HWMON_VALID_TEMP;
+    m.temp_mc = 49000;
+    nv_rs_hwmon_update_sample(23, &m);
+    CHECK(read_temp() == 49000, "mirrored Fermi temperature readable before teardown");
+
+    nv_rs_hwmon_invalidate_live(23);
+    CHECK((atomic_read(&slot->valid_mask) & NV_RS_HWMON_VALID_TEMP) == 0,
+          "invalidate_live clears VALID_TEMP immediately");
+    CHECK(read_temp() == -ENODATA,
+          "hwmon returns -ENODATA immediately after invalidate_live");
+    nv_rs_hwmon_unregister_dev(&mock_dev);
+}
+
 #else /* !IS_ENABLED(CONFIG_HWMON) */
 
 static int failures;
@@ -628,6 +651,7 @@ static void test_disabled_hwmon_stubs(void)
     nv_rs_hwmon_update(77, 50, 10000, 900000, 1200, 1600, 50, 20);
     nv_rs_hwmon_update_sample(77, &m);
     nv_rs_hwmon_mark_polled(77);
+    nv_rs_hwmon_invalidate_live(77);
     nv_rs_hwmon_set_limits(77, 15000, 85, 95);
     nv_rs_hwmon_unregister_dev(&mock_dev);
     CHECK(nv_rs_hwmon_register(NULL) == 0, "disabled pci register succeeds as no-op");
@@ -664,6 +688,7 @@ int main(void)
     test_stale_and_dormant_channels_never_serve_beyond_the_bound();
     test_unregister_drain_skips_poll_and_keeps_gpu_id();
     test_removal_during_failing_poll_returns_enodata();
+    test_invalidate_live_clears_cached_temperature_immediately();
 #else
     test_disabled_hwmon_stubs();
 #endif

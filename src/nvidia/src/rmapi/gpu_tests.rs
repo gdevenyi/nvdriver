@@ -9073,17 +9073,17 @@ fn fermi_telemetry_rmapi_reports_absent_vbios_unmeasured_clocks_zero_nvlink_and_
     g.card.pci_info.device_id = 0x0dc4;
     let mut facts = GpuFacts::new(0x0c32_00a1, 0x0dc4_10de, 0, 0xa1);
     facts.vram_total_bytes = 1u64 << 30;
-    facts.bios_version = 0;
-    facts.bios_oem_version = 0;
-    facts.bios_version_valid = false;
-    facts.live_gpc_khz = 0;
-    facts.live_xbar_khz = 0;
-    facts.live_sys_khz = 0;
-    facts.live_nvd_khz = 0;
-    facts.live_mclk_khz = 0;
-    facts.live_volt_uv = 0;
     facts.telemetry_only = true;
-    facts.gpu_initialized = false;
+    // Verify fresh `GpuFacts::new` on Fermi leaves VBIOS/clocks/voltage unmeasured
+    // (no synthetic GV100 seeds even before `activate_fermi_telemetry_runtime` runs).
+    assert!(!facts.bios_version_valid);
+    assert_eq!(facts.live_gpc_khz, 0);
+    assert_eq!(facts.live_xbar_khz, 0);
+    assert_eq!(facts.live_sys_khz, 0);
+    assert_eq!(facts.live_nvd_khz, 0);
+    assert_eq!(facts.live_mclk_khz, 0);
+    assert_eq!(facts.live_volt_uv, 0);
+    assert!(!facts.gpu_initialized);
     g.facts = Some(facts);
     let gpu_id = g.card.gpu_id;
     node.gpus.add(g).unwrap();
@@ -9146,6 +9146,18 @@ fn fermi_telemetry_rmapi_reports_absent_vbios_unmeasured_clocks_zero_nvlink_and_
     multi_clk[60..64].copy_from_slice(&0x0010_0000u32.to_le_bytes());
     assert_eq!(
         run_ctrl(&mut node, CMD_CLK_GET_INFO_V2, &mut multi_clk),
+        status::NOT_SUPPORTED.0
+    );
+
+    // 2b. Virtual P-state info also returns NOT_SUPPORTED on Fermi when VBIOS clocks are absent
+    //     rather than falling back to GV100 arch_clock_defaults.
+    let mut vp_params = std::vec![0u8; 532];
+    vp_params[0..4].copy_from_slice(&0x0001_0000u32.to_le_bytes()); // BOOST virtual P-state
+    vp_params[16..20].copy_from_slice(&2u32.to_le_bytes());
+    vp_params[20..24].copy_from_slice(&0x0000_0001u32.to_le_bytes());
+    vp_params[36..40].copy_from_slice(&0x0000_0010u32.to_le_bytes());
+    assert_eq!(
+        run_ctrl(&mut node, CMD_PERF_GET_VIRTUAL_PSTATE_INFO, &mut vp_params),
         status::NOT_SUPPORTED.0
     );
 
