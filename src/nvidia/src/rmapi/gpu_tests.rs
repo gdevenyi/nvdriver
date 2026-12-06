@@ -9158,11 +9158,25 @@ fn fermi_telemetry_rmapi_reports_absent_vbios_unmeasured_clocks_zero_nvlink_and_
     assert_eq!(u32::from_le_bytes(nvlink[8..12].try_into().unwrap()), 0);
     assert_eq!(u32::from_le_bytes(nvlink[12..16].try_into().unwrap()), 0);
 
-    // 4. Recovery query stays GPU_IS_LOST (0xf) while telemetry_only is true and engines are not live.
+    // 4. Recovery query stays GPU_IS_LOST (0xf) while telemetry_only is true and engines are not live,
+    //    even after attach-register reads populate BAR0 facts on Fermi (`runtime_engines=0`).
+    let attach_vals = [0u32; super::node::ATTACH_REGISTERS.len()];
+    node.gpu_attach_registers(0, &attach_vals).unwrap();
+    assert!(!node.gpus.facts_mut(gpu_id).unwrap().gpu_initialized);
     let mut state_p = std::vec![0u8; 4];
     assert_eq!(
         run_ctrl(&mut node, CMD_GPU_QUERY_STATE_01B2, &mut state_p),
         0xf
     );
     assert!(node.gpus.facts_mut(gpu_id).unwrap().telemetry_only);
+
+    // 5. Fermi EVO display classes stay recognized for inventory without widening GSP-RM routing.
+    assert!(crate::gpu::display::DisplayProfile::is_display_rm_class(
+        0x9070
+    ));
+    assert!(crate::gpu::display::DisplayProfile::is_display_rm_class(
+        0x907d
+    ));
+    assert!(!crate::gpu::display::DisplayProfile::is_gsp_display_rm_class(0x9070));
+    assert!(!crate::gpu::display::DisplayProfile::is_gsp_display_rm_class(0x907d));
 }

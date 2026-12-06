@@ -1062,6 +1062,10 @@ impl KernelGpu {
                 self.implementation,
             );
             ptr::write(
+                ptr::addr_of_mut!((*storage).fermi_telemetry_admitted),
+                self.fermi_telemetry_admitted,
+            );
+            ptr::write(
                 ptr::addr_of_mut!((*storage).pci_identity),
                 self.pci_identity,
             );

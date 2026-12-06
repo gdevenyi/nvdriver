@@ -104,7 +104,7 @@ fn is_gsp_2d_i2m_class(class: u32) -> bool {
 /// DispCapabilities `*73`, Core/Window/WindowImm/CursorImm channels, DispSw, AnyChannel).
 #[inline]
 fn is_gsp_display_class(class: u32) -> bool {
-    nv_rs_core::gpu::display::DisplayProfile::is_display_rm_class(class)
+    nv_rs_core::gpu::display::DisplayProfile::is_gsp_display_rm_class(class)
 }
 
 /// ZBC clear table (`0x9096`) lives in GSP-RM; `0x00da` (SemaphoreSurface), `0x00e0`

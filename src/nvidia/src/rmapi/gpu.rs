@@ -6804,7 +6804,7 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 | 0xd1fa
                 | 0x00e0
                 | 0x00fe
-        ) || (crate::gpu::display::DisplayProfile::is_display_rm_class(object.class)
+        ) || (crate::gpu::display::DisplayProfile::is_gsp_display_rm_class(object.class)
             && !matches!(
                 object.class,
                 0xc371

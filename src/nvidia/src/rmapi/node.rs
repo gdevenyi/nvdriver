@@ -4195,7 +4195,9 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             facts.fb_geo = Some(geo);
             facts.props.l2_cache.total_l2_bytes = geo.l2_cache_bytes;
         }
-        facts.gpu_initialized = true;
+        if !facts.is_fermi() {
+            facts.gpu_initialized = true;
+        }
         Ok(())
     }
 

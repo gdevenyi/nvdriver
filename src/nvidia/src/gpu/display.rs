@@ -344,6 +344,12 @@ impl DisplayProfile {
         }
         display_channels::DispChannelClass::from_rm_class(rm_class).is_ok()
     }
+
+    /// Returns true if `rm_class` is a display class eligible for GSP-RM routing
+    /// (Turing–Rubin); excludes pre-GSP Fermi EVO display classes (`0x9070`, `0x907a..=0x907e`).
+    pub const fn is_gsp_display_rm_class(rm_class: u32) -> bool {
+        !matches!(rm_class, 0x9070 | 0x907a..=0x907e) && Self::is_display_rm_class(rm_class)
+    }
 }
 
 /// Multi-architecture Media Engine (`NVDEC` / `NVENC` / `NVJPG` / `OFA`) class IDs in 580.178.04,

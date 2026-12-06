@@ -2902,11 +2902,17 @@ fn boot_fermi_pre_gsp(
     #[cfg(not(nv_rs_edu_guest))]
     if runtime {
         unsafe extern "C" {
+            fn nv_rs_is_runtime_kthread() -> bool;
             fn nv_rs_runtime_park_wait(pci: *mut core::ffi::c_void) -> i32;
             fn nv_rs_runtime_gr_reset_complete(pci: *mut core::ffi::c_void, rc: i32);
             fn nv_rs_runtime_hshub_complete(pci: *mut core::ffi::c_void, rc: i32);
             fn nv_rs_rmapi_node_lock();
             fn nv_rs_rmapi_node_unlock();
+        }
+        // Only the managed `nvidia_rs_rtN` worker owns shared RMAPI telemetry session
+        // activation and teardown; a diagnostic first-open must not publish or clear it.
+        if !unsafe { nv_rs_is_runtime_kthread() } {
+            return Ok(());
         }
         unsafe {
             // Establish Fermi telemetry facts and initial sensor snapshot strictly under
