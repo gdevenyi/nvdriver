@@ -24,6 +24,7 @@ extern void nv_rs_gpu_pm_resume_finish(void *storage);
 extern int nv_rs_gpu_pm_runtime_suspend(void *storage, bool runtime_was_active);
 extern int nv_rs_gpu_pm_runtime_resume(void *storage, u32 *out_flags);
 extern int nv_rs_gpu_pm_verify_alive(void *storage);
+extern bool nv_rs_gpu_is_telemetry_only(const void *storage);
 extern void nv_rs_modeset_notify_suspend(u32 gpu_id);
 extern void nv_rs_modeset_notify_resume(u32 gpu_id);
 
@@ -212,10 +213,13 @@ static int nv_rs_pm_do_resume(struct device *dev)
     error = pci_enable_device_mem(pdev);
     if (error) {
         dev_err(dev, "pci_enable_device_mem failed on PM resume (%d)\n", error);
+        pci_clear_master(pdev);
         nv_rs_gpu_pm_resume_finish(gpu);
         return -EIO;
     }
-    pci_set_master(pdev);
+    /* Keep Bus Master disabled before liveness verification (and permanently
+     * for read-only telemetry-only Fermi owners). */
+    pci_clear_master(pdev);
 
     error = nv_rs_gpu_pm_verify_alive(gpu);
     if (error) {
@@ -223,6 +227,8 @@ static int nv_rs_pm_do_resume(struct device *dev)
         nv_rs_gpu_pm_resume_finish(gpu);
         return -EIO;
     }
+    if (!nv_rs_gpu_is_telemetry_only(gpu))
+        pci_set_master(pdev);
     nv_rs_rmapi_runtime_userd_ready(gpu_id, true);
     if ((flags & NV_RS_PM_RESUME_RESTART_RUNTIME) && nv_rs_runtime_engines()) {
         struct nv_rs_pci *lease = nv_rs_gpu_owner_pci_get(owner);
@@ -235,6 +241,7 @@ static int nv_rs_pm_do_resume(struct device *dev)
         }
         if (error) {
             dev_err(dev, "runtime engine bring-up failed on PM resume (%d)\n", error);
+            pci_clear_master(pdev);
             nv_rs_gpu_pm_resume_finish(gpu);
             return -EIO;
         }
@@ -333,11 +340,15 @@ static int nv_rs_pmops_runtime_resume(struct device *dev)
         pci_set_power_state(pdev, PCI_D0);
         pci_restore_state(pdev);
         error = pci_enable_device_mem(pdev);
-        if (error)
+        if (error) {
+            pci_clear_master(pdev);
             return -EIO;
-        pci_set_master(pdev);
+        }
+        pci_clear_master(pdev);
         if (nv_rs_gpu_pm_verify_alive(gpu))
             return -EIO;
+        if (!nv_rs_gpu_is_telemetry_only(gpu))
+            pci_set_master(pdev);
         if ((flags & NV_RS_PM_RESUME_RESTART_RUNTIME) && nv_rs_runtime_engines()) {
             struct nv_rs_pci *lease = nv_rs_gpu_owner_pci_get(owner);
             if (lease)
@@ -347,8 +358,10 @@ static int nv_rs_pmops_runtime_resume(struct device *dev)
                 nv_rs_pci_pm_resume_leave(lease);
                 nv_rs_pci_put(lease);
             }
-            if (error)
+            if (error) {
+                pci_clear_master(pdev);
                 return -EIO;
+            }
         }
     }
     return 0;
@@ -409,9 +422,15 @@ static pci_ers_result_t nv_rs_aer_error_detected(struct pci_dev *pdev,
 
 static pci_ers_result_t nv_rs_aer_slot_reset(struct pci_dev *pdev)
 {
-    if (pci_enable_device_mem(pdev))
+    struct nv_rs_gpu_owner *owner = pci_get_drvdata(pdev);
+    if (pci_enable_device_mem(pdev)) {
+        pci_clear_master(pdev);
         return PCI_ERS_RESULT_DISCONNECT;
-    pci_set_master(pdev);
+    }
+    if (!owner || nv_rs_gpu_is_telemetry_only(nv_rs_gpu_owner_state(owner)))
+        pci_clear_master(pdev);
+    else
+        pci_set_master(pdev);
     return PCI_ERS_RESULT_RECOVERED;
 }
 

@@ -2958,7 +2958,7 @@ impl GpuFacts {
             live_mclk_khz: default_mclk_khz,
             live_mclk_observed: false,
             live_power_mw: 0, // 0 = no live PMGR/INA3221 telemetry yet
-            power_limit_mw: default_pwr_mw,
+            power_limit_mw: if is_fermi { 0 } else { default_pwr_mw },
             live_gpu_util_pct: 0,
             live_mem_util_pct: 0,
             live_volt_uv: if is_fermi { 0 } else { 830_000 }, // 0.83 V VBIOS boot voltage
@@ -3494,13 +3494,18 @@ pub fn fb_info_v2(bars: &PciBars, allocated_vram_bytes: u64, params: &mut [u8]) 
 fn fb_info_entry(
     bars: &PciBars,
     fb_geo: Option<FbGeometry>,
+    allow_gv100_geo_fallback: bool,
     usable_vram_bytes: u64,
     explicit_heap_bytes: Option<u64>,
     allocated_vram_bytes: u64,
     largest_free_bytes: Option<u64>,
     idx: u32,
-) -> Option<u32> {
-    let geo = fb_geo.unwrap_or_else(FbGeometry::gv100_default);
+) -> Result<u32, NvStatus> {
+    let geo = if allow_gv100_geo_fallback {
+        Some(fb_geo.unwrap_or_else(FbGeometry::gv100_default))
+    } else {
+        fb_geo
+    };
     let ram_kib = if usable_vram_bytes >= (1u64 << 20) {
         (usable_vram_bytes >> 10).min(u64::from(u32::MAX)) as u32
     } else if bars.bar1_size >= (1u64 << 30) {
@@ -3531,18 +3536,18 @@ fn fb_info_entry(
         0x9 => heap_kib,
         0x12 => largest_free_kib,
         0x16 => free_kib,
-        0xb => geo.bus_width,
-        0xd => geo.ram_type,
+        0xb => geo.ok_or(status::NOT_SUPPORTED)?.bus_width,
+        0xd => geo.ok_or(status::NOT_SUPPORTED)?.ram_type,
         0x10 | 0x17 | 0x18 | 0x30 | 0x32 | 0x33 | 0x34 | 0x36 | 0x3a => 0,
-        0x19 => geo.fbp_count,
-        0x1a => geo.fbp_mask,
-        0x1b => geo.l2_cache_bytes,
-        0x22 => geo.ltc_count,
-        0x23 => geo.lts_count,
+        0x19 => geo.ok_or(status::NOT_SUPPORTED)?.fbp_count,
+        0x1a => geo.ok_or(status::NOT_SUPPORTED)?.fbp_mask,
+        0x1b => geo.ok_or(status::NOT_SUPPORTED)?.l2_cache_bytes,
+        0x22 => geo.ok_or(status::NOT_SUPPORTED)?.ltc_count,
+        0x23 => geo.ok_or(status::NOT_SUPPORTED)?.lts_count,
         0x3b => 0xffff_ffff,
-        _ => return None,
+        _ => return Err(status::INVALID_ARGUMENT),
     };
-    Some(val)
+    Ok(val)
 }
 
 pub fn fb_info_v2_with_usable(
@@ -3567,6 +3572,7 @@ pub fn fb_info_v2_with_heap(
     fb_info_v2_with_stats(
         bars,
         None,
+        true,
         usable_vram_bytes,
         explicit_heap_bytes,
         allocated_vram_bytes,
@@ -3575,9 +3581,11 @@ pub fn fb_info_v2_with_heap(
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn fb_info_v2_with_stats(
     bars: &PciBars,
     fb_geo: Option<FbGeometry>,
+    allow_gv100_geo_fallback: bool,
     usable_vram_bytes: u64,
     explicit_heap_bytes: Option<u64>,
     allocated_vram_bytes: u64,
@@ -3590,16 +3598,18 @@ fn fb_info_v2_with_stats(
     }
     for i in 0..count {
         let idx = get(params, 4 + 8 * i);
-        let Some(val) = fb_info_entry(
+        let val = match fb_info_entry(
             bars,
             fb_geo,
+            allow_gv100_geo_fallback,
             usable_vram_bytes,
             explicit_heap_bytes,
             allocated_vram_bytes,
             largest_free_bytes,
             idx,
-        ) else {
-            return status::INVALID_ARGUMENT;
+        ) {
+            Ok(v) => v,
+            Err(st) => return st,
         };
         put(params, 8 + 8 * i, val);
     }
@@ -3618,6 +3628,7 @@ pub fn fb_info_v1_with_usable(
     fb_info_v1_with_stats(
         bars,
         None,
+        true,
         usable_vram_bytes,
         None,
         allocated_vram_bytes,
@@ -3627,9 +3638,11 @@ pub fn fb_info_v1_with_usable(
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn fb_info_v1_with_stats(
     bars: &PciBars,
     fb_geo: Option<FbGeometry>,
+    allow_gv100_geo_fallback: bool,
     usable_vram_bytes: u64,
     explicit_heap_bytes: Option<u64>,
     allocated_vram_bytes: u64,
@@ -3646,16 +3659,18 @@ fn fb_info_v1_with_stats(
     }
     for i in 0..count {
         let idx = get(nested, 8 * i);
-        let Some(val) = fb_info_entry(
+        let val = match fb_info_entry(
             bars,
             fb_geo,
+            allow_gv100_geo_fallback,
             usable_vram_bytes,
             explicit_heap_bytes,
             allocated_vram_bytes,
             largest_free_bytes,
             idx,
-        ) else {
-            return status::INVALID_ARGUMENT;
+        ) {
+            Ok(v) => v,
+            Err(st) => return st,
         };
         put(nested, 4 + 8 * i, val);
     }
@@ -7792,10 +7807,16 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 crate::rmapi::nvml_ctrl::pmgr_pwr_monitor_status_with_mw(gpu.live_power_mw, params)
             }
             CMD_PMGR_PWR_POLICY_GET_INFO => {
+                if gpu.is_fermi() {
+                    return status::NOT_SUPPORTED;
+                }
                 let limits = crate::rmapi::nvml_ctrl::pwr_limits_for_arch(gpu.arch());
                 crate::rmapi::nvml_ctrl::pmgr_pwr_policy_info_for_limits(limits, params)
             }
             CMD_PMGR_PWR_POLICY_GET_CONTROL => {
+                if gpu.is_fermi() {
+                    return status::NOT_SUPPORTED;
+                }
                 let limits = crate::rmapi::nvml_ctrl::pwr_limits_for_arch(gpu.arch());
                 crate::rmapi::nvml_ctrl::pmgr_pwr_policy_control_for_limits(
                     limits,
@@ -7804,6 +7825,9 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 )
             }
             CMD_PMGR_PWR_POLICY_IDX_LIMIT_ARB_INPUT_GET_CLIENT => {
+                if gpu.is_fermi() {
+                    return status::NOT_SUPPORTED;
+                }
                 let limits = crate::rmapi::nvml_ctrl::pwr_limits_for_arch(gpu.arch());
                 crate::rmapi::nvml_ctrl::pmgr_pwr_policy_limit_arb_input_get_for_limits(
                     limits,
@@ -7812,6 +7836,9 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 )
             }
             CMD_PMGR_PWR_POLICY_IDX_LIMIT_ARB_INPUT_GET => {
+                if gpu.is_fermi() {
+                    return status::NOT_SUPPORTED;
+                }
                 let limits = crate::rmapi::nvml_ctrl::pwr_limits_for_arch(gpu.arch());
                 crate::rmapi::nvml_ctrl::pmgr_pwr_policy_limit_get_for_limits(
                     limits,
@@ -7820,6 +7847,9 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 )
             }
             CMD_PMGR_PWR_POLICY_IDX_LIMIT_ARB_INPUT_SET => {
+                if gpu.is_fermi() {
+                    return status::NOT_SUPPORTED;
+                }
                 let limits = crate::rmapi::nvml_ctrl::pwr_limits_for_arch(gpu.arch());
                 crate::rmapi::nvml_ctrl::pmgr_pwr_policy_limit_arb_input_set_for_limits(
                     limits,
@@ -7878,6 +7908,7 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                                 fb_info_v1_with_stats(
                                     bars,
                                     gpu.fb_geo,
+                                    !gpu.is_fermi(),
                                     usable_vram,
                                     explicit_heap,
                                     used,
@@ -7889,6 +7920,7 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                                 fb_info_v2_with_stats(
                                     bars,
                                     gpu.fb_geo,
+                                    !gpu.is_fermi(),
                                     usable_vram,
                                     explicit_heap,
                                     used,

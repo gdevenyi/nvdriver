@@ -1531,6 +1531,20 @@ pub unsafe extern "C" fn nv_rs_gpu_pm_suspend_rollback(storage: *mut KernelGpu) 
     }
 }
 
+/// Returns `true` when `storage` is an admitted telemetry-only legacy Fermi GPU whose
+/// PCI Bus Master Enable must remain cleared across PM resume and AER recovery.
+/// # Safety
+/// `storage` is a live `KernelGpu` owned by the PCI driver.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_gpu_is_telemetry_only(storage: *const KernelGpu) -> bool {
+    unsafe {
+        if !valid(storage as *mut KernelGpu) {
+            return false;
+        }
+        (*storage).fermi_telemetry_admitted
+    }
+}
+
 /// Begin S3/S4 resume. Returns `1` when caller must restore PCI/hardware and
 /// call `nv_rs_gpu_pm_resume_finish`, `0` for no-op / nested remaining, or `< 0`.
 /// # Safety

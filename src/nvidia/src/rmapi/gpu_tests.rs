@@ -9073,6 +9073,14 @@ fn fermi_telemetry_rmapi_reports_absent_vbios_unmeasured_clocks_zero_nvlink_and_
     g.card.pci_info.device_id = 0x0dc4;
     let mut facts = GpuFacts::new(0x0c32_00a1, 0x0dc4_10de, 0, 0xa1);
     facts.vram_total_bytes = 1u64 << 30;
+    facts.bars = Some(PciBars {
+        bar0: 0xfd00_0000,
+        bar0_size: 16 << 20,
+        bar1: 0xe000_0000,
+        bar1_size: 256 << 20,
+        bar2: 0xf000_0000,
+        bar2_size: 32 << 20,
+    });
     facts.telemetry_only = true;
     // Verify fresh `GpuFacts::new` on Fermi leaves VBIOS/clocks/voltage unmeasured
     // (no synthetic GV100 seeds even before `activate_fermi_telemetry_runtime` runs).
@@ -9191,4 +9199,39 @@ fn fermi_telemetry_rmapi_reports_absent_vbios_unmeasured_clocks_zero_nvlink_and_
     ));
     assert!(!crate::gpu::display::DisplayProfile::is_gsp_display_rm_class(0x9070));
     assert!(!crate::gpu::display::DisplayProfile::is_gsp_display_rm_class(0x907d));
+
+    // 6. CMD_FB_INFO_V2 preserves measured VRAM size (index 0x8) while returning NOT_SUPPORTED
+    //    for unavailable Fermi FB geometry indices (0xb bus width, 0xd RAM type) instead of GV100 defaults.
+    let mut fb_ram = std::vec![0u8; 1028];
+    fb_ram[0..4].copy_from_slice(&1u32.to_le_bytes());
+    fb_ram[4..8].copy_from_slice(&0x8u32.to_le_bytes());
+    assert_eq!(
+        run_ctrl(&mut node, CMD_FB_INFO_V2, &mut fb_ram),
+        status::OK.0
+    );
+    assert_eq!(
+        u32::from_le_bytes(fb_ram[8..12].try_into().unwrap()),
+        1u32 << 20
+    );
+    for geo_idx in [0xbu32, 0xd] {
+        let mut fb_geo = std::vec![0u8; 1028];
+        fb_geo[0..4].copy_from_slice(&1u32.to_le_bytes());
+        fb_geo[4..8].copy_from_slice(&geo_idx.to_le_bytes());
+        assert_eq!(
+            run_ctrl(&mut node, CMD_FB_INFO_V2, &mut fb_geo),
+            status::NOT_SUPPORTED.0
+        );
+    }
+
+    // 7. Fermi power-policy controls return NOT_SUPPORTED rather than GV100's 300 W default.
+    let mut pwr_ctrl = std::vec![0u8; 4432];
+    assert_eq!(
+        run_ctrl(&mut node, CMD_PMGR_PWR_POLICY_GET_CONTROL, &mut pwr_ctrl),
+        status::NOT_SUPPORTED.0
+    );
+    let mut pwr_info = std::vec![0u8; 8620];
+    assert_eq!(
+        run_ctrl(&mut node, CMD_PMGR_PWR_POLICY_GET_INFO, &mut pwr_info),
+        status::NOT_SUPPORTED.0
+    );
 }
