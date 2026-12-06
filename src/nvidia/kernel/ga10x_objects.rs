@@ -2011,6 +2011,12 @@ pub(crate) fn stop_channel(
     outcome
 }
 
+/// Returns the bound `FERMI_VASPACE_A` handle recorded for GSP channel `(client, handle)`.
+pub(crate) fn channel_vas(g: &mut Ga10xGpu, client: u32, handle: u32) -> Option<u32> {
+    let c = g.objs.chan(client, handle)?;
+    Some(g.objs.chan[c].vas)
+}
+
 /// UVM_REGISTER_CHANNEL: runlist, group index, and the context buffers UVM maps into the VA space, by PROMOTE_CTX
 /// id (as NVIDIA's UVM bound them on this card: MAIN 0, PM 1, PATCH 2 of the group; BUNDLE_CB 3, PAGEPOOL 4,
 /// ATTRIBUTE_CB 5, RTV_CB 6, FECS_EVENT 9 (system memory: bit 63 of the address), PRIV_ACCESS_MAP 10,

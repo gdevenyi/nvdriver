@@ -3056,12 +3056,21 @@ fn pre_unmap_memory_dma(node: &Node, owner: u64, top: &[u8]) -> Option<u32> {
         Some(nv_rs_core::rmapi::memory::Backing::Virtual { space, .. }) => space,
         _ => 0,
     };
+    let h_device = match node.classes.find(client, raw_dev) {
+        Some(p) if p.kind == nv_rs_core::rmapi::gpu::Kind::Subdevice => p.parent,
+        _ => match dev_mirror {
+            Some(dev) if dev.class == 0x2080 => dev.parent,
+            _ => raw_dev,
+        },
+    };
+    let dm_root = node.dma_root(gpu, client, h_device, dm_space);
     // Look up the live `DmaMapping` before `Node` removes it so `req_sz == 0` uses the exact
     // recorded `mapped_size` and interior partial unmaps (which `Node` rejects) do not touch PTEs.
     let Some(dm) = node.classes.memory.dma_mappings.iter().flatten().find(|m| {
         !m.quarantined
             && m.client == client
             && m.space == dm_space
+            && m.root == dm_root
             && m.dma == h_dma
             && m.memory == h_mem
             && m.base == va_aligned
@@ -5999,28 +6008,34 @@ pub(crate) fn ga10x_page_directory(
 }
 
 /// UVM_REGISTER_CHANNEL on a GA10x channel, out of line (keeps nvdriver's generic frame small): fills `out` with
-/// the channel's runlist, group and context buffers; false when the channel is not a GA10x one.
+/// the channel's runlist, group and context buffers; returns `None` when the channel is not a GA10x one,
+/// `Some(INVALID_DEVICE)` / `Some(INVALID_CHANNEL)` when GPU or VA space mismatches, or `Some(OK)`.
 #[inline(never)]
 pub(crate) fn ga10x_retain_into(
+    gpu_va_space: u64,
+    expected_gpu_id: Option<u32>,
     client: u32,
     object: u32,
     out: &mut nv_rs_core::uvm::va_space::ChannelInfo,
-) -> bool {
-    let Some(m) = find(client, object) else {
-        return false;
-    };
+) -> Option<nv_rs_abi::NvStatus> {
+    let m = find(client, object)?;
     if !is_gsp_channel_class(m.class) {
-        return false;
+        return None;
     }
-    let Some(g) = ga10x::get(m.gpu) else {
-        return false;
-    };
+    if expected_gpu_id.is_some_and(|gid| m.gpu != gid) {
+        return Some(nv_rs_core::rmapi::status::INVALID_DEVICE);
+    }
+    let g = ga10x::get(m.gpu)?;
+    let vas_client = (gpu_va_space >> 32) as u32;
+    let vas_handle = gpu_va_space as u32;
+    let ch_vas = objs::channel_vas(g, client, object).unwrap_or(0);
+    if !unsafe {
+        crate::rmapi_node::space_matches_gpu_va_space(client, ch_vas, vas_client, vas_handle)
+    } {
+        return Some(nv_rs_core::rmapi::status::INVALID_CHANNEL);
+    }
     let (mut ids, mut pa, mut size) = ([0u32; 12], [0u64; 12], [0u64; 12]);
-    let Some((runlist, tsg, n)) =
-        objs::channel_info(g, client, object, &mut ids, &mut pa, &mut size)
-    else {
-        return false;
-    };
+    let (runlist, tsg, n) = objs::channel_info(g, client, object, &mut ids, &mut pa, &mut size)?;
     out.token = (u64::from(client) << 32) | u64::from(object);
     out.runlist_id = runlist;
     out.tsg = Some(tsg);
@@ -6042,7 +6057,7 @@ pub(crate) fn ga10x_retain_into(
         tsg,
         n as u32,
     );
-    true
+    Some(nv_rs_core::rmapi::status::OK)
 }
 
 /// The binding of a GA10x channel's context buffers at the VAs UVM chose: PROMOTE_CTX with VAs in GSP-RM. `None`:

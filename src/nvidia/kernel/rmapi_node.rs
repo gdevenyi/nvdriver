@@ -131,22 +131,28 @@ pub(crate) mod kernel_alloc {
         }
 
         #[inline(never)]
-        fn reserve_one(&mut self) -> bool {
-            if self.len < self.cap {
+        fn reserve_capacity(&mut self, min_cap: usize) -> bool {
+            if self.cap >= min_cap {
                 return true;
             }
             let elem_size = mem::size_of::<T>();
             if elem_size == 0 {
                 return false;
             }
-            let new_cap = if self.cap == 0 {
+            let mut new_cap = if self.cap == 0 {
                 INITIAL_CAP
             } else {
-                match self.cap.checked_mul(2) {
-                    Some(c) => c,
-                    None => return false,
-                }
+                self.cap
             };
+            while new_cap < min_cap {
+                match new_cap.checked_mul(2) {
+                    Some(c) => new_cap = c,
+                    None => {
+                        new_cap = min_cap;
+                        break;
+                    }
+                }
+            }
             let Some(new_bytes) = new_cap.checked_mul(elem_size) else {
                 return false;
             };
@@ -170,6 +176,17 @@ pub(crate) mod kernel_alloc {
             self.ptr = new_raw.cast::<T>();
             self.cap = new_cap;
             true
+        }
+
+        #[inline(never)]
+        fn reserve_one(&mut self) -> bool {
+            if self.len < self.cap {
+                return true;
+            }
+            let Some(needed) = self.len.checked_add(1) else {
+                return false;
+            };
+            self.reserve_capacity(needed)
         }
 
         #[inline(never)]
@@ -230,8 +247,16 @@ pub(crate) mod kernel_alloc {
             RmapiVec::as_mut_slice(self)
         }
         #[inline]
+        fn capacity(&self) -> usize {
+            self.cap
+        }
+        #[inline]
         fn clear(&mut self) {
             self.len = 0;
+        }
+        #[inline]
+        fn try_reserve(&mut self, min_cap: usize) -> bool {
+            self.reserve_capacity(min_cap)
         }
         #[inline]
         fn try_push(&mut self, value: T) -> bool {
@@ -1747,6 +1772,46 @@ pub(crate) unsafe fn channel_gpu_id(client: u32, handle: u32) -> Result<u32, nv_
     }
 }
 
+/// Returns `true` iff `(ch_client, ch_space)` refers to the same `FERMI_VASPACE_A` as
+/// `(vas_client, vas_handle)`.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn space_matches_gpu_va_space(
+    ch_client: u32,
+    ch_space: u32,
+    vas_client: u32,
+    vas_handle: u32,
+) -> bool {
+    unsafe {
+        let ptr = RMAPI_NODE_PTR;
+        if ptr.is_null() {
+            return false;
+        }
+        (&*ptr).channel_matches_va_space(ch_client, ch_space, vas_client, vas_handle)
+    }
+}
+
+/// Verifies that native RM channel `(ch_client, ch_handle)` belongs to the GPU VA space
+/// `(vas_client, vas_handle)` before UVM maps or binds any channel resources into that tree.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn channel_matches_gpu_va_space(
+    ch_client: u32,
+    ch_handle: u32,
+    vas_client: u32,
+    vas_handle: u32,
+) -> Result<bool, nv_rs_abi::NvStatus> {
+    unsafe {
+        let ptr = RMAPI_NODE_PTR;
+        if ptr.is_null() {
+            return Err(nv_rs_core::rmapi::status::INVALID_STATE);
+        }
+        let node = &*ptr;
+        let Some(info) = node.classes.channels.channel_info(ch_client, ch_handle) else {
+            return Err(nv_rs_core::rmapi::status::INVALID_CHANNEL);
+        };
+        Ok(node.channel_matches_va_space(ch_client, info.space, vas_client, vas_handle))
+    }
+}
+
 /// Marks a channel context-bound (`bIsContextBound`) and promotes its virtual context
 /// buffers (`0x210`/`0x214` in the instance block) when the GPU's `LiveEngine` is active.
 /// Returns `(status, gpu_id)`.
@@ -2490,16 +2555,15 @@ pub(crate) unsafe fn deactivate_runtime(pci: *mut core::ffi::c_void) -> bool {
         }
         let eng_uuid = (&*ptr::addr_of!(LIVE_ENGINES)).gpu_uuid(gpu_id, incarnation);
         let gpu_uuid = facts_uuid.or(eng_uuid).or(uvm_uuid);
-        // Only release quarantined DMA VA reservations and backing pins when
+        // Only release non-frozen quarantined DMA VA reservations and backing pins when
         // `LiveEngine::deactivate` confirms hardware quiescence (all channels disabled
         // and unbound, TSGs/runlists drained without timeout, PGRAPH idle, and default
-        // PDB TLB invalidated) and no prior incarnation permanently latched quarantine.
+        // PDB TLB invalidated). Any entry permanently frozen by an earlier unconfirmed
+        // incarnation is skipped atomically under its respective lock.
         let quiesced = (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).deactivate_gpu(gpu_id, pci);
-        let quarantine_latched =
-            (&*ptr::addr_of!(LIVE_ENGINES)).is_gpu_quarantine_latched(gpu_id);
         if !node_ptr.is_null() {
             let node = &mut *node_ptr;
-            if quiesced && !quarantine_latched {
+            if quiesced {
                 let mut os = KernelOs;
                 node.classes
                     .memory
@@ -2510,14 +2574,14 @@ pub(crate) unsafe fn deactivate_runtime(pci: *mut core::ffi::c_void) -> bool {
             }
         }
         nv_rs_rmapi_node_unlock();
-        if quiesced && !quarantine_latched {
+        if quiesced {
             if let Some(uuid) = gpu_uuid {
                 nv_rs_uvm_release_retained_backing_uuid(uuid.as_ptr());
             }
             nv_rs_pci_release_adopted_quiesced_uuids(gpu_id);
         }
         nv_rs_rm_api_lock();
-        if quiesced && !quarantine_latched {
+        if quiesced {
             crate::uvm_interface_ffi::reclaim_quarantined_allocs_for_gpu(gpu_id);
         }
         quiesced
@@ -3032,10 +3096,10 @@ pub unsafe extern "C" fn nv_rs_rmapi_bind_gpu_incarnation(
 /// Records confirmed quiescence for `gpu_id` and `incarnation` after PCI removal confirms
 /// permanent PCI disconnect (`disconnected == true`) or verified PCI DMA drain while present
 /// (`disconnected == false`).
-/// Returns `1` on confirmed quiescence when backing may be released, `2` on confirmed quiescence
-/// when permanent quarantine is latched for `gpu_id` (caller must keep retained backing and pins),
-/// `0` when refused (active engine, pending teardown while present, or superseded incarnation),
-/// or `-12` (`-ENOMEM`) on allocation failure.
+/// Returns `1` on confirmed quiescence (releasing non-frozen RM DMA quarantine under
+/// `nv_rs_rmapi_node_lock` while keeping any permanently frozen prior-incarnation entries
+/// reserved), `0` when refused (active engine, pending teardown while present, or superseded
+/// incarnation), or `-12` (`-ENOMEM`) on allocation failure.
 #[cfg(not(nv_rs_edu_guest))]
 #[unsafe(no_mangle)]
 #[inline(never)]
@@ -3055,9 +3119,7 @@ pub unsafe extern "C" fn nv_rs_rmapi_mark_gpu_quiesced(
             incarnation,
             disconnected,
         );
-        let quarantine_latched =
-            (&*ptr::addr_of!(LIVE_ENGINES)).is_gpu_quarantine_latched(gpu_id);
-        if rc > 0 && !quarantine_latched {
+        if rc > 0 {
             let node_ptr = RMAPI_NODE_PTR;
             if !node_ptr.is_null() {
                 let node = &mut *node_ptr;
@@ -3068,7 +3130,7 @@ pub unsafe extern "C" fn nv_rs_rmapi_mark_gpu_quiesced(
             }
         }
         nv_rs_rmapi_node_unlock();
-        if rc > 0 && quarantine_latched { 2 } else { rc }
+        rc
     }
 }
 
@@ -3135,26 +3197,42 @@ pub unsafe extern "C" fn nv_rs_rmapi_gpu_has_quarantined_dma(_gpu_id: u32) -> bo
     false
 }
 
-/// Permanently latches DMA/UVM quarantine for `gpu_id` when a prior unbound incarnation
-/// retired after bounded recovery without establishing DMA-drain or disconnect proof.
+/// Permanently freezes ONLY currently quarantined RM DMA and UVM registry entries for
+/// `gpu_id` when a prior unbound PCI incarnation retired without establishing DMA-drain or
+/// disconnect proof, leaving later incarnations free to release their own confirmed-quiesced
+/// backing. Acquires `nv_rs_rm_api_lock` -> `nv_rs_rmapi_node_lock` (strict lock order).
+/// Returns `true` iff any RM DMA or UVM quarantined entry is frozen for `gpu_id`.
 #[cfg(not(nv_rs_edu_guest))]
 #[unsafe(no_mangle)]
 #[inline(never)]
-pub unsafe extern "C" fn nv_rs_rmapi_latch_gpu_quarantine(gpu_id: u32) {
+pub unsafe extern "C" fn nv_rs_rmapi_freeze_quarantined_dma(gpu_id: u32) -> bool {
     unsafe {
         unsafe extern "C" {
+            fn nv_rs_rm_api_lock();
+            fn nv_rs_rm_api_unlock();
             fn nv_rs_rmapi_node_lock();
             fn nv_rs_rmapi_node_unlock();
         }
+        nv_rs_rm_api_lock();
+        let froze_uvm = crate::uvm_interface_ffi::freeze_quarantined_for_gpu(gpu_id);
         nv_rs_rmapi_node_lock();
-        (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).latch_gpu_quarantine(gpu_id);
+        let node_ptr = RMAPI_NODE_PTR;
+        let froze_rm = !node_ptr.is_null()
+            && (&mut *node_ptr)
+                .classes
+                .memory
+                .freeze_quarantined_dma_for_gpu(gpu_id);
         nv_rs_rmapi_node_unlock();
+        nv_rs_rm_api_unlock();
+        froze_rm || froze_uvm
     }
 }
 
 #[cfg(nv_rs_edu_guest)]
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn nv_rs_rmapi_latch_gpu_quarantine(_gpu_id: u32) {}
+pub unsafe extern "C" fn nv_rs_rmapi_freeze_quarantined_dma(_gpu_id: u32) -> bool {
+    false
+}
 
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) unsafe fn uvm_hw_flush_vas_tlb(gpu_id: u32, pde3: u64) -> bool {

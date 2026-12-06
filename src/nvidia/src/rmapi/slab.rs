@@ -27,7 +27,9 @@ pub trait VecStorage<T>: Sized {
     const EMPTY: Self;
     fn as_slice(&self) -> &[T];
     fn as_mut_slice(&mut self) -> &mut [T];
+    fn capacity(&self) -> usize;
     fn clear(&mut self);
+    fn try_reserve(&mut self, min_cap: usize) -> bool;
     fn try_push(&mut self, value: T) -> bool;
 }
 
@@ -76,7 +78,15 @@ impl<T> VecStorage<T> for EmptyVec<T> {
         &mut []
     }
     #[inline]
+    fn capacity(&self) -> usize {
+        0
+    }
+    #[inline]
     fn clear(&mut self) {}
+    #[inline]
+    fn try_reserve(&mut self, min_cap: usize) -> bool {
+        min_cap == 0
+    }
     #[inline]
     fn try_push(&mut self, _value: T) -> bool {
         false
@@ -124,8 +134,19 @@ impl<T> VecStorage<T> for std::vec::Vec<T> {
         self.as_mut_slice()
     }
     #[inline]
+    fn capacity(&self) -> usize {
+        std::vec::Vec::capacity(self)
+    }
+    #[inline]
     fn clear(&mut self) {
         std::vec::Vec::clear(self);
+    }
+    #[inline]
+    fn try_reserve(&mut self, min_cap: usize) -> bool {
+        if std::vec::Vec::capacity(self) >= min_cap {
+            return true;
+        }
+        std::vec::Vec::try_reserve(self, min_cap.saturating_sub(self.len())).is_ok()
     }
     #[inline]
     fn try_push(&mut self, value: T) -> bool {
@@ -414,6 +435,16 @@ impl<T, A: RmAlloc> DynVec<T, A> {
     #[inline]
     pub fn iter_mut(&mut self) -> slice::IterMut<'_, T> {
         self.items.as_mut_slice().iter_mut()
+    }
+
+    #[inline]
+    pub fn capacity(&self) -> usize {
+        self.items.capacity()
+    }
+
+    #[inline]
+    pub fn try_reserve(&mut self, min_cap: usize) -> bool {
+        self.items.try_reserve(min_cap)
     }
 
     pub fn try_push(&mut self, value: T) -> bool {

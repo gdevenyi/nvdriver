@@ -50,6 +50,8 @@ struct Mock {
     trees: Vec<MockTree>,
     /// Simulates an unstopped bound RM channel whose mappings must remain in place on `0x65`.
     keep_channel_mappings_on_bind_fail: bool,
+    /// When true, `unmap_channel_resource` simulates PTEs cleared without confirmed TLB flush.
+    unmap_channel_unconfirmed: bool,
     /// Optional per-resource-id fault injection for `map_channel_resource`.
     fail_map_resource_id: Option<(u32, NvStatus)>,
     /// Records `(gpu_va_space, channel)` pairs received by `bind_channel`.
@@ -259,7 +261,7 @@ impl Backend for Mock {
         token: u64,
         va: u64,
         size: u64,
-    ) -> Result<bool, Unavailable> {
+    ) -> Result<ChannelUnmapOutcome, Unavailable> {
         self.log
             .push(format!("unmap_channel_resource {token:x} {va:x} {size:x}"));
         let kept = self
@@ -267,7 +269,18 @@ impl Backend for Mock {
             .iter()
             .find(|t| t.token == token)
             .is_some_and(|t| t.keep_channel_mappings || !t.hold.takes_new_mappings());
-        Ok(!kept)
+        if kept {
+            return Ok(ChannelUnmapOutcome::RetainedMapped);
+        }
+        if self.unmap_channel_unconfirmed {
+            if let Some(tree) = self.tree(token) {
+                if tree.hold == TreeHold::Normal {
+                    tree.hold = TreeHold::Unstopped;
+                }
+            }
+            return Ok(ChannelUnmapOutcome::UnconfirmedClear);
+        }
+        Ok(ChannelUnmapOutcome::Cleared)
     }
     fn gpu_va_space_keeps_channel_mappings(&self, token: u64) -> bool {
         self.trees
@@ -548,15 +561,16 @@ fn register_gpu<const R: usize, const C: usize>(
     )
 }
 
-fn register_va_space<const R: usize, const C: usize>(
+fn register_va_space_handle<const R: usize, const C: usize>(
     file: &mut File<R, C>,
     mock: &mut Mock,
     uuid: &[u8; 16],
+    vas_object: u32,
 ) -> u32 {
     let handles = [
         8u32.to_le_bytes(),
         0xc1d0_0001u32.to_le_bytes(),
-        0x5c00_0038u32.to_le_bytes(),
+        vas_object.to_le_bytes(),
     ];
     call(
         file,
@@ -570,6 +584,14 @@ fn register_va_space<const R: usize, const C: usize>(
         ],
     )
     .0
+}
+
+fn register_va_space<const R: usize, const C: usize>(
+    file: &mut File<R, C>,
+    mock: &mut Mock,
+    uuid: &[u8; 16],
+) -> u32 {
+    register_va_space_handle(file, mock, uuid, 0x5c00_0038)
 }
 
 fn register_channel(
@@ -5042,9 +5064,16 @@ fn bind_channel_targets_each_channels_own_gpu_va_space_for_multi_vas_client() {
     assert_eq!(call(&mut file2, &mut mock, ioctl::UVM_INITIALIZE, &[]).0, 0);
     assert_eq!(register_gpu(&mut file1, &mut mock, &UUID_A).0, 0);
     assert_eq!(register_gpu(&mut file2, &mut mock, &UUID_A).0, 0);
-    // Same RM client (0x2000), same GPU (UUID_A), TWO distinct GPU VA-space trees (0x101 vs 0x102).
-    assert_eq!(register_va_space(&mut file1, &mut mock, &UUID_A), 0);
-    assert_eq!(register_va_space(&mut file2, &mut mock, &UUID_A), 0);
+    // Same RM client (0xc1d0_0001), same GPU (UUID_A), TWO distinct RM VA-space objects
+    // (0x5c00_0038 vs 0x5c00_0039) -> two distinct GPU VA-space trees (0x101 vs 0x102).
+    assert_eq!(
+        register_va_space_handle(&mut file1, &mut mock, &UUID_A, 0x5c00_0038),
+        0
+    );
+    assert_eq!(
+        register_va_space_handle(&mut file2, &mut mock, &UUID_A, 0x5c00_0039),
+        0
+    );
     mock.channels.push((
         0x51,
         None,
@@ -5214,5 +5243,199 @@ fn rollback_keeps_mapped_resource_va_reserved_when_unmap_skipped_by_keep_channel
         ),
         0,
         "detaching the GPU VA space must release the retained resource 20 VA reservation"
+    );
+}
+
+#[test]
+fn unconfirmed_channel_unmap_retains_va_without_tsg_reuse_while_retained_mapped_shares() {
+    let (mut file, mut mock) = ready();
+    let shared_res = ChannelResource {
+        id: 1,
+        descriptor: 0x70_0000,
+        alignment: 0x1000,
+        size: 0x1000,
+        page_size: 0x1000,
+    };
+    mock.channels.push((0x71, Some(7), vec![shared_res]));
+    mock.channels.push((0x72, Some(7), vec![shared_res]));
+
+    // Register channel 0x71 in TSG 7 -> maps resource 1 at 0x1000_0000.
+    assert_eq!(
+        register_channel(&mut file, &mut mock, &UUID_A, 0x71, 0x1000_0000, 0x10_0000),
+        0
+    );
+
+    // Unregister channel 0x71 while unmap_channel_resource clears PTEs without confirmed TLB
+    // invalidation (`UnconfirmedClear`).
+    mock.unmap_channel_unconfirmed = true;
+    mock.taken();
+    assert_eq!(
+        call(
+            &mut file,
+            &mut mock,
+            ioctl::UVM_UNREGISTER_CHANNEL,
+            &[
+                (0x10, &0xc1d0_0001u32.to_le_bytes()),
+                (0x14, &0x71u32.to_le_bytes()),
+            ]
+        )
+        .0,
+        0
+    );
+
+    // 0x1000_0000 MUST remain reserved (cannot be allocated by an external range).
+    assert_ne!(
+        range(
+            &mut file,
+            &mut mock,
+            ioctl::UVM_CREATE_EXTERNAL_RANGE,
+            0x1000_0000,
+            0x1000
+        ),
+        0,
+        "uncertain cleared VA 0x1000_0000 must remain reserved until VA-space teardown"
+    );
+
+    // Register sibling channel 0x72 in the SAME TSG 7: it MUST NOT reuse the uncertain
+    // 0x1000_0000 range — it must allocate a fresh VA (0x1000_1000) and call map_channel_resource!
+    mock.unmap_channel_unconfirmed = false;
+    mock.taken();
+    assert_eq!(
+        register_channel(&mut file, &mut mock, &UUID_A, 0x72, 0x1000_0000, 0x10_0000),
+        0
+    );
+    let log2 = mock.taken();
+    assert!(
+        log2.iter()
+            .any(|e| e == "map_channel_resource 101 1 10001000"),
+        "sibling TSG channel must map fresh VA 0x1000_1000 instead of reusing uncertain 0x1000_0000: {log2:?}"
+    );
+    assert!(
+        log2.iter().any(|e| e == "bind_channel 9072 1@10001000"),
+        "sibling TSG channel must bind fresh VA 0x1000_1000: {log2:?}"
+    );
+
+    // Meanwhile, a range retained with `RetainedMapped` (PTEs confirmed installed, e.g., when
+    // keep_channel_mappings skipped unmap) MUST still allow TSG sibling sharing!
+    let (mut file_b, mut mock_b) = ready();
+    mock_b.channels.push((0x81, Some(8), vec![shared_res]));
+    mock_b.channels.push((0x82, Some(8), vec![shared_res]));
+    mock_b.fail = Some(("bind_channel", NvStatus(0x65)));
+    mock_b.keep_channel_mappings_on_bind_fail = true;
+    assert_eq!(
+        register_channel(
+            &mut file_b,
+            &mut mock_b,
+            &UUID_A,
+            0x81,
+            0x1000_0000,
+            0x10_0000
+        ),
+        0x65
+    );
+    mock_b.fail = None;
+    mock_b.keep_channel_mappings_on_bind_fail = false;
+    mock_b.taken();
+    assert_eq!(
+        register_channel(
+            &mut file_b,
+            &mut mock_b,
+            &UUID_A,
+            0x82,
+            0x1000_0000,
+            0x10_0000
+        ),
+        0
+    );
+    let log_b = mock_b.taken();
+    assert!(
+        !log_b.iter().any(|e| e.starts_with("map_channel_resource ")),
+        "RetainedMapped range with confirmed PTEs must preserve TSG sharing: {log_b:?}"
+    );
+    assert!(
+        log_b.iter().any(|e| e == "bind_channel 9082 1@10000000"),
+        "sibling TSG channel must reuse RetainedMapped VA 0x1000_0000: {log_b:?}"
+    );
+}
+
+#[test]
+fn remove_gpu_va_space_rechecks_hold_set_during_detach_and_does_not_leak_hold_to_replacement() {
+    let (mut file, mut mock) = ready();
+    let res = ChannelResource {
+        id: 1,
+        descriptor: 0x80_0000,
+        alignment: 0x1000,
+        size: 0x1000,
+        page_size: 0x1000,
+    };
+    mock.channels.push((0x91, None, vec![res]));
+    mock.channels.push((0x92, None, vec![res]));
+
+    // Register channel 0x91 on the first GPU VA space (token 0x101).
+    assert_eq!(
+        register_channel(&mut file, &mut mock, &UUID_A, 0x91, 0x1000_0000, 0x10_0000),
+        0
+    );
+
+    // Unregister the GPU VA space while `stop_channel` succeeds, but `unmap_channel_resource`
+    // during `detach_channel` returns `UnconfirmedClear`, setting `unstopped_gpus` mid-teardown.
+    mock.unmap_channel_unconfirmed = true;
+    mock.taken();
+    assert_eq!(
+        call(
+            &mut file,
+            &mut mock,
+            ioctl::UVM_UNREGISTER_GPU_VASPACE,
+            &[(0, &UUID_A)]
+        )
+        .0,
+        0
+    );
+    let teardown_log = mock.taken();
+    assert!(
+        teardown_log.iter().any(|e| e == "keep_gpu_va_space 101"),
+        "remove_gpu_va_space must recheck hold after detach_channel and keep tree 101: {teardown_log:?}"
+    );
+    assert!(
+        !teardown_log.iter().any(|e| e == "destroy_gpu_va_space 101"),
+        "remove_gpu_va_space must NOT destroy held tree 101: {teardown_log:?}"
+    );
+
+    // Register a replacement GPU VA space (token 0x102) on the same GPU and register/unregister
+    // a new channel 0x92 cleanly: the old hold MUST have been cleared on old VA-space teardown
+    // so unregister_channel detaches and releases channel 0x92 normally!
+    mock.unmap_channel_unconfirmed = false;
+    assert_eq!(
+        register_va_space_handle(&mut file, &mut mock, &UUID_A, 0x5c00_0039),
+        0
+    );
+    assert_eq!(
+        register_channel(&mut file, &mut mock, &UUID_A, 0x92, 0x1000_0000, 0x10_0000),
+        0
+    );
+    mock.taken();
+    assert_eq!(
+        call(
+            &mut file,
+            &mut mock,
+            ioctl::UVM_UNREGISTER_CHANNEL,
+            &[
+                (0x10, &0xc1d0_0001u32.to_le_bytes()),
+                (0x14, &0x92u32.to_le_bytes()),
+            ]
+        )
+        .0,
+        0
+    );
+    let unreg_log = mock.taken();
+    assert!(
+        unreg_log
+            .iter()
+            .any(|e| e == "unmap_channel_resource 102 10000000 1000"),
+        "replacement VA space must NOT inherit old hold; unregister_channel must unmap: {unreg_log:?}"
+    );
+    assert!(
+        unreg_log.iter().any(|e| e == "release_channel 9092"),
+        "replacement VA space unregister_channel must release channel 0x92: {unreg_log:?}"
     );
 }

@@ -2498,6 +2498,18 @@ pub fn validate_dma_map_aligned_len(
     Ok(aligned_len)
 }
 
+/// Effective hardware page-table root identity for a DMA mapping record.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DmaRoot {
+    /// Pre-GSP / shared hardware page directory (`0` for the GPU's single `rm_default_pdb`,
+    /// or a non-zero externally owned PDB physical address).
+    SharedPdb(u64),
+    /// Split-RM explicit kernel-managed `0x90f1` VA space root, keyed by `space_id`.
+    ExplicitSpace(u64),
+    /// Split-RM per-device implicit default VA space root, keyed by `(client, device)`.
+    DeviceDefault { client: u32, device: u32 },
+}
+
 /// One dynamic GPU VA mapping created by `NV_ESC_RM_MAP_MEMORY_DMA` (`0x57`) on an
 /// un-ranged virtual memory handle (e.g. `0x70` `NV01_MEMORY_VIRTUAL`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2508,11 +2520,11 @@ pub struct DmaMapping {
     /// that device's default VAS root when `space == 0` or `space` has no VAS root.
     pub device: u32,
     pub space: u32,
-    /// Backing GPU ID whose hardware page directory (`pdb`) holds this mapping.
+    /// Backing GPU ID whose hardware page directory (`root`) holds this mapping.
     pub gpu: u32,
-    /// Hardware root page-directory identity (`0` for the GPU's shared `rm_default_pdb`, or a
-    /// non-zero externally owned PDB physical address).
-    pub pdb: u64,
+    /// Effective hardware root identity (shared `rm_default_pdb` on pre-GSP GPUs, explicit
+    /// `0x90f1` `space_id`, or per-device default VAS root on split-RM GPUs).
+    pub root: DmaRoot,
     pub dma: u32,
     pub memory: u32,
     pub base: u64,
@@ -2526,6 +2538,10 @@ pub struct DmaMapping {
     /// True when GPU TLB rollback for this range was unconfirmed (`0x65`); the VA range stays
     /// quarantined and cannot be replaced, unmapped, or reused until GPU teardown/quiesce.
     pub quarantined: bool,
+    /// True when an unconfirmed prior PCI incarnation retired without DMA-drain or disconnect
+    /// proof; this quarantined entry stays permanently reserved even after a later replacement
+    /// incarnation at the same `gpu` slot confirms quiescence.
+    pub permanently_frozen: bool,
     /// Resolved backing storage referenced by live hardware PTEs (`mapped_size > 0`).
     /// Keeps the backing alive across `ContextDma` alias handle frees and preserves it for
     /// replacement/unmap/quarantine without re-resolving potentially freed or reused handles.
@@ -2541,7 +2557,11 @@ pub const MAPPINGS: usize = 3072;
 #[derive(Clone, Copy)]
 enum QuarantinePinSlot {
     Reserved,
-    Pinned { quarantine_gpu: u32, obj: Object },
+    Pinned {
+        quarantine_gpu: u32,
+        obj: Object,
+        permanently_frozen: bool,
+    },
 }
 
 /// Pre-allocated pin slots reserved before programming DMA PTEs so an unconfirmed rollback
@@ -3434,7 +3454,7 @@ impl<A: RmAlloc> Table<A> {
         reserved: Option<Extent>,
         extra_reserved: Option<Extent>,
         turing_plus: bool,
-        quarantine_scope: Option<(u32, u64)>,
+        quarantine_scope: Option<(u32, DmaRoot)>,
         same_space: impl Fn(u32, u32, u32) -> bool,
         mut push_pending: impl FnMut(&mut dyn FnMut(Extent) -> bool) -> bool,
     ) -> Result<Option<Extent>, NvStatus> {
@@ -3468,7 +3488,8 @@ impl<A: RmAlloc> Table<A> {
         for mapping in self.dma_mappings.iter().flatten() {
             let dma_gpu = self.find(mapping.client, mapping.dma).map_or(0, |o| o.gpu);
             let blocks_va = if mapping.quarantined {
-                quarantine_scope.is_some_and(|(gpu, pdb)| mapping.gpu == gpu && mapping.pdb == pdb)
+                quarantine_scope
+                    .is_some_and(|(gpu, root)| mapping.gpu == gpu && mapping.root == root)
             } else {
                 mapping.reserves_va && same_space(mapping.client, dma_gpu, mapping.space)
             };
@@ -3495,22 +3516,24 @@ impl<A: RmAlloc> Table<A> {
     /// Allocates a guaranteed non-overlapping GPU VA range for `NV_ESC_RM_MAP_MEMORY_DMA`
     /// (`0x57`) on an un-ranged virtual memory handle (e.g. `0x70` `NV01_MEMORY_VIRTUAL`),
     /// above GSP-RM's `[0x1_0000_0000, 0x1_2000_0000)` reserved range, checking reservations
-    /// across all handles sharing the same `space_id` via `same_space` and any quarantined
-    /// mappings sharing hardware root `(gpu, pdb)`.
+    /// across all handles sharing the same space via `same_space` and any quarantined or
+    /// live hardware mappings sharing `(gpu, root)`.
     /// Returns `(base, slot)` on success.
     #[allow(clippy::too_many_arguments)]
-    pub fn alloc_dma_va_in_space(
+    #[inline(never)]
+    pub fn alloc_dma_va_in_space_root(
         &mut self,
         client: u32,
+        device: u32,
         space: u32,
         gpu: u32,
-        pdb: u64,
+        root: DmaRoot,
         dma: u32,
         memory: u32,
         size: u64,
         mapped_size: u64,
         backing: Option<DmaBackingRef>,
-        mut same_space: impl FnMut(u32, u32) -> bool,
+        mut same_space: impl FnMut(u32, u32, u32) -> bool,
     ) -> Option<(u64, usize)> {
         const DYN_VA_BASE: u64 = 0x1_2000_0000;
         const DYN_VA_LIMIT: u64 = 0x0000_7fff_ffff_ffff;
@@ -3528,17 +3551,19 @@ impl<A: RmAlloc> Table<A> {
                 ..
             } = object.backing
             {
-                if same_space(object.client, owner) && !self.scratch.try_push(ext) {
+                if same_space(object.client, device, owner) && !self.scratch.try_push(ext) {
                     return None;
                 }
             }
         }
         for mapping in self.dma_mappings.iter().flatten() {
             let block_last = if mapping.quarantined {
-                (mapping.gpu == gpu && mapping.pdb == pdb).then_some(mapping.last)
-            } else if mapping.reserves_va && same_space(mapping.client, mapping.space) {
+                (mapping.gpu == gpu && mapping.root == root).then_some(mapping.last)
+            } else if mapping.reserves_va
+                && same_space(mapping.client, mapping.device, mapping.space)
+            {
                 let mut end = mapping.last;
-                if mapping.mapped_size > 0 && mapping.gpu == gpu && mapping.pdb == pdb {
+                if mapping.mapped_size > 0 && mapping.gpu == gpu && mapping.root == root {
                     end = end.max(
                         mapping
                             .base
@@ -3547,7 +3572,7 @@ impl<A: RmAlloc> Table<A> {
                     );
                 }
                 Some(end)
-            } else if mapping.mapped_size > 0 && mapping.gpu == gpu && mapping.pdb == pdb {
+            } else if mapping.mapped_size > 0 && mapping.gpu == gpu && mapping.root == root {
                 Some(
                     mapping
                         .base
@@ -3587,10 +3612,10 @@ impl<A: RmAlloc> Table<A> {
         let last = base + span - 1;
         let slot = self.insert_dma_mapping(DmaMapping {
             client,
-            device: 0,
+            device,
             space,
             gpu,
-            pdb,
+            root,
             dma,
             memory,
             base,
@@ -3598,9 +3623,39 @@ impl<A: RmAlloc> Table<A> {
             mapped_size,
             reserves_va: true,
             quarantined: false,
+            permanently_frozen: false,
             backing: if mapped_size > 0 { backing } else { None },
         })?;
         Some((base, slot))
+    }
+    /// Compatibility wrapper keyed on `DmaRoot::SharedPdb(pdb)`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn alloc_dma_va_in_space(
+        &mut self,
+        client: u32,
+        space: u32,
+        gpu: u32,
+        pdb: u64,
+        dma: u32,
+        memory: u32,
+        size: u64,
+        mapped_size: u64,
+        backing: Option<DmaBackingRef>,
+        mut same_space: impl FnMut(u32, u32) -> bool,
+    ) -> Option<(u64, usize)> {
+        self.alloc_dma_va_in_space_root(
+            client,
+            0,
+            space,
+            gpu,
+            DmaRoot::SharedPdb(pdb),
+            dma,
+            memory,
+            size,
+            mapped_size,
+            backing,
+            |c, _, s| same_space(c, s),
+        )
     }
     /// Allocates a guaranteed non-overlapping GPU VA range for `(client, space)` alone.
     pub fn alloc_dma_va(
@@ -3625,16 +3680,27 @@ impl<A: RmAlloc> Table<A> {
         )
         .map(|(base, _)| base)
     }
-    /// Returns `true` if any quarantined DMA VA range on hardware root `(gpu, pdb)` overlaps
+    /// Returns `true` if any quarantined DMA VA range on hardware root `(gpu, root)` overlaps
     /// `[base, base + span)`.
-    pub fn has_quarantined_dma_va(&self, gpu: u32, pdb: u64, base: u64, size: u64) -> bool {
+    pub fn has_quarantined_dma_va_in_root(
+        &self,
+        gpu: u32,
+        root: DmaRoot,
+        base: u64,
+        size: u64,
+    ) -> bool {
         let span = size.max(0x1000);
         let Some(last) = base.checked_add(span - 1) else {
             return true;
         };
         self.dma_mappings.iter().flatten().any(|m| {
-            m.quarantined && m.gpu == gpu && m.pdb == pdb && m.base <= last && base <= m.last
+            m.quarantined && m.gpu == gpu && m.root == root && m.base <= last && base <= m.last
         })
+    }
+    /// Returns `true` if any quarantined DMA VA range on hardware root `(gpu, SharedPdb(pdb))`
+    /// overlaps `[base, base + span)`.
+    pub fn has_quarantined_dma_va(&self, gpu: u32, pdb: u64, base: u64, size: u64) -> bool {
+        self.has_quarantined_dma_va_in_root(gpu, DmaRoot::SharedPdb(pdb), base, size)
     }
     /// Pre-reserves `count` (up to 2) slots in `dma_quarantine_pins` BEFORE programming PTEs
     /// so an unconfirmed rollback can retain attempted and replaced backings without allocating
@@ -3685,6 +3751,7 @@ impl<A: RmAlloc> Table<A> {
                 QuarantinePinSlot::Pinned {
                     quarantine_gpu: existing_qgpu,
                     obj: existing,
+                    ..
                 } if existing_qgpu == quarantine_gpu
                     && existing.gpu == obj.gpu
                     && backing_shares_resource(existing.gpu, existing.backing, obj.gpu, obj.backing)
@@ -3707,6 +3774,7 @@ impl<A: RmAlloc> Table<A> {
                 handle: 0,
                 ..obj
             },
+            permanently_frozen: false,
         });
         self.video_cache_on_add(obj.gpu, obj.backing);
     }
@@ -3736,6 +3804,7 @@ impl<A: RmAlloc> Table<A> {
     /// (`0x65`), extending the reserved span to `full_span`, detaching client handle references
     /// so handle frees cannot drop the reservation, and infallibly pinning every backing
     /// (`attempted` and `previous`) into the pre-reserved slots until GPU quiescence/teardown.
+    #[inline(never)]
     pub fn quarantine_dma_va(
         &mut self,
         slot: usize,
@@ -3840,26 +3909,61 @@ impl<A: RmAlloc> Table<A> {
             }
         }
     }
-    /// Returns `true` when any quarantined DMA VA reservation or quarantine backing pin
-    /// remains held for `gpu`.
+    /// Returns `true` when any unfrozen quarantined DMA VA reservation or quarantine backing pin
+    /// remains held for `gpu` (permanently frozen entries are already pinned independently).
     pub fn has_quarantined_dma_for_gpu(&self, gpu: u32) -> bool {
         self.dma_mappings
             .iter()
             .flatten()
-            .any(|m| m.quarantined && m.gpu == gpu)
+            .any(|m| m.quarantined && !m.permanently_frozen && m.gpu == gpu)
             || self.dma_quarantine_pins.iter().flatten().any(|slot| {
                 matches!(
                     slot,
-                    QuarantinePinSlot::Pinned { quarantine_gpu, .. } if *quarantine_gpu == gpu
+                    QuarantinePinSlot::Pinned {
+                        quarantine_gpu,
+                        permanently_frozen,
+                        ..
+                    } if *quarantine_gpu == gpu && !*permanently_frozen
                 )
             })
     }
-    /// Releases all quarantined DMA VA reservations and backing pins for `gpu` once the GPU
-    /// has been deactivated/quiesced, freeing any OS pages, user locks, or scatter chains
-    /// that no remaining live memory object or export pin references.
+    /// Permanently freezes all currently quarantined DMA VA reservations and backing pins for
+    /// `gpu` so later quiescence notifications (e.g. from a replacement incarnation at the same
+    /// slot) cannot release them while still allowing the replacement's own new entries to clean
+    /// up normally. Returns `true` iff any entry for `gpu` is frozen (newly or previously).
+    pub fn freeze_quarantined_dma_for_gpu(&mut self, gpu: u32) -> bool {
+        let mut any_frozen = false;
+        for slot in self.dma_mappings.iter_mut() {
+            if let Some(m) = slot.as_mut() {
+                if m.quarantined && m.gpu == gpu {
+                    m.permanently_frozen = true;
+                    any_frozen = true;
+                }
+            }
+        }
+        for slot in self.dma_quarantine_pins.iter_mut() {
+            if let Some(QuarantinePinSlot::Pinned {
+                quarantine_gpu,
+                permanently_frozen,
+                ..
+            }) = slot.as_mut()
+            {
+                if *quarantine_gpu == gpu {
+                    *permanently_frozen = true;
+                    any_frozen = true;
+                }
+            }
+        }
+        any_frozen
+    }
+    /// Releases all non-frozen quarantined DMA VA reservations and backing pins for `gpu` once
+    /// the GPU has been deactivated/quiesced, freeing any OS pages, user locks, or scatter chains
+    /// that no remaining live memory object, frozen pin, or export pin references.
     pub fn release_dma_quarantine_for_gpu(&mut self, gpu: u32, os: &mut dyn OsMemory) {
         for i in 0..self.dma_mappings.len() {
-            if self.dma_mappings[i].is_some_and(|m| m.quarantined && m.gpu == gpu) {
+            if self.dma_mappings[i]
+                .is_some_and(|m| m.quarantined && !m.permanently_frozen && m.gpu == gpu)
+            {
                 if let Some(m) = self.remove_dma_mapping_at(i) {
                     if let Some(b) = m.backing {
                         self.release_if_unreferenced(b, os);
@@ -3870,7 +3974,11 @@ impl<A: RmAlloc> Table<A> {
         for i in 0..self.dma_quarantine_pins.len() {
             if matches!(
                 self.dma_quarantine_pins[i],
-                Some(QuarantinePinSlot::Pinned { quarantine_gpu, .. }) if quarantine_gpu == gpu
+                Some(QuarantinePinSlot::Pinned {
+                    quarantine_gpu,
+                    permanently_frozen,
+                    ..
+                }) if quarantine_gpu == gpu && !permanently_frozen
             ) {
                 if let Some(QuarantinePinSlot::Pinned { obj, .. }) =
                     self.dma_quarantine_pins.clear_slot(i)
@@ -3887,14 +3995,14 @@ impl<A: RmAlloc> Table<A> {
             }
         }
     }
-    /// Returns `true` when any live DMA mapping on `(gpu, pdb)` other than a same-client,
-    /// same-space, same-base record overlaps `[base, base + mapped_size)`.
-    pub fn has_conflicting_dma_overlap(
+    /// Returns `true` when any live DMA mapping on `(gpu, root)` other than a same-client,
+    /// same-space, same-root, same-base record overlaps `[base, base + mapped_size)`.
+    pub fn has_conflicting_dma_overlap_in_root(
         &self,
         client: u32,
         space: u32,
         gpu: u32,
-        pdb: u64,
+        root: DmaRoot,
         base: u64,
         mapped_size: u64,
     ) -> bool {
@@ -3907,7 +4015,7 @@ impl<A: RmAlloc> Table<A> {
         self.dma_mappings.iter().flatten().any(|m| {
             !m.quarantined
                 && m.gpu == gpu
-                && m.pdb == pdb
+                && m.root == root
                 && !(m.base == base && m.client == client && m.space == space)
                 && m.mapped_size > 0
                 && m.base
@@ -3915,18 +4023,42 @@ impl<A: RmAlloc> Table<A> {
                     .is_some_and(|m_last| m.base <= map_last && base <= m_last)
         })
     }
-
-    /// Transactionally records an explicit `in_va != 0` DMA mapping so `take_dma_va` knows
-    /// its exact span, returning `(new_slot, previous_mapping)` so the caller can roll back
-    /// cleanly if hardware mapping fails. Refuses to overlap any quarantined range or any
-    /// separate live fixed mapping (different base, client, or space) on `(gpu, pdb)`.
-    #[allow(clippy::too_many_arguments)]
-    pub fn record_dma_va_transactional(
-        &mut self,
+    /// Returns `true` when any live DMA mapping on `(gpu, SharedPdb(pdb))` other than a
+    /// same-client, same-space, same-base record overlaps `[base, base + mapped_size)`.
+    pub fn has_conflicting_dma_overlap(
+        &self,
         client: u32,
         space: u32,
         gpu: u32,
         pdb: u64,
+        base: u64,
+        mapped_size: u64,
+    ) -> bool {
+        self.has_conflicting_dma_overlap_in_root(
+            client,
+            space,
+            gpu,
+            DmaRoot::SharedPdb(pdb),
+            base,
+            mapped_size,
+        )
+    }
+
+    /// Transactionally records an explicit `in_va != 0` DMA mapping keyed by its effective
+    /// hardware root `(gpu, root)` so `take_dma_va_in_root` knows its exact span, returning
+    /// `(new_slot, previous_mapping)` so the caller can roll back cleanly if hardware mapping
+    /// fails. Preserves independent records for the same VA in different roots while keeping
+    /// same-root replacement and rejecting overlaps with quarantined or conflicting same-root
+    /// live mappings.
+    #[allow(clippy::too_many_arguments)]
+    #[inline(never)]
+    pub fn record_dma_va_transactional_in_root(
+        &mut self,
+        client: u32,
+        device: u32,
+        space: u32,
+        gpu: u32,
+        root: DmaRoot,
         dma: u32,
         memory: u32,
         base: u64,
@@ -3944,8 +4076,15 @@ impl<A: RmAlloc> Table<A> {
             return None;
         }
         if mapped_size > 0
-            && (self.has_quarantined_dma_va(gpu, pdb, base, mapped_size)
-                || self.has_conflicting_dma_overlap(client, space, gpu, pdb, base, mapped_size))
+            && (self.has_quarantined_dma_va_in_root(gpu, root, base, mapped_size)
+                || self.has_conflicting_dma_overlap_in_root(
+                    client,
+                    space,
+                    gpu,
+                    root,
+                    base,
+                    mapped_size,
+                ))
         {
             return None;
         }
@@ -3956,7 +4095,7 @@ impl<A: RmAlloc> Table<A> {
                     && m.client == client
                     && m.space == space
                     && m.gpu == gpu
-                    && m.pdb == pdb
+                    && m.root == root
                     && m.base == base
                     && m.mapped_size > 0
             });
@@ -3973,7 +4112,7 @@ impl<A: RmAlloc> Table<A> {
                             && m.client == client
                             && m.space == space
                             && m.gpu == gpu
-                            && m.pdb == pdb
+                            && m.root == root
                             && m.base == base
                     })
                 })
@@ -3984,7 +4123,7 @@ impl<A: RmAlloc> Table<A> {
                             && m.client == client
                             && m.space == space
                             && m.gpu == gpu
-                            && m.pdb == pdb
+                            && m.root == root
                             && m.base == base
                     })
                 })
@@ -4001,10 +4140,10 @@ impl<A: RmAlloc> Table<A> {
         }
         let new_mapping = DmaMapping {
             client,
-            device: 0,
+            device,
             space,
             gpu,
-            pdb,
+            root,
             dma,
             memory,
             base,
@@ -4012,6 +4151,7 @@ impl<A: RmAlloc> Table<A> {
             mapped_size,
             reserves_va,
             quarantined: false,
+            permanently_frozen: false,
             backing: if mapped_size > 0 { backing } else { None },
         };
         match self.insert_dma_mapping(new_mapping) {
@@ -4024,11 +4164,36 @@ impl<A: RmAlloc> Table<A> {
             }
         }
     }
-    /// Records the originating `Device` handle on a newly created `DmaMapping` slot.
-    pub fn set_dma_mapping_device(&mut self, slot: usize, device: u32) {
-        if let Some(m) = self.dma_mappings.get_mut(slot).and_then(Option::as_mut) {
-            m.device = device;
-        }
+    /// Compatibility wrapper keyed on `DmaRoot::SharedPdb(pdb)`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_dma_va_transactional(
+        &mut self,
+        client: u32,
+        space: u32,
+        gpu: u32,
+        pdb: u64,
+        dma: u32,
+        memory: u32,
+        base: u64,
+        size: u64,
+        mapped_size: u64,
+        reserves_va: bool,
+        backing: Option<DmaBackingRef>,
+    ) -> Option<(usize, Option<DmaMapping>)> {
+        self.record_dma_va_transactional_in_root(
+            client,
+            0,
+            space,
+            gpu,
+            DmaRoot::SharedPdb(pdb),
+            dma,
+            memory,
+            base,
+            size,
+            mapped_size,
+            reserves_va,
+            backing,
+        )
     }
     /// Rolls back a DMA mapping installed at `slot`, restoring `prev` if it replaced one.
     pub fn rollback_dma_va(&mut self, slot: usize, prev: Option<DmaMapping>) {
@@ -4077,26 +4242,36 @@ impl<A: RmAlloc> Table<A> {
         .is_some()
     }
     /// Returns `true` if any live hardware-mapped (`mapped_size > 0`) or quarantined DMA
-    /// record in `(client, space)` overlaps `[base, base + size)`.
-    pub fn has_hw_dma_overlap(&self, client: u32, space: u32, base: u64, size: u64) -> bool {
+    /// record on `(gpu, root)` overlaps `[base, base + size)`.
+    pub fn has_hw_dma_overlap_in_root(
+        &self,
+        client: u32,
+        space: u32,
+        gpu: u32,
+        root: DmaRoot,
+        base: u64,
+        size: u64,
+    ) -> bool {
         let span = size.max(0x1000).div_ceil(0x1000).saturating_mul(0x1000);
         let last = base.saturating_add(span.saturating_sub(1));
         self.dma_mappings.iter().flatten().any(|m| {
-            (m.mapped_size > 0 || m.quarantined)
-                && m.client == client
-                && m.space == space
+            m.gpu == gpu
+                && m.root == root
+                && (m.quarantined || (m.mapped_size > 0 && m.client == client && m.space == space))
                 && m.base <= last
                 && base <= m.last
         })
     }
-
     /// Validates an `NV_ESC_RM_UNMAP_MEMORY_DMA` request without mutating the ledger,
     /// returning `Ok(Some((slot, mapping, unmap_len, full_remove)))` when a live mapping
     /// matches so the caller can clear/invalidate hardware PTEs BEFORE committing removal.
-    pub fn plan_dma_unmap(
+    #[allow(clippy::too_many_arguments)]
+    #[inline(never)]
+    pub fn plan_dma_unmap_in_root(
         &mut self,
         client: u32,
         space: u32,
+        root: Option<DmaRoot>,
         dma: u32,
         memory: u32,
         va: u64,
@@ -4104,12 +4279,14 @@ impl<A: RmAlloc> Table<A> {
     ) -> Result<Option<(usize, DmaMapping, u64, bool)>, NvStatus> {
         self.last_unmap_dma_size = 0;
         let key = dma_base_key(va);
+        let matches_root = |m: &DmaMapping| root.is_none_or(|r| m.root == r);
         let slot = if self.dma_index.is_active() {
             self.dma_index.find(client, key, |s| {
                 self.dma_mappings[s].is_some_and(|m| {
                     !m.quarantined
                         && m.client == client
                         && m.space == space
+                        && matches_root(&m)
                         && m.dma == dma
                         && m.memory == memory
                         && m.base == va
@@ -4121,6 +4298,7 @@ impl<A: RmAlloc> Table<A> {
                     !m.quarantined
                         && m.client == client
                         && m.space == space
+                        && matches_root(&m)
                         && m.dma == dma
                         && m.memory == memory
                         && m.base == va
@@ -4132,6 +4310,7 @@ impl<A: RmAlloc> Table<A> {
                 !m.quarantined
                     && m.client == client
                     && m.space == space
+                    && matches_root(m)
                     && m.dma == dma
                     && m.memory == memory
                     && m.base < va
@@ -4164,14 +4343,17 @@ impl<A: RmAlloc> Table<A> {
     }
 
     /// Removes or partially shrinks a DMA mapping on `NV_ESC_RM_UNMAP_MEMORY_DMA` (`0x58`),
-    /// requiring `(client, space, dma, memory, base)` to match and recording the exact
+    /// requiring `(client, space, root, dma, memory, base)` to match and recording the exact
     /// unmapped span in `last_unmap_dma_size` for `post_unmap_memory_dma`.
     /// `req_size == 0` unmaps the whole mapping; an interior partial unmap is rejected with
     /// `status::NOT_SUPPORTED` before modifying the mapping record.
-    pub fn take_dma_va(
+    #[allow(clippy::too_many_arguments)]
+    #[inline(never)]
+    pub fn take_dma_va_in_root(
         &mut self,
         client: u32,
         space: u32,
+        root: Option<DmaRoot>,
         dma: u32,
         memory: u32,
         va: u64,
@@ -4179,12 +4361,14 @@ impl<A: RmAlloc> Table<A> {
     ) -> Result<Option<u64>, NvStatus> {
         self.last_unmap_dma_size = 0;
         let key = dma_base_key(va);
+        let matches_root = |m: &DmaMapping| root.is_none_or(|r| m.root == r);
         let slot = if self.dma_index.is_active() {
             self.dma_index.find(client, key, |s| {
                 self.dma_mappings[s].is_some_and(|m| {
                     !m.quarantined
                         && m.client == client
                         && m.space == space
+                        && matches_root(&m)
                         && m.dma == dma
                         && m.memory == memory
                         && m.base == va
@@ -4196,6 +4380,7 @@ impl<A: RmAlloc> Table<A> {
                     !m.quarantined
                         && m.client == client
                         && m.space == space
+                        && matches_root(&m)
                         && m.dma == dma
                         && m.memory == memory
                         && m.base == va
@@ -4207,6 +4392,7 @@ impl<A: RmAlloc> Table<A> {
                 !m.quarantined
                     && m.client == client
                     && m.space == space
+                    && matches_root(m)
                     && m.dma == dma
                     && m.memory == memory
                     && m.base < va
@@ -4253,6 +4439,18 @@ impl<A: RmAlloc> Table<A> {
         }
         self.last_unmap_dma_size = aligned_req;
         Ok(Some(aligned_req))
+    }
+    /// Compatibility wrapper for callers without a split-RM root filter.
+    pub fn take_dma_va(
+        &mut self,
+        client: u32,
+        space: u32,
+        dma: u32,
+        memory: u32,
+        va: u64,
+        req_size: u64,
+    ) -> Result<Option<u64>, NvStatus> {
+        self.take_dma_va_in_root(client, space, None, dma, memory, va, req_size)
     }
     fn obj_slot(&self, client: u32, handle: u32) -> Option<usize> {
         if self.obj_index.is_active() {

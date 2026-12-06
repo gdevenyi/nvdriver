@@ -908,9 +908,14 @@ pub struct Group {
     /// True when a prior `schedule` submitted a runlist command whose hardware wait failed or
     /// timed out, so channel bindings remain live until a retry runlist submission succeeds.
     pub schedule_pending: bool,
-    /// True when a prior `group_preempt` (`wait == true`) failed or timed out, so `group_free`
-    /// must confirm hardware preemption (or defer retirement) even if all members are `flag_3b0`.
+    /// True when a prior `group_preempt` (waiting or non-waiting) failed or timed out, so
+    /// `group_free` must confirm hardware preemption (or keep the TSG ID reserved) even if
+    /// all members are `flag_3b0` or already freed.
     pub pending_preempt: bool,
+    /// True after `group_free` failed its final preempt retry: the RM handle is released
+    /// (`client = 0, handle = 0`), while the hardware TSG ID remains reserved until a later
+    /// `preempt_group` retry confirms and retires engine TSG tracking.
+    pub retire_pending: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -938,6 +943,8 @@ pub struct Channel {
     pub client: u32,
     pub handle: u32,
     pub group: u32,
+    /// Hardware TSG ID of the owning group, preserved across `retire_pending` after `group` is cleared.
+    pub group_id: u32,
     pub gpu: u32,
     /// ChID, which on a GV100 is also the work-submit token.
     pub id: u32,
@@ -1236,14 +1243,14 @@ impl<A: RmAlloc> Table<A> {
         self.groups
             .iter()
             .flatten()
-            .find(|group| group.client == client && group.handle == handle)
+            .find(|group| !group.retire_pending && group.client == client && group.handle == handle)
             .copied()
     }
     fn group_mut(&mut self, client: u32, handle: u32) -> Option<&mut Group> {
         self.groups
             .iter_mut()
             .flatten()
-            .find(|group| group.client == client && group.handle == handle)
+            .find(|group| !group.retire_pending && group.client == client && group.handle == handle)
     }
     pub fn share(&self, client: u32, handle: u32) -> Option<Share> {
         self.shares
@@ -1299,12 +1306,50 @@ impl<A: RmAlloc> Table<A> {
         self.unique
     }
 
-    /// Returns `true` if any deferred-retirement channel on `gpu` still holds a pending
-    /// `preempt_group` retry for hardware TSG `group_id`.
+    /// Returns `true` if a freed group on `gpu` is still held in `retire_pending` awaiting a
+    /// confirmed `preempt_group` retry for hardware TSG `group_id`.
+    fn has_retired_pending_preempt_group(&self, gpu: u32, group_id: u32) -> bool {
+        self.groups
+            .iter()
+            .flatten()
+            .any(|g| g.retire_pending && g.gpu == gpu && g.id == group_id)
+    }
+
+    /// Returns `true` if any deferred-retirement channel or retired pending-preempt group on
+    /// `gpu` still holds a pending `preempt_group` retry for hardware TSG `group_id`.
     fn has_deferred_preempt_group(&self, gpu: u32, group_id: u32) -> bool {
-        self.channels.iter().flatten().any(|ch| {
-            ch.retire_pending && ch.gpu == gpu && ch.pending_preempt_group == Some(group_id)
-        })
+        self.has_retired_pending_preempt_group(gpu, group_id)
+            || self.channels.iter().flatten().any(|ch| {
+                ch.retire_pending && ch.gpu == gpu && ch.pending_preempt_group == Some(group_id)
+            })
+    }
+
+    /// Retries pending hardware preemption for retired groups on `gpu` that have no remaining
+    /// `retire_pending` channels (groups with retired channels retry in `finalize_retired_on_runlist_with`
+    /// so channel unbind stays ordered behind confirmed preemption).
+    fn reap_retired_pending_preempt_groups(&mut self, engine: &mut dyn Engine, gpu: u32) {
+        for idx in 0..self.groups.len() {
+            let Some(g) = self.groups[idx] else {
+                continue;
+            };
+            if !g.retire_pending || g.gpu != gpu {
+                continue;
+            }
+            let has_retired_member = self.channels.iter().flatten().any(|ch| {
+                ch.retire_pending
+                    && ch.gpu == gpu
+                    && (ch.group_id == g.id || ch.pending_preempt_group == Some(g.id))
+            });
+            if has_retired_member {
+                continue;
+            }
+            let st = engine.preempt_group(g.gpu, g.id, true, None);
+            engine.bus_flush(g.gpu);
+            if st == status::OK || st == status::NOT_SUPPORTED {
+                engine.method_buffers_free(g.gpu, g.id);
+                self.groups[idx] = None;
+            }
+        }
     }
 
     /// `kfifoChidMgrAllocChannelGroupHwID_IMPL`: the least unused group id, excluding any
@@ -1391,6 +1436,9 @@ impl<A: RmAlloc> Table<A> {
         if !engine.present(request.gpu) {
             return status::NOT_SUPPORTED;
         }
+        // Opportunistically reap any retired pending-preempt groups on this GPU that have no
+        // remaining retired channels before allocating a hardware TSG ID.
+        self.reap_retired_pending_preempt_groups(engine, request.gpu);
         // kchangrpInit: group id, default timeslice, the heaps, the method buffers, the
         // unique id.
         let kernel = engine.kernel_ids(request.gpu);
@@ -1440,6 +1488,7 @@ impl<A: RmAlloc> Table<A> {
             in_use: false,
             schedule_pending: false,
             pending_preempt: false,
+            retire_pending: false,
         });
         status::OK
     }
@@ -1447,26 +1496,46 @@ impl<A: RmAlloc> Table<A> {
     /// `kchangrpapiDestruct_IMPL` after its channels are gone: `kchangrpDestroy`.
     /// Defers `engine.method_buffers_free` while any retired channel still holds a pending
     /// `preempt_group` retry for this hardware TSG ID, or while a failed group preempt control
-    /// on this group still cannot be confirmed, so engine TSG tracking stays intact for teardown.
+    /// on this group still cannot be confirmed, keeping the TSG ID reserved in `retire_pending`
+    /// so neither TSG ID allocation nor retired-channel finalization can bypass the pending preempt.
     pub fn group_free(&mut self, engine: &mut dyn Engine, client: u32, handle: u32) {
-        let Some(slot) = self.groups.iter_mut().find(|slot| {
-            slot.is_some_and(|group| group.client == client && group.handle == handle)
+        let Some(slot_idx) = self.groups.iter().position(|slot| {
+            slot.is_some_and(|group| {
+                !group.retire_pending && group.client == client && group.handle == handle
+            })
         }) else {
             return;
         };
-        let group = slot.take().expect("slot is live");
-        if !self.has_deferred_preempt_group(group.gpu, group.id) {
-            let mut preempt_confirmed = true;
-            if group.pending_preempt {
-                let st = engine.preempt_group(group.gpu, group.id, true, None);
-                engine.bus_flush(group.gpu);
-                if st != status::OK && st != status::NOT_SUPPORTED {
-                    preempt_confirmed = false;
-                }
+        let group = self.groups[slot_idx].expect("slot is live");
+        let has_channel_preempt = self.channels.iter().flatten().any(|ch| {
+            ch.retire_pending && ch.gpu == group.gpu && ch.pending_preempt_group == Some(group.id)
+        });
+        if has_channel_preempt {
+            self.groups[slot_idx] = None;
+            return;
+        }
+        let mut preempt_confirmed = true;
+        if group.pending_preempt {
+            let st = engine.preempt_group(group.gpu, group.id, true, None);
+            engine.bus_flush(group.gpu);
+            if st != status::OK && st != status::NOT_SUPPORTED {
+                preempt_confirmed = false;
             }
-            if preempt_confirmed {
-                engine.method_buffers_free(group.gpu, group.id);
-            }
+        }
+        if preempt_confirmed {
+            engine.method_buffers_free(group.gpu, group.id);
+            self.groups[slot_idx] = None;
+        } else if let Some(g) = self.groups[slot_idx].as_mut() {
+            // Keep the slot reserved in-place (zero allocation) so `allocate_group_id` cannot
+            // reissue `(gpu, id)` and `finalize_retired_on_runlist_with` retries preempt first.
+            g.retire_pending = true;
+            g.pending_preempt = true;
+            g.client = 0;
+            g.handle = 0;
+            g.space = None;
+            g.context = 0;
+            g.graphics_context = 0;
+            g.legacy_shares = [0; 2];
         }
     }
 
@@ -2055,6 +2124,7 @@ impl<A: RmAlloc> Table<A> {
             client: request.client,
             handle: request.handle,
             group: group_handle,
+            group_id: group.id,
             gpu: request.gpu,
             id,
             cid,
@@ -2835,7 +2905,7 @@ impl<A: RmAlloc> Table<A> {
         let mut scratch_ok = true;
 
         for group in self.groups.iter().flatten() {
-            if group.gpu != gpu {
+            if group.retire_pending || group.gpu != gpu {
                 continue;
             }
             let ch_start = channels_scratch.len();
@@ -3475,7 +3545,14 @@ impl<A: RmAlloc> Table<A> {
             return status::INVALID_ARGUMENT;
         }
         if !wait {
-            return engine.preempt_group(group.gpu, group.id, false, manual.then_some(timeout));
+            let result =
+                engine.preempt_group(group.gpu, group.id, false, manual.then_some(timeout));
+            if result != status::OK && result != status::NOT_SUPPORTED {
+                if let Some(g) = self.group_mut(client, handle) {
+                    g.pending_preempt = true;
+                }
+            }
+            return result;
         }
         let count = self
             .members(client, handle)
@@ -4048,7 +4125,11 @@ impl<A: RmAlloc> Table<A> {
                 continue;
             };
             if ch.retire_pending && ch.gpu == gpu && ch.runlist == runlist {
-                if let Some(group_id) = ch.pending_preempt_group {
+                let pending_gid = ch.pending_preempt_group.or_else(|| {
+                    self.has_retired_pending_preempt_group(ch.gpu, ch.group_id)
+                        .then_some(ch.group_id)
+                });
+                if let Some(group_id) = pending_gid {
                     let st = engine.preempt_group(ch.gpu, group_id, true, None);
                     engine.bus_flush(ch.gpu);
                     if st != status::OK && st != status::NOT_SUPPORTED {
@@ -4057,24 +4138,40 @@ impl<A: RmAlloc> Table<A> {
                     if let Some(c) = self.channels[idx].as_mut() {
                         c.pending_preempt_group = None;
                     }
-                    // If the owning group was already freed while preemption was pending and
-                    // no remaining deferred channel references `group_id`, release engine TSG
-                    // tracking now that hardware preemption is confirmed. If the group still
-                    // exists and is empty, clear its retained `runlist_assigned` lock too.
-                    if !self.has_deferred_preempt_group(ch.gpu, group_id) {
+                    // If the owning group was already freed (or kept `retire_pending`) while
+                    // preemption was pending and no remaining deferred channel references
+                    // `group_id`, release engine TSG tracking and the reserved TSG ID now that
+                    // hardware preemption is confirmed. If the live group still exists and is
+                    // empty, clear its retained `runlist_assigned` lock too.
+                    let other_ch_pending = self.channels.iter().flatten().any(|other| {
+                        other.retire_pending
+                            && other.gpu == ch.gpu
+                            && other.pending_preempt_group == Some(group_id)
+                    });
+                    if !other_ch_pending {
                         let live_group = self
                             .groups
                             .iter()
                             .flatten()
-                            .find(|g| g.gpu == ch.gpu && g.id == group_id)
+                            .find(|g| !g.retire_pending && g.gpu == ch.gpu && g.id == group_id)
                             .map(|g| (g.client, g.handle));
                         if let Some((g_client, g_handle)) = live_group {
+                            if let Some(g) = self.group_mut(g_client, g_handle) {
+                                g.pending_preempt = false;
+                            }
                             if self.member_count(g_client, g_handle) == 0 {
                                 if let Some(g) = self.group_mut(g_client, g_handle) {
                                     g.runlist_assigned = false;
                                 }
                             }
                         } else {
+                            for g_slot in self.groups.iter_mut() {
+                                if g_slot.is_some_and(|g| {
+                                    g.retire_pending && g.gpu == ch.gpu && g.id == group_id
+                                }) {
+                                    *g_slot = None;
+                                }
+                            }
                             engine.method_buffers_free(ch.gpu, group_id);
                         }
                     }
@@ -4208,6 +4305,7 @@ impl<A: RmAlloc> Table<A> {
                 break;
             }
         }
+        self.reap_retired_pending_preempt_groups(engine, gpu);
     }
 
     fn stop_channel(
@@ -4396,7 +4494,7 @@ impl<A: RmAlloc> Table<A> {
             self.share_free(client, handle);
         }
         for group in self.groups.iter_mut().flatten() {
-            if group.client != client {
+            if group.retire_pending || group.client != client {
                 continue;
             }
             if group.context == handle {
@@ -4504,11 +4602,12 @@ impl<A: RmAlloc> Table<A> {
     /// A context share of the group whose class 0x93 object is `handle`: the shares are
     /// dependants of that object. The one with the highest handle first (observed).
     pub fn share_of_context(&self, client: u32, handle: u32) -> Option<u32> {
-        let group = self
-            .groups
-            .iter()
-            .flatten()
-            .find(|group| group.client == client && group.context == handle && handle != 0)?;
+        let group = self.groups.iter().flatten().find(|group| {
+            !group.retire_pending
+                && group.client == client
+                && group.context == handle
+                && handle != 0
+        })?;
         self.shares
             .iter()
             .flatten()
@@ -4553,7 +4652,11 @@ impl<A: RmAlloc> Table<A> {
                 self.groups
                     .iter()
                     .flatten()
-                    .find(|group| group.client == client && group.space == Some(space))
+                    .find(|group| {
+                        !group.retire_pending
+                            && group.client == client
+                            && group.space == Some(space)
+                    })
                     .map(|group| group.handle)
             })
     }
@@ -4938,6 +5041,7 @@ mod unit_tests {
                 in_use: false,
                 schedule_pending: false,
                 pending_preempt: false,
+                retire_pending: false,
             });
             let c_slot = table.channels.alloc_slot().unwrap();
             table.channels[c_slot] = Some(Channel {
@@ -4946,6 +5050,7 @@ mod unit_tests {
                 physical: 0,
                 gpu: 0,
                 group: shared_group_handle,
+                group_id: idx as u32,
                 share: 0,
                 space: 0,
                 veid: 0,
@@ -5212,6 +5317,7 @@ mod unit_tests {
             in_use: false,
             schedule_pending: false,
             pending_preempt: false,
+            retire_pending: false,
         });
         let c_slot = table.channels.alloc_slot().unwrap();
         table.channels[c_slot] = Some(Channel {
@@ -5220,6 +5326,7 @@ mod unit_tests {
             physical: 0,
             gpu: 0,
             group,
+            group_id: 1,
             share: 0,
             space: 0,
             veid: 0,
@@ -5405,6 +5512,7 @@ mod unit_tests {
             physical: 0,
             gpu: 0,
             group,
+            group_id: 1,
             share: 0,
             space: 0,
             veid: 0,
@@ -5627,6 +5735,7 @@ mod unit_tests {
                 in_use: true,
                 schedule_pending: false,
                 pending_preempt: false,
+                retire_pending: false,
             });
             let c_slot = table.channels.alloc_slot().unwrap();
             table.channels[c_slot] = Some(Channel {
@@ -5635,6 +5744,7 @@ mod unit_tests {
                 physical: 0,
                 gpu: 0,
                 group,
+                group_id: idx + 1,
                 share: 0,
                 space: 0,
                 veid: 0,
@@ -5872,6 +5982,7 @@ mod unit_tests {
             in_use: true,
             schedule_pending: false,
             pending_preempt: false,
+            retire_pending: false,
         });
         let c_slot = table.channels.alloc_slot().unwrap();
         table.channels[c_slot] = Some(Channel {
@@ -5880,6 +5991,7 @@ mod unit_tests {
             physical: 0xc572_0001,
             gpu: 0,
             group,
+            group_id: 1,
             share: 0,
             space: 0,
             veid: 0,
@@ -5957,6 +6069,7 @@ mod unit_tests {
             physical: 0xc572_0002,
             gpu: 0,
             group,
+            group_id: 1,
             share: 0,
             space: 0,
             veid: 0,
@@ -6242,6 +6355,7 @@ mod unit_tests {
             in_use: true,
             schedule_pending: false,
             pending_preempt: false,
+            retire_pending: false,
         });
 
         // Orphaned sysmem and video USERD records retained by memory::Table (handle == 0).
@@ -6290,6 +6404,7 @@ mod unit_tests {
             physical: 0xc572_0001,
             gpu: 0,
             group,
+            group_id: 1,
             share: 0,
             space: 0,
             veid: 0,
@@ -6332,6 +6447,7 @@ mod unit_tests {
             physical: 0xc572_0002,
             gpu: 0,
             group,
+            group_id: 1,
             share: 0,
             space: 0,
             veid: 0,
@@ -6736,6 +6852,7 @@ mod unit_tests {
                     in_use: true,
                     schedule_pending: false,
                     pending_preempt: false,
+                    retire_pending: false,
                 });
                 let c_slot = table.channels.alloc_slot().unwrap();
                 table.channels[c_slot] = Some(Channel {
@@ -6749,6 +6866,7 @@ mod unit_tests {
                     runqueue: 0,
                     veid: 0,
                     group: group_h,
+                    group_id: gid,
                     share: 0,
                     space: 0,
                     notifier: None,
@@ -6813,6 +6931,28 @@ mod unit_tests {
             eng.freed_groups.is_empty(),
             "group_free must NOT retire engine TSG entry while preempt retry remains unconfirmed"
         );
+        // TSG ID 7 must stay reserved and `recover_retired_channels` must NOT finalize the
+        // retired channel while `preempt_group(0, 7)` still times out.
+        let kernel = eng.kernel_ids(0);
+        assert_ne!(
+            table.allocate_group_id(0, &kernel),
+            Some(7),
+            "TSG ID 7 must stay reserved while retired preempt remains unconfirmed"
+        );
+        table.recover_retired_channels(&mut eng, 0);
+        assert!(
+            table.channels.iter().flatten().any(|c| c.retire_pending && c.group_id == 7),
+            "retired channel must NOT finalize on runlist rebuild while TSG 7 preempt is unconfirmed"
+        );
+        assert!(eng.freed_groups.is_empty());
+
+        // Once hardware preemption confirms on a later recovery pass, TSG 7 retires cleanly,
+        // `method_buffers_free` runs, the retired channel finalizes, and TSG ID 7 is reusable.
+        eng.preempt_status = status::OK;
+        table.recover_retired_channels(&mut eng, 0);
+        assert_eq!(eng.freed_groups, vec![(0, 7)]);
+        assert!(table.channels.iter().flatten().count() == 0);
+        assert!(table.groups.iter().flatten().count() == 0);
 
         // Case 2: When the retry in `group_free` succeeds, `method_buffers_free` retires cleanly.
         let mut table2 = Table::new();
@@ -6833,5 +6973,76 @@ mod unit_tests {
         table2.group_free(&mut eng2, client, group_h);
         assert_eq!(eng2.preempt_calls, vec![(0, 8, true)]);
         assert_eq!(eng2.freed_groups, vec![(0, 8)]);
+
+        // Case 3: Failed NON-WAITING preempt (`wait == false`) on a group with no deferred
+        // channels must also set `pending_preempt` and keep TSG ID reserved across `group_free`
+        // until a later preempt retry confirms.
+        let mut table3 = Table::new();
+        let g_slot3 = table3.groups.alloc_slot().unwrap();
+        table3.groups[g_slot3] = Some(Group {
+            client,
+            handle: group_h,
+            gpu: 0,
+            space: None,
+            error_notifier: 0,
+            engine_param: 0,
+            id: 0,
+            unique_id: 1,
+            runlist: 0,
+            runlist_assigned: false,
+            timeslice_us: DEFAULT_TIMESLICE_US,
+            interleave_level: 1,
+            legacy: false,
+            subcontexts: 0,
+            method_buffers: [0x2000, 0x3000],
+            context: 0,
+            graphics_context: 0,
+            legacy_shares: [0; 2],
+            in_use: false,
+            schedule_pending: false,
+            pending_preempt: false,
+            retire_pending: false,
+        });
+        let mut eng3 = PreemptTrackEngine {
+            inner: ScheduleRetryEngine::new(None),
+            preempt_status: NvStatus(0x65),
+            preempt_calls: Vec::new(),
+            freed_groups: Vec::new(),
+        };
+        let nowait_params = [0u8, 0, 0, 0, 0, 0, 0, 0]; // wait=0
+        assert_eq!(
+            table3.preempt(&mut eng3, client, group_h, &nowait_params),
+            NvStatus(0x65)
+        );
+        assert!(table3.group(client, group_h).unwrap().pending_preempt);
+        table3.group_free(&mut eng3, client, group_h);
+        assert!(eng3.freed_groups.is_empty());
+        // TSG ID 0 must NOT be reissued by `group_alloc` while preempt still fails.
+        let mut alloc_params = [0u8; GROUP_PARAMS];
+        let resolver = DummyResolver;
+        assert_eq!(
+            table3.group_alloc(
+                &mut eng3,
+                &resolver,
+                &GroupRequest {
+                    client,
+                    handle: group_h + 1,
+                    gpu: 0,
+                    va_mode: 2,
+                    params: &mut alloc_params,
+                    internal: &|_, _| Some(0x9000_0001),
+                },
+            ),
+            status::OK
+        );
+        assert_ne!(
+            table3.group(client, group_h + 1).unwrap().id,
+            0,
+            "TSG ID 0 must not be reissued while non-waiting preempt retry remains unconfirmed"
+        );
+        // Once hardware preempt confirms, `recover_retired_channels` frees TSG 0.
+        eng3.preempt_status = status::OK;
+        table3.recover_retired_channels(&mut eng3, 0);
+        assert_eq!(eng3.freed_groups, vec![(0, 0)]);
     }
 }

@@ -209,6 +209,7 @@ struct nv_rs_retained_uvm_backing {
 	struct list_head node;
 	u8 uuid[16];
 	bool has_uuid;
+	bool permanently_frozen;
 	void *cpu_ptr;
 	size_t alloc_size;
 	bool pages_exact;
@@ -221,6 +222,7 @@ static LIST_HEAD(nv_rs_retained_uvm_list);
 static DEFINE_MUTEX(nv_rs_quiesce_cb_lock);
 static nv_rs_uvm_quiesce_cb_t nv_rs_uvm_quiesce_cb;
 static nv_rs_uvm_quiesce_cb_t nv_rs_uvm_remove_cb;
+static nv_rs_uvm_quiesce_cb_t nv_rs_uvm_freeze_cb;
 
 void nv_rs_uvm_bridge_register_quiesce_cb(nv_rs_uvm_quiesce_cb_t cb);
 void nv_rs_uvm_bridge_register_quiesce_cb(nv_rs_uvm_quiesce_cb_t cb)
@@ -239,6 +241,15 @@ void nv_rs_uvm_bridge_register_remove_cb(nv_rs_uvm_quiesce_cb_t cb)
 	mutex_unlock(&nv_rs_quiesce_cb_lock);
 }
 EXPORT_SYMBOL(nv_rs_uvm_bridge_register_remove_cb);
+
+void nv_rs_uvm_bridge_register_freeze_cb(nv_rs_uvm_quiesce_cb_t cb);
+void nv_rs_uvm_bridge_register_freeze_cb(nv_rs_uvm_quiesce_cb_t cb)
+{
+	mutex_lock(&nv_rs_quiesce_cb_lock);
+	nv_rs_uvm_freeze_cb = cb;
+	mutex_unlock(&nv_rs_quiesce_cb_lock);
+}
+EXPORT_SYMBOL(nv_rs_uvm_bridge_register_freeze_cb);
 
 void nv_rs_uvm_notify_gpu_remove_uuid(const u8 *uuid);
 void nv_rs_uvm_notify_gpu_remove_uuid(const u8 *uuid)
@@ -274,11 +285,13 @@ static void nv_rs_uvm_release_retained_list_uuid(const u8 *uuid)
 		return;
 	/* Hold nv_rs_retained_uvm_lock continuously across the atomic quiescence check,
 	 * stale teardown-failed channel purge, and list detach so no newly activated
-	 * runtime's record can be detached by an earlier quiescence notification. */
+	 * runtime's record can be detached by an earlier quiescence notification, while
+	 * skipping any entry permanently frozen by an unconfirmed prior incarnation. */
 	mutex_lock(&nv_rs_retained_uvm_lock);
 	if (nv_rs_uvm_bridge_purge_quiesced_channels(uuid)) {
 		list_for_each_entry_safe(entry, tmp, &nv_rs_retained_uvm_list, node) {
-			if (entry->has_uuid && memcmp(entry->uuid, uuid, sizeof(entry->uuid)) == 0)
+			if (!entry->permanently_frozen && entry->has_uuid &&
+			    memcmp(entry->uuid, uuid, sizeof(entry->uuid)) == 0)
 				list_move_tail(&entry->node, &to_free);
 		}
 	}
@@ -298,6 +311,30 @@ static void nv_rs_uvm_release_retained_list_uuid(const u8 *uuid)
 		}
 		module_put(THIS_MODULE);
 	}
+}
+
+void nv_rs_uvm_freeze_retained_backing_uuid(const u8 *uuid);
+void nv_rs_uvm_freeze_retained_backing_uuid(const u8 *uuid)
+{
+	struct nv_rs_retained_uvm_backing *entry;
+
+	if (!uuid)
+		return;
+	/* Notify the bridge FIRST (under nv_rs_quiesce_cb_lock) before freezing
+	 * nv_rs_retained_uvm_list so any record handed off during concurrent bridge
+	 * unload (which holds g_bridge_lock across retain_commit and unregisters
+	 * freeze_cb only after draining) is guaranteed to be seen as frozen. */
+	mutex_lock(&nv_rs_quiesce_cb_lock);
+	if (nv_rs_uvm_freeze_cb)
+		nv_rs_uvm_freeze_cb(uuid);
+	mutex_unlock(&nv_rs_quiesce_cb_lock);
+
+	mutex_lock(&nv_rs_retained_uvm_lock);
+	list_for_each_entry(entry, &nv_rs_retained_uvm_list, node) {
+		if (entry->has_uuid && memcmp(entry->uuid, uuid, sizeof(entry->uuid)) == 0)
+			entry->permanently_frozen = true;
+	}
+	mutex_unlock(&nv_rs_retained_uvm_lock);
 }
 
 void nv_rs_uvm_release_retained_backing_uuid(const u8 *uuid);
@@ -335,6 +372,7 @@ void nv_rs_uvm_retain_commit(void *handle, const u8 *uuid, void *cpu_ptr, size_t
 			memset(entry->uuid, 0, sizeof(entry->uuid));
 			entry->has_uuid = false;
 		}
+		entry->permanently_frozen = false;
 		entry->cpu_ptr = cpu_ptr;
 		entry->alloc_size = alloc_size;
 		entry->pages_exact = pages_exact;
@@ -354,3 +392,34 @@ void nv_rs_uvm_retain_commit(void *handle, const u8 *uuid, void *cpu_ptr, size_t
 	}
 }
 EXPORT_SYMBOL(nv_rs_uvm_retain_commit);
+
+void nv_rs_uvm_retain_commit_frozen(void *handle, const u8 *uuid, void *cpu_ptr, size_t alloc_size,
+				    bool pages_exact);
+void nv_rs_uvm_retain_commit_frozen(void *handle, const u8 *uuid, void *cpu_ptr, size_t alloc_size,
+				    bool pages_exact)
+{
+	struct nv_rs_retained_uvm_backing *entry = handle;
+
+	if (!cpu_ptr) {
+		kfree(entry);
+		return;
+	}
+	mutex_lock(&nv_rs_retained_uvm_lock);
+	if (entry) {
+		if (uuid) {
+			memcpy(entry->uuid, uuid, sizeof(entry->uuid));
+			entry->has_uuid = true;
+		} else {
+			memset(entry->uuid, 0, sizeof(entry->uuid));
+			entry->has_uuid = false;
+		}
+		entry->permanently_frozen = true;
+		entry->cpu_ptr = cpu_ptr;
+		entry->alloc_size = alloc_size;
+		entry->pages_exact = pages_exact;
+		__module_get(THIS_MODULE);
+		list_add_tail(&entry->node, &nv_rs_retained_uvm_list);
+	}
+	mutex_unlock(&nv_rs_retained_uvm_lock);
+}
+EXPORT_SYMBOL(nv_rs_uvm_retain_commit_frozen);

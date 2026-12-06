@@ -255,6 +255,20 @@ pub fn map_external_host_pages(
     Ok(())
 }
 
+/// Outcome of [`Backend::unmap_channel_resource`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ChannelUnmapOutcome {
+    /// PTEs were cleared and TLB invalidation was confirmed; the VA range may be released.
+    Cleared,
+    /// Unmap was intentionally skipped (e.g. `keep_channel_mappings` or held tree); the PTEs
+    /// remain validly installed so the VA stays reserved and TSG siblings may safely share it.
+    RetainedMapped,
+    /// PTEs were cleared (or partially cleared) but TLB invalidation could not be confirmed;
+    /// the VA must remain reserved until GPU VA-space teardown and MUST NOT be reused by a
+    /// later TSG channel bind without re-establishing the mapping.
+    UnconfirmedClear,
+}
+
 /// The GPU- and RM-facing half of the module. Method comments name the calls of the stock
 /// module each one stands for; see `analysis/closed-driver-580/uvm.md` for their effects.
 pub trait Backend {
@@ -343,16 +357,16 @@ pub trait Backend {
         va: u64,
     ) -> Result<NvStatus, Unavailable>;
     /// Teardown of a channel resource mapping whose last user left.
-    /// Returns `Ok(true)` only when PTEs are cleared and TLB invalidation is confirmed, or
-    /// `Ok(false)` when unmap was skipped (e.g. `keep_channel_mappings` / held tree) or TLB
-    /// invalidation could not be confirmed so the caller must retain the VA reservation until
-    /// the GPU VA space is detached.
+    /// Returns [`ChannelUnmapOutcome::Cleared`] only when PTEs are cleared and TLB invalidation
+    /// is confirmed, [`ChannelUnmapOutcome::RetainedMapped`] when unmap was skipped and PTEs
+    /// remain validly installed, or [`ChannelUnmapOutcome::UnconfirmedClear`] when PTEs were
+    /// cleared without confirmed TLB invalidation (requiring VA retention without TSG reuse).
     fn unmap_channel_resource(
         &mut self,
         gpu_va_space: u64,
         va: u64,
         size: u64,
-    ) -> Result<bool, Unavailable>;
+    ) -> Result<ChannelUnmapOutcome, Unavailable>;
     /// Returns `true` when `gpu_va_space` has a bound RM channel whose stop/unbind could not
     /// be confirmed, so channel resource mappings must remain intact until the GPU VA space
     /// is torn down/quiesced.
@@ -527,6 +541,9 @@ pub enum RangeKind {
         gpu: u8,
         ref_count: u32,
         retained_unstopped_refs: u32,
+        /// True when PTEs for this range were cleared without confirmed TLB invalidation; the
+        /// VA stays reserved until GPU VA-space teardown and MUST NOT be reused for TSG sharing.
+        pte_uncertain: bool,
         runlist_id: u32,
         tsg: Option<u32>,
         descriptor: u64,
@@ -1394,15 +1411,17 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
                 self.hold_unstopped(backend, gpu)?;
             }
         }
-        let keep = self.unstopped_gpus >> gpu & 1 != 0;
+        let mut keep = self.unstopped_gpus >> gpu & 1 != 0;
         for index in 0..C {
             if self.channels[index]
                 .as_ref()
                 .is_some_and(|channel| channel.gpu == gpu)
             {
                 self.detach_channel(backend, index, keep)?;
+                keep = self.unstopped_gpus >> gpu & 1 != 0;
             }
         }
+        keep = self.unstopped_gpus >> gpu & 1 != 0;
         self.release_retained_unstopped_channel_ranges(gpu);
         self.unmap_maps_within(backend, gpu, (!keep).then_some(token), 0, u64::MAX)?;
         for range in self.ranges[..self.range_count].iter_mut().flatten() {
@@ -2030,6 +2049,7 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
                 if let RangeKind::Channel {
                     gpu: owner,
                     ref_count,
+                    pte_uncertain,
                     runlist_id,
                     tsg,
                     descriptor,
@@ -2037,6 +2057,7 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
                 } = &mut range.kind
                 {
                     if *owner == gpu
+                        && !*pte_uncertain
                         && *tsg == info.tsg
                         && *runlist_id == info.runlist_id
                         && *descriptor == resource.descriptor
@@ -2069,6 +2090,7 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
             gpu,
             ref_count: 1,
             retained_unstopped_refs: 0,
+            pte_uncertain: false,
             runlist_id: info.runlist_id,
             tsg: info.tsg,
             descriptor: resource.descriptor,
@@ -2155,6 +2177,7 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
             let RangeKind::Channel {
                 ref_count,
                 retained_unstopped_refs,
+                pte_uncertain,
                 ..
             } = &mut range.kind
             else {
@@ -2162,21 +2185,33 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
             };
             if *ref_count == 1 {
                 if !created[index] || mapped[index] {
-                    let cleared = match self.gpu_va_space(channel.gpu) {
+                    let outcome = match self.gpu_va_space(channel.gpu) {
                         Some(token) => backend.unmap_channel_resource(
                             token,
                             range.start,
                             range.end - range.start + 1,
                         )?,
-                        None => true,
+                        None => ChannelUnmapOutcome::Cleared,
                     };
-                    if !cleared {
-                        // PTE remains installed or TLB invalidation was unconfirmed: keep
-                        // the VA range reserved until the GPU VA space is detached.
-                        *retained_unstopped_refs = retained_unstopped_refs.saturating_add(1);
-                        self.ranges[range_idx] = Some(range);
-                        retained_any = true;
-                        continue;
+                    match outcome {
+                        ChannelUnmapOutcome::Cleared => {}
+                        ChannelUnmapOutcome::RetainedMapped => {
+                            // Unmap skipped (PTE remains validly installed): keep VA reserved
+                            // and reusable for TSG siblings until the GPU VA space is detached.
+                            *retained_unstopped_refs = retained_unstopped_refs.saturating_add(1);
+                            self.ranges[range_idx] = Some(range);
+                            retained_any = true;
+                            continue;
+                        }
+                        ChannelUnmapOutcome::UnconfirmedClear => {
+                            // PTE cleared without confirmed TLB invalidation: keep VA reserved
+                            // until teardown and exclude it from TSG reuse.
+                            *retained_unstopped_refs = retained_unstopped_refs.saturating_add(1);
+                            *pte_uncertain = true;
+                            self.ranges[range_idx] = Some(range);
+                            retained_any = true;
+                            continue;
+                        }
                     }
                 }
                 self.remove_range(range_idx);
@@ -2231,6 +2266,7 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
             let RangeKind::Channel {
                 ref_count,
                 retained_unstopped_refs,
+                pte_uncertain,
                 ..
             } = &mut range.kind
             else {
@@ -2238,19 +2274,29 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
             };
             if *ref_count == 1 {
                 if !keep {
-                    let cleared = match self.gpu_va_space(gpu) {
+                    let outcome = match self.gpu_va_space(gpu) {
                         Some(va_token) => backend.unmap_channel_resource(
                             va_token,
                             range.start,
                             range.end - range.start + 1,
                         )?,
-                        None => true,
+                        None => ChannelUnmapOutcome::Cleared,
                     };
-                    if !cleared {
-                        *retained_unstopped_refs = retained_unstopped_refs.saturating_add(1);
-                        self.ranges[range_idx] = Some(range);
-                        retained_any = true;
-                        continue;
+                    match outcome {
+                        ChannelUnmapOutcome::Cleared => {}
+                        ChannelUnmapOutcome::RetainedMapped => {
+                            *retained_unstopped_refs = retained_unstopped_refs.saturating_add(1);
+                            self.ranges[range_idx] = Some(range);
+                            retained_any = true;
+                            continue;
+                        }
+                        ChannelUnmapOutcome::UnconfirmedClear => {
+                            *retained_unstopped_refs = retained_unstopped_refs.saturating_add(1);
+                            *pte_uncertain = true;
+                            self.ranges[range_idx] = Some(range);
+                            retained_any = true;
+                            continue;
+                        }
                     }
                 }
                 self.remove_range(range_idx);

@@ -1257,16 +1257,12 @@ int nv_rs_gpu_owner_remove_quiesce(struct nv_rs_gpu_owner *owner, bool check_pci
         int error=nv_rs_gpu_registry_retire(owner->gpu,&owner->key);
         if (error) {
             /* A live slot may still reference this storage. Preserve its
-             * driver base rather than releasing an inconsistent registration,
-             * while still attempting PCI DMA drain / disconnect verification
-             * for the unbound PCI function. */
+             * driver base rather than releasing an inconsistent registration.
+             * Because joining owner->operation is unsafe after a retirement
+             * failure, do not report a live DMA drain proof here; return 0 so
+             * the unbound recovery path keeps backing protected until proof is
+             * established safely. */
             pr_err("nvidia_rs: retaining GPU after registry retirement error %d\n",error);
-            if (check_pci_dma && owner->pci) {
-                if (nv_rs_pci_is_disconnected(owner->pci))
-                    return 2;
-                if (nv_rs_pci_quiesce_dma(owner->pci) == 0)
-                    return 1;
-            }
             return 0;
         }
         owner->registered=false;

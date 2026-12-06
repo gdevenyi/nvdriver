@@ -37,7 +37,7 @@ int nv_rs_pci_bus_master(struct nv_rs_pci *pci, bool enable);
 int nv_rs_pci_quiesce_dma(struct nv_rs_pci *pci);
 int nv_rs_pci_quiesce_pdev_dma(struct pci_dev *pdev);
 #ifndef NV_RS_PCI_HOST_FIXTURE
-int nv_rs_pci_quiesce_unbound_pdev_dma(struct pci_dev *pdev);
+int nv_rs_pci_trylock_quiesce_unbound_pdev(struct pci_dev *pdev);
 #endif
 void nv_rs_pci_retain_devinit_dma(struct nv_rs_pci *pci);
 int nv_rs_pci_drain_removed_dma(struct nv_rs_pci *pci);

@@ -4684,15 +4684,17 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
     }
 
     /// Allocates a dynamic DMA VA range checking reservations across all handles sharing the
-    /// same `space_id` and any quarantined ranges on hardware root `(gpu, pdb)`, matching
-    /// [`memory::Table::virtual_alloc_with_reserved`].
+    /// same space (or same `(client, device)` default VAS on split-RM) and any quarantined or
+    /// live hardware mappings on `(gpu, root)`.
     #[allow(clippy::too_many_arguments)]
+    #[inline(never)]
     pub fn alloc_dma_va(
         &mut self,
         client: u32,
+        device: u32,
         space: u32,
         gpu: u32,
-        pdb: u64,
+        root: memory::DmaRoot,
         dma: u32,
         memory: u32,
         size: u64,
@@ -4708,26 +4710,29 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
                 .find(|e| e.client == client && e.handle == space)
                 .map(|e| e.space_id)
         };
+        let device_scoped_default = matches!(root, memory::DmaRoot::DeviceDefault { .. });
         let Self {
             memory: mem_table,
             spaces,
             ..
         } = self;
-        mem_table.alloc_dma_va_in_space(
+        mem_table.alloc_dma_va_in_space_root(
             client,
+            device,
             space,
             gpu,
-            pdb,
+            root,
             dma,
             memory,
             size,
             mapped_size,
             backing,
-            |c, s| match target_space_id {
+            |c, d, s| match target_space_id {
                 Some(id) => spaces
                     .iter()
                     .flatten()
                     .any(|e| e.client == c && e.handle == s && e.space_id == id),
+                None if device_scoped_default => c == client && s == 0 && d == device,
                 None => c == client && s == 0,
             },
         )
@@ -5166,6 +5171,52 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
     /// Whether the VA-space slab can accept another `SpaceEntry`.
     pub fn has_space_room(&self) -> bool {
         self.spaces.has_room()
+    }
+    /// Returns the shared `space_id` for `(client, handle)` if it is any `FERMI_VASPACE_A` entry.
+    pub fn space_id(&self, client: u32, handle: u32) -> Option<u64> {
+        if handle == 0 {
+            return None;
+        }
+        self.spaces
+            .iter()
+            .flatten()
+            .find(|e| e.client == client && e.handle == handle)
+            .map(|e| e.space_id)
+    }
+    /// Returns the shared `space_id` for `(client, handle)` if it is an explicit kernel-managed
+    /// `FERMI_VASPACE_A` (`Constructed::New` and not externally owned).
+    pub fn explicit_kernel_space_id(&self, client: u32, handle: u32) -> Option<u64> {
+        if handle == 0 {
+            return None;
+        }
+        self.spaces
+            .iter()
+            .flatten()
+            .find(|e| e.client == client && e.handle == handle)
+            .and_then(|e| match e.space {
+                Constructed::New(space) if !space.externally_owned => Some(e.space_id),
+                _ => None,
+            })
+    }
+    /// Computes the effective hardware DMA root identity for `(uses_gsp_rm, client, device, space)`.
+    /// Pre-GSP GPUs install all RM DMA mappings into the GPU's single `rm_default_pdb`
+    /// (`DmaRoot::SharedPdb(0)`). Split-RM / GSP-RM GPUs install mappings into either an explicit
+    /// kernel-managed `0x90f1` VA space (`DmaRoot::ExplicitSpace`) or the originating `Device`
+    /// handle's implicit default VA space (`DmaRoot::DeviceDefault`).
+    pub fn effective_dma_root(
+        &self,
+        uses_gsp_rm: bool,
+        client: u32,
+        device: u32,
+        space: u32,
+    ) -> memory::DmaRoot {
+        if !uses_gsp_rm {
+            return memory::DmaRoot::SharedPdb(0);
+        }
+        match self.explicit_kernel_space_id(client, space) {
+            Some(space_id) => memory::DmaRoot::ExplicitSpace(space_id),
+            None => memory::DmaRoot::DeviceDefault { client, device },
+        }
     }
     /// Whether `(client, handle)` is a channel object (native Volta `Kind::Channel` or
     /// GSP-RM GPFIFO placeholder `Kind::BinaryApi` with a GPFIFO class).
@@ -6016,17 +6067,10 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
         // handles created in an externally owned `0x90f1` space. Key quarantine checks by that
         // same root (`0`) so `CLASS_VIRTUAL` reservations never overlap ranges quarantined by
         // unconfirmed native `0x57` mappings.
-        let target_space_id = if handle == 0 {
-            None
-        } else {
+        let target_space_id = self.classes.space_id(object.client, handle);
+        let target_root =
             self.classes
-                .spaces
-                .iter()
-                .flatten()
-                .find(|e| e.client == object.client && e.handle == handle)
-                .map(|e| e.space_id)
-        };
-        let target_pdb = 0u64;
+                .effective_dma_root(is_gsp_rm, object.client, device.handle, handle);
         let GpuClasses { memory, spaces, .. } = &mut *self.classes;
         let range = match memory.virtual_alloc_reserved_matching_scoped(
             &mut reply,
@@ -6034,7 +6078,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
             gsp_reserved,
             None,
             is_gsp_rm,
-            Some((device.gpu_id, target_pdb)),
+            Some((device.gpu_id, target_root)),
             |c, _, s| match target_space_id {
                 Some(id) => spaces
                     .iter()

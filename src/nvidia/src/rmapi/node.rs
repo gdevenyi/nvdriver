@@ -1559,7 +1559,10 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             } else {
                 0
             };
-            let hw_pdb = 0u64;
+            let uses_gsp_rm = self.gpus.facts(gpu).is_some_and(|f| f.uses_gsp_rm());
+            let hw_root = self
+                .classes
+                .effective_dma_root(uses_gsp_rm, client, h_device, space);
             let installs_hw_ptes = matches!(
                 backing,
                 Backing::System { .. } | Backing::UserPages { .. } | Backing::Video { .. }
@@ -1574,10 +1577,9 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             let (aligned_va, reply_va, dma_slot, prev_dma) = if let Some(va) = fixed_reply_va {
                 let aligned_va = va & !0xfff;
                 if !installs_hw_ptes
-                    && self
-                        .classes
-                        .memory
-                        .has_hw_dma_overlap(client, space, aligned_va, va_span)
+                    && self.classes.memory.has_hw_dma_overlap_in_root(
+                        client, space, gpu, hw_root, aligned_va, va_span,
+                    )
                 {
                     return status::IN_USE;
                 }
@@ -1587,11 +1589,12 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 {
                     return status::NO_MEMORY;
                 }
-                let Some((slot, prev)) = self.classes.memory.record_dma_va_transactional(
+                let Some((slot, prev)) = self.classes.memory.record_dma_va_transactional_in_root(
                     client,
+                    h_device,
                     space,
                     gpu,
-                    hw_pdb,
+                    hw_root,
                     dma,
                     handle,
                     aligned_va,
@@ -1601,9 +1604,9 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                     mem_backing_ref,
                 ) else {
                     if aligned_len > 0
-                        && self.classes.memory.has_quarantined_dma_va(
+                        && self.classes.memory.has_quarantined_dma_va_in_root(
                             gpu,
-                            hw_pdb,
+                            hw_root,
                             aligned_va,
                             aligned_len,
                         )
@@ -1611,11 +1614,11 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                         return NvStatus(0x65);
                     }
                     if record_mapped_size > 0
-                        && self.classes.memory.has_conflicting_dma_overlap(
+                        && self.classes.memory.has_conflicting_dma_overlap_in_root(
                             client,
                             space,
                             gpu,
-                            hw_pdb,
+                            hw_root,
                             aligned_va,
                             record_mapped_size,
                         )
@@ -1624,7 +1627,6 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                     }
                     return status::NO_MEMORY;
                 };
-                self.classes.memory.set_dma_mapping_device(slot, h_device);
                 (aligned_va, va, slot, prev)
             } else {
                 // Dynamic `0x70` (`NV01_MEMORY_VIRTUAL`) or un-ranged DMA handle without
@@ -1633,9 +1635,10 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 // above GSP-RM's `[0x1_0000_0000, 0x1_2000_0000)` reserved range.
                 let Some((alloc_va, slot)) = self.classes.alloc_dma_va(
                     client,
+                    h_device,
                     space,
                     gpu,
-                    hw_pdb,
+                    hw_root,
                     dma,
                     handle,
                     va_span,
@@ -1644,7 +1647,6 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 ) else {
                     return status::NO_MEMORY;
                 };
-                self.classes.memory.set_dma_mapping_device(slot, h_device);
                 if matches!(backing, Backing::Video { .. })
                     && aligned_len != 0
                     && alloc_va.checked_add(aligned_len - 1).is_none()
@@ -1654,156 +1656,170 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 }
                 (alloc_va, alloc_va | page_off, slot, None)
             };
-            let prev_obj = prev_dma.and_then(|old| {
-                old.backing
-                    .map(memory::DmaBackingRef::to_object)
-                    .or_else(|| {
-                        let (prev_mem_h, _) = self
-                            .classes
-                            .resolve_memory_with_offset(old.client, old.memory);
-                        self.classes.memory.find(old.client, prev_mem_h)
-                    })
-            });
-            // Pre-reserve pin capacity for both the attempted and replaced backings BEFORE
-            // writing any hardware PTEs so an unconfirmed rollback cannot lose backing
-            // retention due to slab growth failure on the error path.
-            let pin_needed = usize::from(matches!(
-                mem.backing,
+            let st = self.finish_map_memory_dma(
+                os,
+                engine,
+                &mem,
+                aligned_va,
+                aligned_off,
+                aligned_len,
+                record_mapped_size,
+                video_eff_kind,
+                dma_slot,
+                prev_dma.as_ref(),
+            );
+            if st != status::OK {
+                return st;
+            }
+            top[0x30..0x38].copy_from_slice(&reply_va.to_le_bytes());
+        } else {
+            let reply_va = match self.map_memory_dma_software_fallback(
+                client,
+                h_device,
+                dma,
+                handle,
+                space,
+                dma_range.is_none(),
+                fixed_reply_va,
+                page_off,
+                map_len_for_va,
+            ) {
+                Ok(va) => va,
+                Err(st) => return st,
+            };
+            top[0x30..0x38].copy_from_slice(&reply_va.to_le_bytes());
+        }
+        status::OK
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[inline(never)]
+    fn finish_map_memory_dma(
+        &mut self,
+        os: &mut dyn OsMemory,
+        engine: &mut dyn Engine,
+        mem: &memory::Object,
+        aligned_va: u64,
+        aligned_off: u64,
+        aligned_len: u64,
+        record_mapped_size: u64,
+        video_eff_kind: u8,
+        dma_slot: usize,
+        prev_dma: Option<&memory::DmaMapping>,
+    ) -> NvStatus {
+        let gpu = mem.gpu;
+        let backing = mem.backing;
+        let prev_obj = prev_dma.and_then(|old| {
+            old.backing
+                .map(memory::DmaBackingRef::to_object)
+                .or_else(|| {
+                    let (prev_mem_h, _) = self
+                        .classes
+                        .resolve_memory_with_offset(old.client, old.memory);
+                    self.classes.memory.find(old.client, prev_mem_h)
+                })
+        });
+        // Pre-reserve pin capacity for both the attempted and replaced backings BEFORE
+        // writing any hardware PTEs so an unconfirmed rollback cannot lose backing
+        // retention due to slab growth failure on the error path.
+        let pin_needed = usize::from(matches!(
+            backing,
+            Backing::Video { .. } | Backing::System { .. } | Backing::UserPages { .. }
+        )) + usize::from(prev_obj.is_some_and(|p| {
+            matches!(
+                p.backing,
                 Backing::Video { .. } | Backing::System { .. } | Backing::UserPages { .. }
-            )) + usize::from(prev_obj.is_some_and(|p| {
-                matches!(
-                    p.backing,
-                    Backing::Video { .. } | Backing::System { .. } | Backing::UserPages { .. }
-                )
-            }));
-            let Some(pin_res) = self.classes.memory.reserve_dma_quarantine_pins(pin_needed) else {
-                self.classes.memory.rollback_dma_va(dma_slot, prev_dma);
-                return status::NO_MEMORY;
-            };
-            let outcome = match backing {
-                Backing::System { pages, .. } | Backing::UserPages { pages, .. } => engine
-                    .map_default_sysmem(
-                        gpu,
-                        aligned_va,
-                        pages,
-                        aligned_off / 0x1000,
-                        aligned_len / 0x1000,
-                    ),
-                Backing::Video { .. } => {
-                    let eff_kind = video_eff_kind;
-                    let mut mapped_bytes = 0u64;
-                    let mut vram_outcome = super::channel::DmaMapOutcome::Ok;
-                    let visit_res = self.classes.memory.visit_video_range(
-                        &mem,
-                        aligned_off,
-                        aligned_len,
-                        |cur, phys, chunk| {
-                            let Some(dst_va) = aligned_va.checked_add(cur) else {
-                                vram_outcome = super::channel::DmaMapOutcome::FailedBeforeWrite(
-                                    status::NO_MEMORY,
-                                );
-                                return Err(status::NO_MEMORY);
-                            };
-                            match engine.map_default_vram(gpu, dst_va, phys, chunk, eff_kind) {
-                                super::channel::DmaMapOutcome::Ok => {
-                                    mapped_bytes = mapped_bytes.saturating_add(chunk);
-                                    Ok(())
-                                }
-                                err => {
-                                    vram_outcome = err;
-                                    Err(status::NO_MEMORY)
-                                }
-                            }
-                        },
-                    );
-                    match visit_res {
-                        Ok(()) => super::channel::DmaMapOutcome::Ok,
-                        Err(visit_st) => match vram_outcome {
+            )
+        }));
+        let Some(pin_res) = self.classes.memory.reserve_dma_quarantine_pins(pin_needed) else {
+            self.classes
+                .memory
+                .rollback_dma_va(dma_slot, prev_dma.copied());
+            return status::NO_MEMORY;
+        };
+        let outcome = match backing {
+            Backing::System { pages, .. } | Backing::UserPages { pages, .. } => engine
+                .map_default_sysmem(
+                    gpu,
+                    aligned_va,
+                    pages,
+                    aligned_off / 0x1000,
+                    aligned_len / 0x1000,
+                ),
+            Backing::Video { .. } => {
+                let eff_kind = video_eff_kind;
+                let mut mapped_bytes = 0u64;
+                let mut vram_outcome = super::channel::DmaMapOutcome::Ok;
+                let visit_res = self.classes.memory.visit_video_range(
+                    mem,
+                    aligned_off,
+                    aligned_len,
+                    |cur, phys, chunk| {
+                        let Some(dst_va) = aligned_va.checked_add(cur) else {
+                            vram_outcome =
+                                super::channel::DmaMapOutcome::FailedBeforeWrite(status::NO_MEMORY);
+                            return Err(status::NO_MEMORY);
+                        };
+                        match engine.map_default_vram(gpu, dst_va, phys, chunk, eff_kind) {
                             super::channel::DmaMapOutcome::Ok => {
-                                if mapped_bytes == 0 {
-                                    super::channel::DmaMapOutcome::FailedBeforeWrite(visit_st)
-                                } else if !engine.unmap_default_vram(gpu, aligned_va, mapped_bytes)
-                                {
-                                    super::channel::DmaMapOutcome::UnconfirmedRollback
-                                } else {
-                                    super::channel::DmaMapOutcome::FailedAfterWrite(visit_st)
-                                }
+                                mapped_bytes = mapped_bytes.saturating_add(chunk);
+                                Ok(())
                             }
-                            super::channel::DmaMapOutcome::FailedBeforeWrite(st)
-                                if mapped_bytes == 0 =>
-                            {
-                                super::channel::DmaMapOutcome::FailedBeforeWrite(st)
+                            err => {
+                                vram_outcome = err;
+                                Err(status::NO_MEMORY)
                             }
-                            super::channel::DmaMapOutcome::UnconfirmedRollback => {
-                                if mapped_bytes > 0 {
-                                    let _ =
-                                        engine.unmap_default_vram(gpu, aligned_va, mapped_bytes);
-                                }
+                        }
+                    },
+                );
+                match visit_res {
+                    Ok(()) => super::channel::DmaMapOutcome::Ok,
+                    Err(visit_st) => match vram_outcome {
+                        super::channel::DmaMapOutcome::Ok => {
+                            if mapped_bytes == 0 {
+                                super::channel::DmaMapOutcome::FailedBeforeWrite(visit_st)
+                            } else if !engine.unmap_default_vram(gpu, aligned_va, mapped_bytes) {
                                 super::channel::DmaMapOutcome::UnconfirmedRollback
-                            }
-                            super::channel::DmaMapOutcome::FailedBeforeWrite(st)
-                            | super::channel::DmaMapOutcome::FailedAfterWrite(st) => {
-                                if mapped_bytes > 0
-                                    && !engine.unmap_default_vram(gpu, aligned_va, mapped_bytes)
-                                {
-                                    super::channel::DmaMapOutcome::UnconfirmedRollback
-                                } else {
-                                    super::channel::DmaMapOutcome::FailedAfterWrite(st)
-                                }
-                            }
-                        },
-                    }
-                }
-                _ => super::channel::DmaMapOutcome::Ok,
-            };
-            match outcome {
-                super::channel::DmaMapOutcome::Ok => {
-                    // If replacing a prior mapping whose span extends beyond the newly
-                    // written range, clear the trailing tail so stale PTEs cannot linger;
-                    // if that tail cleanup cannot be confirmed, quarantine the full span.
-                    if let Some(old) = prev_dma {
-                        if old.mapped_size > record_mapped_size {
-                            let tail_va = aligned_va.saturating_add(record_mapped_size);
-                            let tail_len = old.mapped_size - record_mapped_size;
-                            if !engine.unmap_default_vram(old.gpu, tail_va, tail_len) {
-                                let old_span = old
-                                    .last
-                                    .saturating_sub(old.base)
-                                    .saturating_add(1)
-                                    .max(old.mapped_size);
-                                self.classes.memory.quarantine_dma_va(
-                                    dma_slot,
-                                    record_mapped_size.max(old_span),
-                                    Some(mem),
-                                    prev_obj,
-                                    pin_res,
-                                );
-                                return NvStatus(0x65);
+                            } else {
+                                super::channel::DmaMapOutcome::FailedAfterWrite(visit_st)
                             }
                         }
-                        if let Some(b) = old.backing {
-                            self.classes.memory.release_if_unreferenced(b, os);
-                        }
-                    }
-                    self.classes.memory.release_dma_pin_reservation(pin_res);
-                }
-                super::channel::DmaMapOutcome::FailedBeforeWrite(st) => {
-                    // Failed before any hardware PTE changed: release reservation and restore
-                    // untouched previous record.
-                    self.classes.memory.release_dma_pin_reservation(pin_res);
-                    self.classes.memory.rollback_dma_va(dma_slot, prev_dma);
-                    return st;
-                }
-                super::channel::DmaMapOutcome::FailedAfterWrite(st) => {
-                    // Hardware PTEs in the attempted span were modified and cleanly rolled back.
-                    // If replacing a prior mapping whose span extends beyond what was cleared,
-                    // clear and invalidate the full prior span before dropping its record; if
-                    // that cleanup cannot be confirmed, quarantine the full affected span and
-                    // keep the prior backing pinned until GPU quiescence.
-                    if let Some(old) = prev_dma {
-                        if old.mapped_size > 0
-                            && !engine.unmap_default_vram(old.gpu, old.base, old.mapped_size)
+                        super::channel::DmaMapOutcome::FailedBeforeWrite(st)
+                            if mapped_bytes == 0 =>
                         {
+                            super::channel::DmaMapOutcome::FailedBeforeWrite(st)
+                        }
+                        super::channel::DmaMapOutcome::UnconfirmedRollback => {
+                            if mapped_bytes > 0 {
+                                let _ = engine.unmap_default_vram(gpu, aligned_va, mapped_bytes);
+                            }
+                            super::channel::DmaMapOutcome::UnconfirmedRollback
+                        }
+                        super::channel::DmaMapOutcome::FailedBeforeWrite(st)
+                        | super::channel::DmaMapOutcome::FailedAfterWrite(st) => {
+                            if mapped_bytes > 0
+                                && !engine.unmap_default_vram(gpu, aligned_va, mapped_bytes)
+                            {
+                                super::channel::DmaMapOutcome::UnconfirmedRollback
+                            } else {
+                                super::channel::DmaMapOutcome::FailedAfterWrite(st)
+                            }
+                        }
+                    },
+                }
+            }
+            _ => super::channel::DmaMapOutcome::Ok,
+        };
+        match outcome {
+            super::channel::DmaMapOutcome::Ok => {
+                // If replacing a prior mapping whose span extends beyond the newly
+                // written range, clear the trailing tail so stale PTEs cannot linger;
+                // if that tail cleanup cannot be confirmed, quarantine the full span.
+                if let Some(old) = prev_dma {
+                    if old.mapped_size > record_mapped_size {
+                        let tail_va = aligned_va.saturating_add(record_mapped_size);
+                        let tail_len = old.mapped_size - record_mapped_size;
+                        if !engine.unmap_default_vram(old.gpu, tail_va, tail_len) {
                             let old_span = old
                                 .last
                                 .saturating_sub(old.base)
@@ -1811,98 +1827,201 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                                 .max(old.mapped_size);
                             self.classes.memory.quarantine_dma_va(
                                 dma_slot,
-                                aligned_len.max(old_span),
-                                None,
+                                record_mapped_size.max(old_span),
+                                Some(*mem),
                                 prev_obj,
                                 pin_res,
                             );
                             return NvStatus(0x65);
                         }
-                        if let Some(b) = old.backing {
-                            self.classes.memory.release_if_unreferenced(b, os);
-                        }
                     }
-                    self.classes.memory.release_dma_pin_reservation(pin_res);
-                    self.classes.memory.rollback_dma_va(dma_slot, None);
-                    return st;
+                    if let Some(b) = old.backing {
+                        self.classes.memory.release_if_unreferenced(b, os);
+                    }
                 }
-                super::channel::DmaMapOutcome::UnconfirmedRollback => {
-                    // Quarantine the full affected VA span and pin every backing (`mem` and any
-                    // replaced `prev_obj`) into the pre-reserved slots until GPU quiescence.
-                    let full_span = prev_dma.map_or(aligned_len, |old| {
+                self.classes.memory.release_dma_pin_reservation(pin_res);
+                status::OK
+            }
+            super::channel::DmaMapOutcome::FailedBeforeWrite(st) => {
+                // Failed before any hardware PTE changed: release reservation and restore
+                // untouched previous record.
+                self.classes.memory.release_dma_pin_reservation(pin_res);
+                self.classes
+                    .memory
+                    .rollback_dma_va(dma_slot, prev_dma.copied());
+                st
+            }
+            super::channel::DmaMapOutcome::FailedAfterWrite(st) => {
+                // Hardware PTEs in the attempted span were modified and cleanly rolled back.
+                // If replacing a prior mapping whose span extends beyond what was cleared,
+                // clear and invalidate the full prior span before dropping its record; if
+                // that cleanup cannot be confirmed, quarantine the full affected span and
+                // keep the prior backing pinned until GPU quiescence.
+                if let Some(old) = prev_dma {
+                    if old.mapped_size > 0
+                        && !engine.unmap_default_vram(old.gpu, old.base, old.mapped_size)
+                    {
                         let old_span = old
                             .last
                             .saturating_sub(old.base)
                             .saturating_add(1)
                             .max(old.mapped_size);
-                        aligned_len.max(old_span)
-                    });
-                    self.classes.memory.quarantine_dma_va(
-                        dma_slot,
-                        full_span,
-                        Some(mem),
-                        prev_obj,
-                        pin_res,
-                    );
-                    return NvStatus(0x65);
+                        self.classes.memory.quarantine_dma_va(
+                            dma_slot,
+                            aligned_len.max(old_span),
+                            None,
+                            prev_obj,
+                            pin_res,
+                        );
+                        return NvStatus(0x65);
+                    }
+                    if let Some(b) = old.backing {
+                        self.classes.memory.release_if_unreferenced(b, os);
+                    }
                 }
+                self.classes.memory.release_dma_pin_reservation(pin_res);
+                self.classes.memory.rollback_dma_va(dma_slot, None);
+                st
             }
-            top[0x30..0x38].copy_from_slice(&reply_va.to_le_bytes());
-        } else {
-            let fallback_gpu = self
-                .classes
-                .memory
-                .find(client, dma)
-                .map(|m| m.gpu)
-                .unwrap_or(0);
-            let reply_va = if let Some(va) = fixed_reply_va {
-                let base_va = va & !0xfff;
-                // Never overwrite or replace an existing hardware-mapped or quarantined DMA
-                // record on the software-only fallback path (which would orphan live GPU PTEs).
-                if self
-                    .classes
-                    .memory
-                    .has_hw_dma_overlap(client, space, base_va, map_len_for_va)
-                {
-                    return status::IN_USE;
-                }
-                let Some((slot, _)) = self.classes.memory.record_dma_va_transactional(
-                    client,
-                    space,
-                    fallback_gpu,
-                    0,
-                    dma,
-                    handle,
-                    base_va,
-                    map_len_for_va,
-                    0,
-                    dma_range.is_none(),
-                    None,
-                ) else {
-                    return status::NO_MEMORY;
-                };
-                self.classes.memory.set_dma_mapping_device(slot, h_device);
-                va
-            } else {
-                let Some((alloc_va, slot)) = self.classes.alloc_dma_va(
-                    client,
-                    space,
-                    fallback_gpu,
-                    0,
-                    dma,
-                    handle,
-                    map_len_for_va,
-                    0,
-                    None,
-                ) else {
-                    return status::NO_MEMORY;
-                };
-                self.classes.memory.set_dma_mapping_device(slot, h_device);
-                alloc_va | page_off
-            };
-            top[0x30..0x38].copy_from_slice(&reply_va.to_le_bytes());
+            super::channel::DmaMapOutcome::UnconfirmedRollback => {
+                // Quarantine the full affected VA span and pin every backing (`mem` and any
+                // replaced `prev_obj`) into the pre-reserved slots until GPU quiescence.
+                let full_span = prev_dma.map_or(aligned_len, |old| {
+                    let old_span = old
+                        .last
+                        .saturating_sub(old.base)
+                        .saturating_add(1)
+                        .max(old.mapped_size);
+                    aligned_len.max(old_span)
+                });
+                self.classes.memory.quarantine_dma_va(
+                    dma_slot,
+                    full_span,
+                    Some(*mem),
+                    prev_obj,
+                    pin_res,
+                );
+                NvStatus(0x65)
+            }
         }
-        status::OK
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[inline(never)]
+    fn map_memory_dma_software_fallback(
+        &mut self,
+        client: u32,
+        h_device: u32,
+        dma: u32,
+        handle: u32,
+        space: u32,
+        reserves_va: bool,
+        fixed_reply_va: Option<u64>,
+        page_off: u64,
+        map_len_for_va: u64,
+    ) -> Result<u64, NvStatus> {
+        let fallback_gpu = self
+            .classes
+            .memory
+            .find(client, dma)
+            .map(|m| m.gpu)
+            .or_else(|| {
+                self.classes
+                    .find(client, h_device)
+                    .filter(|e| e.kind == Kind::Device)
+                    .map(|d| d.gpu_id)
+            })
+            .unwrap_or(0);
+        let fallback_gsp = self
+            .gpus
+            .facts(fallback_gpu)
+            .is_some_and(|f| f.uses_gsp_rm());
+        let fallback_root = self
+            .classes
+            .effective_dma_root(fallback_gsp, client, h_device, space);
+        if let Some(va) = fixed_reply_va {
+            let base_va = va & !0xfff;
+            // Never overwrite or replace an existing hardware-mapped or quarantined DMA
+            // record on the software-only fallback path (which would orphan live GPU PTEs).
+            if self.classes.memory.has_hw_dma_overlap_in_root(
+                client,
+                space,
+                fallback_gpu,
+                fallback_root,
+                base_va,
+                map_len_for_va,
+            ) {
+                return Err(status::IN_USE);
+            }
+            let Some((_slot, _)) = self.classes.memory.record_dma_va_transactional_in_root(
+                client,
+                h_device,
+                space,
+                fallback_gpu,
+                fallback_root,
+                dma,
+                handle,
+                base_va,
+                map_len_for_va,
+                0,
+                reserves_va,
+                None,
+            ) else {
+                return Err(status::NO_MEMORY);
+            };
+            Ok(va)
+        } else {
+            let Some((alloc_va, _slot)) = self.classes.alloc_dma_va(
+                client,
+                h_device,
+                space,
+                fallback_gpu,
+                fallback_root,
+                dma,
+                handle,
+                map_len_for_va,
+                0,
+                None,
+            ) else {
+                return Err(status::NO_MEMORY);
+            };
+            Ok(alloc_va | page_off)
+        }
+    }
+
+    /// Computes the effective hardware DMA root identity for `(gpu, client, device, space)` on
+    /// `self` so split-RM callers (`gsp_route`) and `Node` match the exact same ledger key.
+    pub fn dma_root(&self, gpu: u32, client: u32, device: u32, space: u32) -> memory::DmaRoot {
+        let uses_gsp_rm = self.gpus.facts(gpu).is_some_and(|f| f.uses_gsp_rm());
+        self.classes
+            .effective_dma_root(uses_gsp_rm, client, device, space)
+    }
+
+    /// Returns `true` iff a channel bound to `(ch_client, ch_space)` belongs to the same
+    /// `FERMI_VASPACE_A` as `(vas_client, vas_handle)` (matching either the exact `(client,
+    /// handle)` pair or a shared `space_id` across dup'd VA-space handles). Returns `false`
+    /// when either handle is zero (device-default VAS) so a non-UVM channel cannot register
+    /// against a UVM GPU VA space.
+    pub fn channel_matches_va_space(
+        &self,
+        ch_client: u32,
+        ch_space: u32,
+        vas_client: u32,
+        vas_handle: u32,
+    ) -> bool {
+        if ch_space == 0 || vas_handle == 0 {
+            return false;
+        }
+        if ch_client == vas_client && ch_space == vas_handle {
+            return true;
+        }
+        match (
+            self.classes.space_id(ch_client, ch_space),
+            self.classes.space_id(vas_client, vas_handle),
+        ) {
+            (Some(a), Some(b)) => a == b,
+            _ => false,
+        }
     }
 
     /// `NV_ESC_RM_UNMAP_MEMORY_DMA` (`_nv000665rm`, NVOS47_PARAMETERS, 48 bytes).
@@ -1918,6 +2037,11 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         if self.server.client_owner(client) != Some(caller.owner) {
             return status::INVALID_CLIENT;
         }
+        let raw_dev = word(top, 4);
+        let h_device = match self.classes.find(client, raw_dev) {
+            Some(p) if p.kind == Kind::Subdevice => p.parent,
+            _ => raw_dev,
+        };
         let dma = word(top, 8);
         let memory = word(top, 12);
         let raw_va = quad(top, 0x18);
@@ -1929,15 +2053,33 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         } else {
             0
         };
-        let space = match self.classes.memory.find(client, dma).map(|m| m.backing) {
+        let dma_obj = self.classes.memory.find(client, dma);
+        let space = match dma_obj.map(|m| m.backing) {
             Some(Backing::Virtual { space, .. }) => space,
             _ => 0,
         };
-        let plan = match self
-            .classes
-            .memory
-            .plan_dma_unmap(client, space, dma, memory, va, req_size)
-        {
+        let gpu_opt = dma_obj
+            .map(|m| m.gpu)
+            .or_else(|| {
+                let resolved = self.classes.resolve_memory_handle(client, memory);
+                self.classes.memory.find(client, resolved).map(|m| m.gpu)
+            })
+            .or_else(|| {
+                self.classes
+                    .find(client, h_device)
+                    .filter(|e| e.kind == Kind::Device)
+                    .map(|d| d.gpu_id)
+            });
+        let root_filter = gpu_opt.map(|gpu| self.dma_root(gpu, client, h_device, space));
+        let plan = match self.classes.memory.plan_dma_unmap_in_root(
+            client,
+            space,
+            root_filter,
+            dma,
+            memory,
+            va,
+            req_size,
+        ) {
             Ok(Some(plan)) => plan,
             Ok(None) => return status::OK,
             Err(st) => return st,
@@ -1945,11 +2087,15 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         let (slot, mapping, unmap_len, full_remove) = plan;
         if mapping.mapped_size == 0 {
             // Software-only record (never installed hardware PTEs): keep software-only removal.
-            return match self
-                .classes
-                .memory
-                .take_dma_va(client, space, dma, memory, va, req_size)
-            {
+            return match self.classes.memory.take_dma_va_in_root(
+                client,
+                space,
+                Some(mapping.root),
+                dma,
+                memory,
+                va,
+                req_size,
+            ) {
                 Ok(_) => status::OK,
                 Err(st) => st,
             };
@@ -1984,11 +2130,15 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             return NvStatus(0x65);
         }
         self.classes.memory.release_dma_pin_reservation(pin_res);
-        match self
-            .classes
-            .memory
-            .take_dma_va(client, space, dma, memory, va, req_size)
-        {
+        match self.classes.memory.take_dma_va_in_root(
+            client,
+            space,
+            Some(mapping.root),
+            dma,
+            memory,
+            va,
+            req_size,
+        ) {
             Ok(_) => {
                 if full_remove {
                     if let Some(b) = mapping.backing {

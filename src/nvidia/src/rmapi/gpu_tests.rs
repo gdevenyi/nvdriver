@@ -4525,40 +4525,52 @@ fn vulkan_rm_escapes_controls_and_usermode_bar0_parity() {
         "quarantine entry must remain active after rejected replacement"
     );
 
-    // 8c. Quarantine is scoped by hardware root `(gpu, pdb)` across distinct clients/spaces,
-    //     while independent GPUs or PDBs remain unaffected.
+    // 8c. Quarantine is scoped by effective hardware root `(gpu, root)` (on split-RM GA107
+    //     explicit kernel-managed `vas1`, `DmaRoot::ExplicitSpace(space_id)` shared with dup'd
+    //     handle `vas2`), while independent GPUs or device-default roots remain unaffected.
     let mem_obj = node.classes.memory.find(cl, mem_h).unwrap();
     let tiled_obj = node.classes.memory.find(cl, tiled_h).unwrap();
     let hw_gpu = mem_obj.gpu;
+    let hw_root = node.dma_root(hw_gpu, cl, dev, vas1);
+    assert_eq!(hw_root, node.dma_root(hw_gpu, cl, dev, vas2));
+    assert!(matches!(hw_root, memory::DmaRoot::ExplicitSpace(_)));
     assert!(
         node.classes
             .memory
-            .has_quarantined_dma_va(hw_gpu, 0, r1.base, 0x1000),
-        "hardware-root quarantine must cover the shared default PDB on hw_gpu"
+            .has_quarantined_dma_va_in_root(hw_gpu, hw_root, r1.base, 0x1000),
+        "hardware-root quarantine must cover the explicit VAS root on hw_gpu"
     );
     assert!(
-        !node
-            .classes
-            .memory
-            .has_quarantined_dma_va(hw_gpu.wrapping_add(1), 0, r1.base, 0x1000),
+        !node.classes.memory.has_quarantined_dma_va_in_root(
+            hw_gpu.wrapping_add(1),
+            hw_root,
+            r1.base,
+            0x1000
+        ),
         "quarantine on hw_gpu must not affect an independent GPU"
     );
     assert!(
-        !node
-            .classes
-            .memory
-            .has_quarantined_dma_va(hw_gpu, 0x10_0000, r1.base, 0x1000),
-        "quarantine on default PDB (0) must not affect an independent non-zero PDB"
+        !node.classes.memory.has_quarantined_dma_va_in_root(
+            hw_gpu,
+            memory::DmaRoot::DeviceDefault {
+                client: cl,
+                device: dev
+            },
+            r1.base,
+            0x1000
+        ),
+        "quarantine on explicit VAS root must not affect an independent split-RM device default root"
     );
-    // Another client/space on the same `(hw_gpu, 0)` cannot record a fixed mapping over `r1.base`.
+    // Another handle sharing the same `(hw_gpu, hw_root)` cannot record a fixed mapping over `r1.base`.
     assert!(
         node.classes
             .memory
-            .record_dma_va_transactional(
+            .record_dma_va_transactional_in_root(
                 cl.wrapping_add(1),
-                0x9999,
+                dev,
+                vas2,
                 hw_gpu,
-                0,
+                hw_root,
                 0x8888,
                 0x7777,
                 r1.base,
@@ -4568,7 +4580,7 @@ fn vulkan_rm_escapes_controls_and_usermode_bar0_parity() {
                 None,
             )
             .is_none(),
-        "different client/space sharing (hw_gpu, default PDB) must respect quarantine"
+        "different handle sharing (hw_gpu, hw_root) must respect quarantine"
     );
 
     // 8d. Partial fixed-VA replacement of a larger 2-page mapping on FailedAfterWrite:
@@ -4649,9 +4661,12 @@ fn vulkan_rm_escapes_controls_and_usermode_bar0_parity() {
     );
     assert_eq!((rc, word(&small_dma, 0x38)), (0, 0x65));
     assert!(
-        node.classes
-            .memory
-            .has_quarantined_dma_va(hw_gpu, 0, two_page_va + 0x1000, 0x1000),
+        node.classes.memory.has_quarantined_dma_va_in_root(
+            hw_gpu,
+            hw_root,
+            two_page_va + 0x1000,
+            0x1000
+        ),
         "unconfirmed tail cleanup must quarantine the untouched second page too"
     );
 
@@ -4882,15 +4897,17 @@ fn vulkan_rm_escapes_controls_and_usermode_bar0_parity() {
         !node
             .classes
             .memory
-            .has_quarantined_dma_va(hw_gpu, 0, r1.base, 0x1000)
+            .has_quarantined_dma_va_in_root(hw_gpu, hw_root, r1.base, 0x1000)
+            && !node.classes.memory.has_quarantined_dma_va_in_root(
+                hw_gpu,
+                hw_root,
+                two_page_va,
+                0x2000
+            )
             && !node
                 .classes
                 .memory
-                .has_quarantined_dma_va(hw_gpu, 0, two_page_va, 0x2000)
-            && !node
-                .classes
-                .memory
-                .has_quarantined_dma_va(hw_gpu, 0, sys_va, 0x2000),
+                .has_quarantined_dma_va_in_root(hw_gpu, hw_root, sys_va, 0x2000),
         "GPU quiescence must clear all quarantined VA reservations for hw_gpu"
     );
     assert!(
@@ -12802,4 +12819,417 @@ fn empty_hardware_dma_replacement_rejected_before_removing_old_mapping() {
     );
     assert_eq!(word(&unmap_req, 0x28), status::OK.0);
     assert_eq!(eng.unmaps.as_slice(), &[(hw_gpu, vbase, 0x2000)]);
+}
+
+#[test]
+fn split_rm_device_default_roots_coexist_at_same_fixed_va_and_teardown_independently() {
+    use super::memory;
+
+    let mut node = Box::new(Node::new());
+    let mut os = memory::NoOs;
+    let mut eng = RecordVramMap::new();
+    let who = caller(7, false, 707);
+
+    let mut g = tu116(0);
+    if let Some(f) = g.facts.as_mut() {
+        f.video = Some(memory::VideoRegion {
+            base: 0x0100_0000,
+            last: 0x0fff_ffff,
+        });
+    }
+    node.gpus.add(g).unwrap();
+    node.gpu_open(0).unwrap();
+    let hw_gpu = 0xb300;
+    assert!(node.gpus.facts(hw_gpu).is_some_and(|f| f.uses_gsp_rm()));
+
+    let cl = root(&mut node, &who);
+    let mut dev_params1 = [0u8; 32];
+    dev_params1[0..4].copy_from_slice(&0u32.to_le_bytes()); // deviceId = 0
+    dev_params1[4..8].copy_from_slice(&cl.to_le_bytes());
+    let (st, dev1) = alloc(&mut node, &who, cl, CLASS_DEVICE, &dev_params1);
+    assert_eq!(st, 0);
+    let (st, dev2) = alloc(&mut node, &who, cl, CLASS_DEVICE, &dev_params1);
+    assert_eq!(st, 0);
+    assert_ne!(dev1, dev2);
+
+    // Allocate one un-ranged virtual handle (0x70) and three 8 KiB VRAM backings.
+    let alloc_virt =
+        |node: &mut Node, os: &mut memory::NoOs, eng: &mut RecordVramMap, dev: u32, h: u32| {
+            let mut req = [0u8; 0x38];
+            req[0..4].copy_from_slice(&cl.to_le_bytes());
+            req[4..8].copy_from_slice(&dev.to_le_bytes());
+            req[8..12].copy_from_slice(&h.to_le_bytes());
+            req[12..16].copy_from_slice(&0x70u32.to_le_bytes());
+            let mut w = UserWrites::default();
+            assert_eq!(
+                node.execute_full(
+                    os,
+                    eng,
+                    &Call {
+                        caller: who,
+                        escape: escape::RM_ALLOC_MEMORY,
+                        control_node: false,
+                    },
+                    &mut req,
+                    &mut [],
+                    &mut [],
+                    &mut w,
+                ),
+                0
+            );
+            assert_eq!(word(&req, 40), status::OK.0);
+        };
+    let alloc_vram =
+        |node: &mut Node, os: &mut memory::NoOs, eng: &mut RecordVramMap, dev: u32, h: u32| {
+            let mut req = [0u8; 48];
+            req[0..4].copy_from_slice(&cl.to_le_bytes());
+            req[4..8].copy_from_slice(&dev.to_le_bytes());
+            req[8..12].copy_from_slice(&h.to_le_bytes());
+            req[12..16].copy_from_slice(&memory::CLASS_VIDEO.to_le_bytes());
+            req[16..24].copy_from_slice(&0x1000u64.to_le_bytes());
+            let mut params = [0u8; memory::PARAMS];
+            req[24..28].copy_from_slice(&(params.len() as u32).to_le_bytes());
+            params[0..4].copy_from_slice(&1u32.to_le_bytes());
+            params[64..72].copy_from_slice(&0x2000u64.to_le_bytes());
+            let mut w = UserWrites::default();
+            assert_eq!(
+                node.execute_full(
+                    os,
+                    eng,
+                    &Call {
+                        caller: who,
+                        escape: escape::RM_ALLOC,
+                        control_node: true,
+                    },
+                    &mut req,
+                    &mut params,
+                    &mut [],
+                    &mut w,
+                ),
+                0
+            );
+            assert_eq!(word(&req, 40), status::OK.0);
+        };
+    let map_fixed = |node: &mut Node,
+                     os: &mut memory::NoOs,
+                     eng: &mut RecordVramMap,
+                     dev: u32,
+                     dma: u32,
+                     mem: u32,
+                     va: u64| {
+        let mut req = [0u8; 64];
+        req[0x00..0x04].copy_from_slice(&cl.to_le_bytes());
+        req[0x04..0x08].copy_from_slice(&dev.to_le_bytes());
+        req[0x08..0x0c].copy_from_slice(&dma.to_le_bytes());
+        req[0x0c..0x10].copy_from_slice(&mem.to_le_bytes());
+        req[0x18..0x20].copy_from_slice(&0x2000u64.to_le_bytes());
+        req[0x20..0x24].copy_from_slice(&0x0000_8000u32.to_le_bytes()); // FIXED
+        req[0x30..0x38].copy_from_slice(&va.to_le_bytes());
+        let mut w = UserWrites::default();
+        assert_eq!(
+            node.execute_full(
+                os,
+                eng,
+                &Call {
+                    caller: who,
+                    escape: 0x57,
+                    control_node: true,
+                },
+                &mut req,
+                &mut [],
+                &mut [],
+                &mut w,
+            ),
+            0
+        );
+        word(&req, 0x38)
+    };
+    let free_h =
+        |node: &mut Node, os: &mut memory::NoOs, eng: &mut RecordVramMap, dev: u32, h: u32| {
+            let mut req = [0u8; 16];
+            req[0..4].copy_from_slice(&cl.to_le_bytes());
+            req[4..8].copy_from_slice(&dev.to_le_bytes());
+            req[8..12].copy_from_slice(&h.to_le_bytes());
+            let mut w = UserWrites::default();
+            assert_eq!(
+                node.execute_full(
+                    os,
+                    eng,
+                    &Call {
+                        caller: who,
+                        escape: escape::RM_FREE,
+                        control_node: true,
+                    },
+                    &mut req,
+                    &mut [],
+                    &mut [],
+                    &mut w,
+                ),
+                0
+            );
+            assert_eq!(word(&req, 12), status::OK.0);
+        };
+
+    let (virt1, virt2) = (0x8800_0001, 0x8800_0002);
+    let (vid1, vid1b, vid2) = (0x8800_0010, 0x8800_0011, 0x8800_0012);
+    alloc_virt(&mut node, &mut os, &mut eng, dev1, virt1);
+    alloc_virt(&mut node, &mut os, &mut eng, dev2, virt2);
+    alloc_vram(&mut node, &mut os, &mut eng, dev1, vid1);
+    alloc_vram(&mut node, &mut os, &mut eng, dev1, vid1b);
+    alloc_vram(&mut node, &mut os, &mut eng, dev2, vid2);
+
+    let shared_va = 0x2_0000_0000u64;
+    assert_eq!(
+        map_fixed(&mut node, &mut os, &mut eng, dev1, virt1, vid1, shared_va),
+        status::OK.0
+    );
+    // Second device default VAS mapping at the exact same fixed VA must coexist independently.
+    assert_eq!(
+        map_fixed(&mut node, &mut os, &mut eng, dev2, virt2, vid2, shared_va),
+        status::OK.0
+    );
+    let live_count = node
+        .classes
+        .memory
+        .dma_mappings
+        .iter()
+        .flatten()
+        .filter(|m| !m.quarantined && m.base == shared_va)
+        .count();
+    assert_eq!(
+        live_count, 2,
+        "split-RM default-VAS mappings on dev1 and dev2 must keep independent ledger records"
+    );
+
+    // Same-root replacement on dev1 must replace only dev1's record, preserving dev2's record.
+    assert_eq!(
+        map_fixed(&mut node, &mut os, &mut eng, dev1, virt1, vid1b, shared_va),
+        status::OK.0
+    );
+    let live: std::vec::Vec<_> = node
+        .classes
+        .memory
+        .dma_mappings
+        .iter()
+        .flatten()
+        .filter(|m| !m.quarantined && m.base == shared_va)
+        .map(|m| (m.device, m.memory))
+        .collect();
+    assert_eq!(live.len(), 2);
+    assert!(live.contains(&(dev1, vid1b)));
+    assert!(live.contains(&(dev2, vid2)));
+
+    // Freeing vid1b must tear down only dev1's root, leaving dev2 intact.
+    eng.dma_unmaps.clear();
+    free_h(&mut node, &mut os, &mut eng, dev1, vid1b);
+    assert_eq!(
+        eng.dma_unmaps.as_slice(),
+        &[(hw_gpu, cl, dev1, 0, false, shared_va, 0x2000)]
+    );
+    // Freeing vid2 must tear down dev2's root cleanly.
+    eng.dma_unmaps.clear();
+    free_h(&mut node, &mut os, &mut eng, dev2, vid2);
+    assert_eq!(
+        eng.dma_unmaps.as_slice(),
+        &[(hw_gpu, cl, dev2, 0, false, shared_va, 0x2000)]
+    );
+}
+
+#[test]
+fn frozen_dma_quarantine_survives_replacement_quiescence_while_new_quarantine_reclaims() {
+    use super::memory;
+
+    let mut table: memory::Table = memory::Table::new();
+    let mut os = memory::NoOs;
+    let gpu = 0xb300;
+    let obj_old = memory::Object {
+        client: 1,
+        handle: 0x10,
+        gpu,
+        size: 0x2000,
+        backing: memory::Backing::System {
+            pages: 101,
+            contiguous: false,
+            cache: 0,
+            gpu_cacheable: false,
+            kernel_mapped: false,
+            shared: false,
+        },
+        p2p: 0,
+        duped: false,
+    };
+    let obj_new = memory::Object {
+        handle: 0x11,
+        backing: memory::Backing::System {
+            pages: 202,
+            contiguous: false,
+            cache: 0,
+            gpu_cacheable: false,
+            kernel_mapped: false,
+            shared: false,
+        },
+        ..obj_old
+    };
+    let (slot_old, _) = table
+        .record_dma_va_transactional(
+            1,
+            0,
+            gpu,
+            0,
+            0x70,
+            0x10,
+            0x2_0000_0000,
+            0x2000,
+            0x2000,
+            true,
+            None,
+        )
+        .unwrap();
+    let pin_old = table.reserve_dma_quarantine_pins(1).unwrap();
+    table.quarantine_dma_va(slot_old, 0x2000, Some(obj_old), None, pin_old);
+    assert!(table.has_quarantined_dma_for_gpu(gpu));
+
+    // Old incarnation retires without drain/disconnect proof: freeze only its existing entries.
+    assert!(table.freeze_quarantined_dma_for_gpu(gpu));
+    assert!(
+        !table.has_quarantined_dma_for_gpu(gpu),
+        "only unfrozen entries should keep deferred recovery pending"
+    );
+
+    // Replacement incarnation at the same GPU slot quarantines a separate range.
+    let (slot_new, _) = table
+        .record_dma_va_transactional(
+            1,
+            0,
+            gpu,
+            0,
+            0x70,
+            0x11,
+            0x2_0001_0000,
+            0x2000,
+            0x2000,
+            true,
+            None,
+        )
+        .unwrap();
+    let pin_new = table.reserve_dma_quarantine_pins(1).unwrap();
+    table.quarantine_dma_va(slot_new, 0x2000, Some(obj_new), None, pin_new);
+    assert!(table.has_quarantined_dma_for_gpu(gpu));
+
+    // Replacement confirms quiescence: new entry reclaims, old frozen entry stays reserved.
+    table.release_dma_quarantine_for_gpu(gpu, &mut os);
+    assert!(
+        table.has_quarantined_dma_va(gpu, 0, 0x2_0000_0000, 0x2000),
+        "frozen old incarnation VA must stay reserved"
+    );
+    assert!(
+        !table.has_quarantined_dma_va(gpu, 0, 0x2_0001_0000, 0x2000),
+        "replacement incarnation's non-frozen VA must reclaim cleanly"
+    );
+    assert!(
+        table.has_backing_ref(gpu, obj_old.backing),
+        "frozen old incarnation backing must remain pinned"
+    );
+    assert!(
+        !table.has_backing_ref(gpu, obj_new.backing),
+        "replacement incarnation's non-frozen backing must be released"
+    );
+}
+
+#[test]
+fn channel_matches_va_space_rejects_cross_vas_and_default_vas_while_accepting_duped_vas() {
+    use super::channel::NoEngine;
+    use super::memory;
+
+    let mut node = Box::new(Node::new());
+    let who = caller(11, false, 1111);
+    node.gpus.add(v100(0)).unwrap();
+    node.gpu_open(0).unwrap();
+
+    let cl1 = root(&mut node, &who);
+    let (st, dev1) = alloc(&mut node, &who, cl1, CLASS_DEVICE, &device_block(cl1));
+    assert_eq!(st, 0);
+
+    // Two distinct externally owned 0x90f1 VA spaces A and B under the same client and GPU.
+    let mut vas_params = [0u8; 0x38];
+    vas_params[4..8].copy_from_slice(&0x8u32.to_le_bytes()); // EXTERNALLY_OWNED
+    let (st, vas_a) = alloc(&mut node, &who, dev1, 0x90f1, &vas_params);
+    assert_eq!(st, 0);
+    let (st, vas_b) = alloc(&mut node, &who, dev1, 0x90f1, &vas_params);
+    assert_eq!(st, 0);
+    assert_ne!(vas_a, vas_b);
+
+    // Exact match passes; cross-VAS A vs B under same client fails; device-default (0) fails.
+    assert!(node.channel_matches_va_space(cl1, vas_a, cl1, vas_a));
+    assert!(
+        !node.channel_matches_va_space(cl1, vas_a, cl1, vas_b),
+        "channel in space A must not match GPU VA space B of the same client"
+    );
+    assert!(
+        !node.channel_matches_va_space(cl1, 0, cl1, vas_a),
+        "channel in device-default VAS must not match an externally owned UVM VA space"
+    );
+
+    // Dup vas_a into a second client cl2 -> shared space_id must match, while vas_b must not.
+    let cl2 = root(&mut node, &who);
+    let dev2 = 0x2000_0002u32;
+    let mut os = memory::NoOs;
+    let mut eng = NoEngine;
+    let mut writes = UserWrites::default();
+    let mut dev2_req = [0u8; 48];
+    dev2_req[0..4].copy_from_slice(&cl2.to_le_bytes());
+    dev2_req[4..8].copy_from_slice(&cl2.to_le_bytes());
+    dev2_req[8..12].copy_from_slice(&dev2.to_le_bytes());
+    dev2_req[12..16].copy_from_slice(&CLASS_DEVICE.to_le_bytes());
+    dev2_req[16..24].copy_from_slice(&0x1000u64.to_le_bytes());
+    let mut dev2_params = device_block(cl2);
+    assert_eq!(
+        node.execute_full(
+            &mut os,
+            &mut eng,
+            &Call {
+                caller: who,
+                escape: escape::RM_ALLOC,
+                control_node: true,
+            },
+            &mut dev2_req,
+            &mut dev2_params,
+            &mut [],
+            &mut writes,
+        ),
+        0
+    );
+    assert_eq!(word(&dev2_req, 40), status::OK.0);
+    let vas_a_dup = 0x5c00_0099u32;
+    let mut dup_req = [0u8; 28];
+    dup_req[0..4].copy_from_slice(&cl2.to_le_bytes());
+    dup_req[4..8].copy_from_slice(&dev2.to_le_bytes());
+    dup_req[8..12].copy_from_slice(&vas_a_dup.to_le_bytes());
+    dup_req[12..16].copy_from_slice(&cl1.to_le_bytes());
+    dup_req[16..20].copy_from_slice(&vas_a.to_le_bytes());
+    assert_eq!(
+        node.execute_full(
+            &mut os,
+            &mut eng,
+            &Call {
+                caller: who,
+                escape: escape::RM_DUP_OBJECT,
+                control_node: true,
+            },
+            &mut dup_req,
+            &mut [],
+            &mut [],
+            &mut writes,
+        ),
+        0
+    );
+    assert_eq!(word(&dup_req, 24), status::OK.0);
+    assert!(
+        node.channel_matches_va_space(cl1, vas_a, cl2, vas_a_dup),
+        "dup'd 0x90f1 VA space sharing space_id must match across clients"
+    );
+    assert!(
+        !node.channel_matches_va_space(cl1, vas_b, cl2, vas_a_dup),
+        "distinct 0x90f1 VA space B must not match dup'd VA space A"
+    );
 }

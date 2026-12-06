@@ -198,8 +198,8 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_register_gpu(
     }
 }
 
-/// Reclaims quarantined UVM sysmem allocation records for `gpu_id` once the GPU has been
-/// deactivated/quiesced.
+/// Reclaims non-frozen quarantined UVM sysmem allocation records for `gpu_id` once the GPU has
+/// been deactivated/quiesced.
 ///
 /// # Safety
 /// Caller must hold `nv_rs_rm_api_lock`.
@@ -209,6 +209,17 @@ pub(crate) unsafe fn reclaim_quarantined_allocs_for_gpu(gpu_id: u32) {
     unsafe {
         iface_mut().reclaim_quarantined_allocs_for_gpu(gpu_id);
     }
+}
+
+/// Permanently freezes currently quarantined UVM registry records for `gpu_id` so later
+/// replacement incarnations' quiescence cannot reclaim them.
+///
+/// # Safety
+/// Caller must hold `nv_rs_rm_api_lock`.
+#[inline(never)]
+#[allow(dead_code)]
+pub(crate) unsafe fn freeze_quarantined_for_gpu(gpu_id: u32) -> bool {
+    unsafe { iface_mut().freeze_quarantined_for_gpu(gpu_id) }
 }
 
 /// Resolves the 16-byte GPU UUID registered for the exact current PCI attachment

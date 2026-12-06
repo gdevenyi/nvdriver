@@ -334,6 +334,7 @@ struct RegisteredGpu {
     refcount: u32,
     probe_epoch: u64,
     pma_next_phys: u64,
+    pma_allocated_pages: usize,
     pma_quarantine_overflow: bool,
 }
 
@@ -408,6 +409,7 @@ struct ChannelSlot {
     hw_vas_pde3: u64,
     hw_vas_pde0: u64,
     teardown_failed: bool,
+    permanently_frozen: bool,
 }
 
 #[allow(dead_code)]
@@ -430,6 +432,7 @@ struct MemoryAllocSlot {
     quarantined: bool,
     quarantined_gpu_id: u32,
     ptes_cleared: bool,
+    permanently_frozen: bool,
 }
 
 /// Failed sysmem mapping whose GPU TLB rollback could not be confirmed (`0x65`), tracked
@@ -443,6 +446,7 @@ struct QuarantinedAllocSlot {
     gpu_va: u64,
     length: u64,
     ptes_cleared: bool,
+    permanently_frozen: bool,
 }
 
 /// Candidate page-directory root that was already installed on an unstopped channel
@@ -455,6 +459,7 @@ struct QuarantinedPdbSlot {
     gpu_id: u32,
     phys_address: u64,
     bytes: u64,
+    permanently_frozen: bool,
 }
 
 #[allow(dead_code)]
@@ -581,6 +586,34 @@ impl<A: RmAlloc> PmaExtentPool<A> {
     }
 }
 
+struct PmaQuarantinePool<A: RmAlloc = DefaultAlloc> {
+    /// `(phys_start, length, permanently_frozen)` (`length == 0` = reusable empty slot).
+    extents: DynVec<(u64, u64, bool), A>,
+    max_slots: usize,
+}
+
+impl<A: RmAlloc> PmaQuarantinePool<A> {
+    const fn new() -> Self {
+        Self {
+            extents: DynVec::new(),
+            max_slots: 0,
+        }
+    }
+
+    #[inline]
+    fn can_push(&self) -> bool {
+        self.max_slots == 0 || self.extents.len() < self.max_slots
+    }
+
+    fn clear(&mut self) {
+        self.extents.clear();
+    }
+
+    fn release_storage(&mut self) {
+        self.extents = DynVec::new();
+    }
+}
+
 /// RM-side state backing all `nvUvmInterface*` exports.
 pub struct UvmInterfaceRegistry<A: RmAlloc = DefaultAlloc> {
     gpus: [Option<RegisteredGpu>; MAX_UVM_GPUS],
@@ -597,10 +630,11 @@ pub struct UvmInterfaceRegistry<A: RmAlloc = DefaultAlloc> {
     /// Per-GPU reusable PMA page free-extent pools `(phys_start, length)`.
     pma_free_extents: [PmaExtentPool<A>; MAX_UVM_GPUS],
     /// Per-GPU PMA ranges withheld from the reusable pool by quarantine until GPU quiescence.
-    pma_quarantined_extents: [PmaExtentPool<A>; MAX_UVM_GPUS],
+    pma_quarantined_extents: [PmaQuarantinePool<A>; MAX_UVM_GPUS],
     /// Reusable off-stack scratch buffers for atomic PMA alloc/free transactions.
     pma_scratch_extents: PmaExtentPool<A>,
-    pma_scratch_quarantined: PmaExtentPool<A>,
+    pma_scratch_merged: PmaExtentPool<A>,
+    pma_scratch_quarantined: PmaQuarantinePool<A>,
     pma_scratch_pages: DynVec<u64, A>,
     free_internal_vas: [Option<(u64, u64)>; MAX_FREE_INTERNAL_VAS],
     active_internal_va_allocs: usize,
@@ -650,9 +684,10 @@ impl<A: RmAlloc> UvmInterfaceRegistry<A> {
             quarantined_allocs: [None; MAX_UVM_QUARANTINED_ALLOCS],
             quarantined_pdbs: [None; MAX_UVM_QUARANTINED_PDBS],
             pma_free_extents: [const { PmaExtentPool::new() }; MAX_UVM_GPUS],
-            pma_quarantined_extents: [const { PmaExtentPool::new() }; MAX_UVM_GPUS],
+            pma_quarantined_extents: [const { PmaQuarantinePool::new() }; MAX_UVM_GPUS],
             pma_scratch_extents: PmaExtentPool::new(),
-            pma_scratch_quarantined: PmaExtentPool::new(),
+            pma_scratch_merged: PmaExtentPool::new(),
+            pma_scratch_quarantined: PmaQuarantinePool::new(),
             pma_scratch_pages: DynVec::new(),
             free_internal_vas: [None; MAX_FREE_INTERNAL_VAS],
             active_internal_va_allocs: 0,
@@ -686,6 +721,7 @@ impl<A: RmAlloc> UvmInterfaceRegistry<A> {
             pool.release_storage();
         }
         self.pma_scratch_extents.release_storage();
+        self.pma_scratch_merged.release_storage();
         self.pma_scratch_quarantined.release_storage();
         self.pma_scratch_pages = DynVec::new();
     }
@@ -772,6 +808,7 @@ impl<A: RmAlloc> UvmInterfaceRegistry<A> {
                     refcount: 0,
                     probe_epoch: epoch,
                     pma_next_phys,
+                    pma_allocated_pages: 0,
                     pma_quarantine_overflow: false,
                 });
                 copy_desc(&mut g.desc, &desc);
@@ -1535,6 +1572,7 @@ impl<A: RmAlloc> UvmInterfaceRegistry<A> {
                     hw_vas_pde3: 0,
                     hw_vas_pde0: 0,
                     teardown_failed: false,
+                    permanently_frozen: false,
                 });
                 return Ok(handle);
             }
@@ -1729,6 +1767,7 @@ impl<A: RmAlloc> UvmInterfaceRegistry<A> {
             quarantined: false,
             quarantined_gpu_id: 0,
             ptes_cleared: false,
+            permanently_frozen: false,
         });
         alloc_info.h_phys_handle = phys_handle;
         if alloc_info.b_contiguous_phys_alloc != 0 {
@@ -2353,6 +2392,7 @@ impl<A: RmAlloc> UvmInterfaceRegistry<A> {
                 gpu_va,
                 length,
                 ptes_cleared,
+                permanently_frozen: false,
             });
             return true;
         }
@@ -2464,7 +2504,10 @@ impl<A: RmAlloc> UvmInterfaceRegistry<A> {
         }
         // Record or merge the physical range in `quarantined_pdbs`.
         for slot in self.quarantined_pdbs.iter_mut().flatten() {
-            if slot.gpu_id == gpu_id && slot.phys_address == phys_address {
+            if !slot.permanently_frozen
+                && slot.gpu_id == gpu_id
+                && slot.phys_address == phys_address
+            {
                 slot.va_space_handle = va_space;
                 slot.bytes = slot.bytes.max(bytes);
                 return true;
@@ -2477,6 +2520,7 @@ impl<A: RmAlloc> UvmInterfaceRegistry<A> {
                     gpu_id,
                     phys_address,
                     bytes,
+                    permanently_frozen: false,
                 });
                 return true;
             }
@@ -2499,7 +2543,9 @@ impl<A: RmAlloc> UvmInterfaceRegistry<A> {
         }
         for slot in self.quarantined_pdbs.iter_mut() {
             if let Some(q) = *slot {
-                if q.va_space_handle == va_space && (keep_phys == 0 || q.phys_address != keep_phys)
+                if !q.permanently_frozen
+                    && q.va_space_handle == va_space
+                    && (keep_phys == 0 || q.phys_address != keep_phys)
                 {
                     *slot = None;
                 }
@@ -2701,7 +2747,7 @@ impl<A: RmAlloc> UvmInterfaceRegistry<A> {
         }
         for idx in 0..MAX_UVM_QUARANTINED_ALLOCS {
             if let Some(q) = self.quarantined_allocs[idx] {
-                if q.va_space_handle == va_space {
+                if !q.permanently_frozen && q.va_space_handle == va_space {
                     self.release_internal_gpu_va(q.gpu_va, q.length);
                     self.quarantined_allocs[idx] = None;
                 }
@@ -2709,7 +2755,7 @@ impl<A: RmAlloc> UvmInterfaceRegistry<A> {
         }
         for idx in 0..MAX_UVM_ALLOCS {
             if let Some(a) = self.allocs[idx] {
-                if a.quarantined && a.va_space_handle == va_space {
+                if a.quarantined && !a.permanently_frozen && a.va_space_handle == va_space {
                     self.release_internal_gpu_va(a.gpu_va, a.length);
                     self.allocs[idx] = None;
                 }
@@ -2743,13 +2789,59 @@ impl<A: RmAlloc> UvmInterfaceRegistry<A> {
         }
     }
 
-    /// Reclaims quarantined UVM sysmem allocation records belonging strictly to `gpu_id`
-    /// (matching `gpu_id` exactly, including `0`, never treating `0` as an all-GPU wildcard)
-    /// and returns each saved VA range to the allocator before clearing its record.
+    /// Permanently freezes all currently quarantined UVM registry records for `gpu_id`
+    /// (in-place, zero allocation) so a later replacement incarnation's quiescence cannot
+    /// release VA ranges, PDBs, PMA extents, or teardown-failed channel GPFIFO ranges owned
+    /// by an unconfirmed prior incarnation, while leaving later entries reclaimable.
+    pub fn freeze_quarantined_for_gpu(&mut self, gpu_id: u32) -> bool {
+        let mut any_frozen = false;
+        for q in self.quarantined_allocs.iter_mut().flatten() {
+            if q.gpu_id == gpu_id {
+                q.permanently_frozen = true;
+                any_frozen = true;
+            }
+        }
+        for a in self.allocs.iter_mut().flatten() {
+            if a.quarantined && a.quarantined_gpu_id == gpu_id {
+                a.permanently_frozen = true;
+                any_frozen = true;
+            }
+        }
+        for q in self.quarantined_pdbs.iter_mut().flatten() {
+            if q.gpu_id == gpu_id {
+                q.permanently_frozen = true;
+                any_frozen = true;
+            }
+        }
+        for c in self.channels.iter_mut().flatten() {
+            if c.teardown_failed && c.hw_gpu_id == gpu_id {
+                c.permanently_frozen = true;
+                any_frozen = true;
+            }
+        }
+        for gpu_idx in 0..MAX_UVM_GPUS {
+            if self.gpus[gpu_idx]
+                .as_ref()
+                .is_some_and(|g| g.desc.gpu_id == gpu_id)
+            {
+                for ext in self.pma_quarantined_extents[gpu_idx].extents.iter_mut() {
+                    if ext.1 != 0 {
+                        ext.2 = true;
+                        any_frozen = true;
+                    }
+                }
+            }
+        }
+        any_frozen
+    }
+
+    /// Reclaims non-frozen quarantined UVM sysmem allocation records belonging strictly to
+    /// `gpu_id` (matching `gpu_id` exactly, including `0`, never treating `0` as an all-GPU
+    /// wildcard) and returns each saved VA range to the allocator before clearing its record.
     pub fn reclaim_quarantined_allocs_for_gpu(&mut self, gpu_id: u32) {
         for idx in 0..MAX_UVM_QUARANTINED_ALLOCS {
             if let Some(q) = self.quarantined_allocs[idx] {
-                if q.gpu_id == gpu_id {
+                if !q.permanently_frozen && q.gpu_id == gpu_id {
                     self.release_internal_gpu_va(q.gpu_va, q.length);
                     self.quarantined_allocs[idx] = None;
                 }
@@ -2757,14 +2849,14 @@ impl<A: RmAlloc> UvmInterfaceRegistry<A> {
         }
         for idx in 0..MAX_UVM_ALLOCS {
             if let Some(a) = self.allocs[idx] {
-                if a.quarantined && a.quarantined_gpu_id == gpu_id {
+                if a.quarantined && !a.permanently_frozen && a.quarantined_gpu_id == gpu_id {
                     self.release_internal_gpu_va(a.gpu_va, a.length);
                     self.allocs[idx] = None;
                 }
             }
         }
         for slot in self.quarantined_pdbs.iter_mut() {
-            if slot.is_some_and(|q| q.gpu_id == gpu_id) {
+            if slot.is_some_and(|q| !q.permanently_frozen && q.gpu_id == gpu_id) {
                 *slot = None;
             }
         }
@@ -2781,6 +2873,7 @@ impl<A: RmAlloc> UvmInterfaceRegistry<A> {
                 &mut self.pma_free_extents[gpu_idx],
                 &mut self.pma_quarantined_extents[gpu_idx],
                 &mut next_phys,
+                false,
             );
             self.gpus[gpu_idx].as_mut().unwrap().pma_next_phys = next_phys;
         }
@@ -2821,6 +2914,7 @@ impl<A: RmAlloc> UvmInterfaceRegistry<A> {
                     &mut self.pma_free_extents[gpu_idx],
                     &mut self.pma_quarantined_extents[gpu_idx],
                     &mut next_phys,
+                    true,
                 );
                 if let Some(g) = self.gpus[gpu_idx].as_mut() {
                     g.pma_next_phys = next_phys;
@@ -3219,6 +3313,7 @@ impl<A: RmAlloc> UvmInterfaceRegistry<A> {
                     gpu_va: gpfifo_va,
                     length: gpfifo_len,
                     ptes_cleared: false,
+                    permanently_frozen: false,
                 });
                 let _ = self.channel_destroy(channel);
                 return;
@@ -3246,7 +3341,7 @@ impl<A: RmAlloc> UvmInterfaceRegistry<A> {
         let mut purged = 0usize;
         for idx in 0..self.channels.len() {
             if let Some(c) = self.channels[idx] {
-                if c.teardown_failed && c.hw_gpu_id == gpu_id {
+                if c.teardown_failed && !c.permanently_frozen && c.hw_gpu_id == gpu_id {
                     self.channels[idx] = None;
                     if c.hw_gpfifo_va != 0 && c.hw_gpfifo_len != 0 {
                         self.release_internal_gpu_va(c.hw_gpfifo_va, c.hw_gpfifo_len);
@@ -3556,20 +3651,21 @@ impl<A: RmAlloc> UvmInterfaceRegistry<A> {
     #[inline(never)]
     fn reclaim_pma_quarantined_pool(
         free_pool: &mut PmaExtentPool<A>,
-        quarantined_pool: &mut PmaExtentPool<A>,
+        quarantined_pool: &mut PmaQuarantinePool<A>,
         pma_next_phys: &mut u64,
+        include_frozen: bool,
     ) {
         // Iterate to fixed point so ranges adjacent to `pma_next_phys` rewind even under
-        // tight slot caps, leaving any un-returnable range recorded rather than dropping it.
+        // tight slot caps, leaving any frozen or un-returnable range recorded rather than dropping it.
         loop {
             let mut progress = false;
             for idx in 0..quarantined_pool.extents.len() {
-                let (start, len) = quarantined_pool.extents[idx];
-                if len == 0 {
+                let (start, len, frozen) = quarantined_pool.extents[idx];
+                if len == 0 || (frozen && !include_frozen) {
                     continue;
                 }
                 if Self::pma_return_extent(free_pool, pma_next_phys, start, len) {
-                    quarantined_pool.extents[idx] = (0, 0);
+                    quarantined_pool.extents[idx] = (0, 0, false);
                     progress = true;
                 }
             }
@@ -3577,7 +3673,7 @@ impl<A: RmAlloc> UvmInterfaceRegistry<A> {
                 break;
             }
         }
-        if quarantined_pool.extents.iter().all(|&(_, len)| len == 0) {
+        if quarantined_pool.extents.iter().all(|&(_, len, _)| len == 0) {
             quarantined_pool.clear();
         }
     }
@@ -3648,51 +3744,175 @@ impl<A: RmAlloc> UvmInterfaceRegistry<A> {
         None
     }
 
-    /// Inserts `[start, start + len)` into `pool` coalescing any overlapping/adjacent ranges,
-    /// without touching `pma_next_phys`. Returns `true` iff recorded; `false` on OOM/cap.
+    /// Iterative O(N log N) heapsort over `u64` page addresses (zero recursion, O(1) stack,
+    /// zero `memcpy`/`memmove`).
     #[inline(never)]
-    fn pma_insert_coalesced(pool: &mut PmaExtentPool<A>, mut start: u64, len: u64) -> bool {
-        if start == 0 || len == 0 {
-            return true;
+    fn heapsort_u64(items: &mut [u64]) {
+        let n = items.len();
+        if n < 2 {
+            return;
         }
-        let Some(mut end) = start.checked_add(len) else {
-            return false;
-        };
-        let mut first_merged: Option<usize> = None;
-        loop {
-            let mut merged = false;
-            for idx in 0..pool.extents.len() {
-                let (s, l) = pool.extents[idx];
-                if l == 0 {
-                    continue;
-                }
-                let e = s.saturating_add(l);
-                if s <= end && start <= e {
-                    start = start.min(s);
-                    end = end.max(e);
-                    pool.extents[idx] = (0, 0);
-                    if first_merged.is_none() {
-                        first_merged = Some(idx);
-                    }
-                    merged = true;
-                }
-            }
-            if !merged {
+        let sift_down = |a: &mut [u64], mut root: usize, end: usize| loop {
+            let left = root * 2 + 1;
+            if left >= end {
                 break;
             }
+            let mut largest = root;
+            if a[left] > a[largest] {
+                largest = left;
+            }
+            let right = left + 1;
+            if right < end && a[right] > a[largest] {
+                largest = right;
+            }
+            if largest == root {
+                break;
+            }
+            a.swap(root, largest);
+            root = largest;
+        };
+        let mut start = n / 2;
+        while start > 0 {
+            start -= 1;
+            sift_down(items, start, n);
         }
-        let merged_len = end - start;
-        if let Some(slot_idx) = first_merged {
-            pool.extents[slot_idx] = (start, merged_len);
-            return true;
+        let mut end = n;
+        while end > 1 {
+            end -= 1;
+            items.swap(0, end);
+            sift_down(items, 0, end);
         }
-        for slot in pool.extents.iter_mut() {
-            if slot.1 == 0 {
-                *slot = (start, merged_len);
-                return true;
+    }
+
+    /// Iterative O(N log N) heapsort over `(phys_start, length)` extents by `phys_start`.
+    #[inline(never)]
+    fn heapsort_extents(items: &mut [(u64, u64)]) {
+        let n = items.len();
+        if n < 2 {
+            return;
+        }
+        let sift_down = |a: &mut [(u64, u64)], mut root: usize, end: usize| loop {
+            let left = root * 2 + 1;
+            if left >= end {
+                break;
+            }
+            let mut largest = root;
+            if a[left].0 > a[largest].0 {
+                largest = left;
+            }
+            let right = left + 1;
+            if right < end && a[right].0 > a[largest].0 {
+                largest = right;
+            }
+            if largest == root {
+                break;
+            }
+            a.swap(root, largest);
+            root = largest;
+        };
+        let mut start = n / 2;
+        while start > 0 {
+            start -= 1;
+            sift_down(items, start, n);
+        }
+        let mut end = n;
+        while end > 1 {
+            end -= 1;
+            items.swap(0, end);
+            sift_down(items, 0, end);
+        }
+    }
+
+    /// Two-pointer O(M + K) coalescing merge of sorted existing non-empty extents and sorted
+    /// freed page addresses (each of size `page_size`) into `out`, rewinding `pma_next_phys`
+    /// whenever a coalesced run meets it. Returns `false` if `out.max_slots` or backing storage
+    /// cannot fit the minimal coalesced extent set.
+    #[inline(never)]
+    fn pma_merge_free_sorted(
+        existing: &[(u64, u64)],
+        pages: &[u64],
+        page_size: u64,
+        pma_next_phys: &mut u64,
+        out: &mut PmaExtentPool<A>,
+    ) -> bool {
+        let mut ei = 0usize;
+        let mut pi = 0usize;
+        let mut cur: Option<(u64, u64)> = None;
+        while ei < existing.len() || pi < pages.len() {
+            let (next_s, next_e) =
+                if ei < existing.len() && (pi >= pages.len() || existing[ei].0 <= pages[pi]) {
+                    let (s, l) = existing[ei];
+                    ei += 1;
+                    (s, s.saturating_add(l))
+                } else {
+                    let s = pages[pi];
+                    pi += 1;
+                    (s, s.saturating_add(page_size))
+                };
+            match cur {
+                None => cur = Some((next_s, next_e)),
+                Some((cs, ce)) if next_s <= ce => cur = Some((cs, ce.max(next_e))),
+                Some((cs, ce)) => {
+                    if ce == *pma_next_phys {
+                        *pma_next_phys = cs;
+                    } else if !out.can_push() || !out.extents.try_push((cs, ce - cs)) {
+                        return false;
+                    }
+                    cur = Some((next_s, next_e));
+                }
             }
         }
-        pool.can_push() && pool.extents.try_push((start, merged_len))
+        if let Some((cs, ce)) = cur {
+            if ce == *pma_next_phys {
+                *pma_next_phys = cs;
+            } else if !out.can_push() || !out.extents.try_push((cs, ce - cs)) {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Two-pointer O(M + K) coalescing merge of sorted existing non-frozen quarantined extents
+    /// and sorted newly quarantined page addresses into `out` (after any frozen entries have
+    /// already been copied into `out`).
+    #[inline(never)]
+    fn pma_merge_quarantined_sorted(
+        existing: &[(u64, u64)],
+        pages: &[u64],
+        page_size: u64,
+        out: &mut PmaQuarantinePool<A>,
+    ) -> bool {
+        let mut ei = 0usize;
+        let mut pi = 0usize;
+        let mut cur: Option<(u64, u64)> = None;
+        while ei < existing.len() || pi < pages.len() {
+            let (next_s, next_e) =
+                if ei < existing.len() && (pi >= pages.len() || existing[ei].0 <= pages[pi]) {
+                    let (s, l) = existing[ei];
+                    ei += 1;
+                    (s, s.saturating_add(l))
+                } else {
+                    let s = pages[pi];
+                    pi += 1;
+                    (s, s.saturating_add(page_size))
+                };
+            match cur {
+                None => cur = Some((next_s, next_e)),
+                Some((cs, ce)) if next_s <= ce => cur = Some((cs, ce.max(next_e))),
+                Some((cs, ce)) => {
+                    if !out.can_push() || !out.extents.try_push((cs, ce - cs, false)) {
+                        return false;
+                    }
+                    cur = Some((next_s, next_e));
+                }
+            }
+        }
+        if let Some((cs, ce)) = cur {
+            if !out.can_push() || !out.extents.try_push((cs, ce - cs, false)) {
+                return false;
+            }
+        }
+        true
     }
 
     /// Attempts to absorb `[start, start + len)` into `pool` / `pma_next_phys` ONLY if it
@@ -3824,9 +4044,10 @@ impl<A: RmAlloc> UvmInterfaceRegistry<A> {
     }
 
     /// `nvUvmInterfacePmaAllocPages` (`nv_uvm_interface.c:450-474`).
-    /// Runs a single transactional carve pass over off-stack scratch state so preflight and
-    /// commit execute in the exact same extent order (including slot reuse after exact-fit
-    /// carves), leaving `pma_free_extents`, `pma_next_phys`, and `out_pages` untouched on error.
+    /// Runs a single transactional carve pass over off-stack scratch state and pre-reserves
+    /// sufficient free/quarantine/scratch extent capacity for all live allocated pages BEFORE
+    /// committing so later `nvUvmInterfacePmaFreePages` (`void` C ABI) cannot fail due to
+    /// heap-allocation OOM under arbitrary interior fragmentation.
     #[inline(never)]
     pub fn pma_alloc_pages(&mut self, pma: u64, page_size: u64, out_pages: &mut [u64]) -> NvStatus {
         let Some(gpu_idx) = self
@@ -3849,6 +4070,7 @@ impl<A: RmAlloc> UvmInterfaceRegistry<A> {
         }
         let gpu_id = gpu.desc.gpu_id;
         let fb_size_bytes = gpu.desc.fb_size_bytes;
+        let prev_alloc_pages = gpu.pma_allocated_pages;
         let mut cursor = gpu.pma_next_phys;
         if !self
             .pma_scratch_extents
@@ -3879,12 +4101,55 @@ impl<A: RmAlloc> UvmInterfaceRegistry<A> {
                 return NV_ERR_INSUFFICIENT_RESOURCES;
             }
         }
+        // Pre-reserve worst-case free, quarantined, and scratch extent capacity for every
+        // allocated page BEFORE committing so the `void` C export `nvUvmInterfacePmaFreePages`
+        // (and subsequent quarantine reclamation) executes with zero heap allocations.
+        let live_free = self
+            .pma_scratch_extents
+            .extents
+            .iter()
+            .filter(|&&(_, l)| l != 0)
+            .count();
+        let live_quar = self.pma_quarantined_extents[gpu_idx]
+            .extents
+            .iter()
+            .filter(|&&(_, l, _)| l != 0)
+            .count();
+        let new_alloc_pages = prev_alloc_pages.saturating_add(out_pages.len());
+        let raw_free_cap = live_free
+            .saturating_add(live_quar)
+            .saturating_add(new_alloc_pages);
+        let raw_quar_cap = live_quar.saturating_add(new_alloc_pages);
+        let free_max = self.pma_free_extents[gpu_idx].max_slots;
+        let quar_max = self.pma_quarantined_extents[gpu_idx].max_slots;
+        let free_cap = if free_max > 0 {
+            raw_free_cap.min(free_max)
+        } else {
+            raw_free_cap
+        };
+        let quar_cap = if quar_max > 0 {
+            raw_quar_cap.min(quar_max)
+        } else {
+            raw_quar_cap
+        };
+        if !self.pma_free_extents[gpu_idx].extents.try_reserve(free_cap)
+            || !self.pma_scratch_extents.extents.try_reserve(free_cap)
+            || !self.pma_scratch_merged.extents.try_reserve(free_cap)
+            || !self.pma_quarantined_extents[gpu_idx]
+                .extents
+                .try_reserve(quar_cap)
+            || !self.pma_scratch_quarantined.extents.try_reserve(quar_cap)
+            || !self.pma_scratch_pages.try_reserve(new_alloc_pages)
+        {
+            return NV_ERR_INSUFFICIENT_RESOURCES;
+        }
         core::mem::swap(
             &mut self.pma_free_extents[gpu_idx],
             &mut self.pma_scratch_extents,
         );
         if let Some(gpu) = self.gpus[gpu_idx].as_mut() {
             gpu.pma_next_phys = cursor;
+            gpu.pma_allocated_pages = new_alloc_pages;
         }
         for (dst, &src) in out_pages.iter_mut().zip(self.pma_scratch_pages.iter()) {
             *dst = src;
@@ -3904,10 +4169,11 @@ impl<A: RmAlloc> UvmInterfaceRegistry<A> {
     }
 
     /// `nvUvmInterfacePmaFreePages` (`nv_uvm_interface.c:510-522`).
-    /// Transactionally returns freed pages to the GPU's coalescing reusable PMA pool while
-    /// recording any range overlapping a quarantined PDB (or freed while
+    /// Transactionally returns freed pages to the GPU's coalescing reusable PMA pool in
+    /// O((M + K) log(M + K)) time using off-stack scratch buffers pre-reserved by
+    /// `pma_alloc_pages`, recording any range overlapping a quarantined PDB (or freed while
     /// `pma_quarantine_overflow` is set) in `pma_quarantined_extents` until confirmed GPU
-    /// quiescence returns them. Never silently drops a free or returns `OK` if recording fails.
+    /// quiescence returns them. Never silently drops a free or mutates committed state on error.
     #[inline(never)]
     pub fn pma_free_pages(&mut self, pma: u64, pages: &[u64], page_size: u64) -> NvStatus {
         let Some(gpu_idx) = self
@@ -3943,97 +4209,115 @@ impl<A: RmAlloc> UvmInterfaceRegistry<A> {
         if pages.is_empty() {
             return NvStatus::OK;
         }
-        if !self
-            .pma_scratch_extents
-            .copy_from(&self.pma_free_extents[gpu_idx])
-            || !self
-                .pma_scratch_quarantined
-                .copy_from(&self.pma_quarantined_extents[gpu_idx])
-        {
-            return NV_ERR_INSUFFICIENT_RESOURCES;
-        }
+
+        // Pass 1: sort and coalesce any quarantined pages with existing non-frozen quarantined
+        // extents in O((M_q + K_q) log(M_q + K_q)), leaving frozen entries untouched.
+        let mut touched_quarantined = false;
         self.pma_scratch_pages.clear();
         for &addr in pages {
-            let end = addr + page_size;
             let quarantined = overflow
                 || Self::pma_range_overlaps_quarantined_pdb(
                     &self.quarantined_pdbs,
                     gpu_id,
                     addr,
-                    end,
+                    addr + page_size,
                 )
                 .is_some();
-            if quarantined {
-                if !Self::pma_insert_coalesced(&mut self.pma_scratch_quarantined, addr, page_size) {
-                    return NV_ERR_INSUFFICIENT_RESOURCES;
-                }
-            } else if !Self::pma_try_merge_or_rewind(
-                &mut self.pma_scratch_extents,
-                &mut pma_next_phys,
-                addr,
-                page_size,
-            ) && !self.pma_scratch_pages.try_push(addr)
-            {
+            if quarantined && !self.pma_scratch_pages.try_push(addr) {
                 return NV_ERR_INSUFFICIENT_RESOURCES;
             }
         }
-        // Absorb any deferred pages that became contiguous with `pma_next_phys` or an
-        // existing extent during the first pass before consuming new extent slots, and
-        // after seeding each new slot coalesce any adjacent siblings in the batch first.
-        loop {
-            loop {
-                let mut progress = false;
-                for slot in self.pma_scratch_pages.iter_mut() {
-                    let addr = *slot;
-                    if addr == 0 {
-                        continue;
-                    }
-                    if Self::pma_try_merge_or_rewind(
-                        &mut self.pma_scratch_extents,
-                        &mut pma_next_phys,
-                        addr,
-                        page_size,
-                    ) {
-                        *slot = 0;
-                        progress = true;
-                    }
-                }
-                if !progress {
-                    break;
-                }
-            }
-            let mut seeded = false;
-            for slot in self.pma_scratch_pages.iter_mut() {
-                let addr = *slot;
-                if addr == 0 {
+        if !self.pma_scratch_pages.is_empty() {
+            touched_quarantined = true;
+            Self::heapsort_u64(self.pma_scratch_pages.as_mut_slice());
+            self.pma_scratch_quarantined.clear();
+            self.pma_scratch_quarantined.max_slots =
+                self.pma_quarantined_extents[gpu_idx].max_slots;
+            self.pma_scratch_extents.clear();
+            self.pma_scratch_extents.max_slots = 0;
+            for &(s, l, frozen) in self.pma_quarantined_extents[gpu_idx].extents.iter() {
+                if l == 0 {
                     continue;
                 }
-                if !Self::pma_return_extent(
-                    &mut self.pma_scratch_extents,
-                    &mut pma_next_phys,
-                    addr,
-                    page_size,
-                ) {
+                if frozen {
+                    if !self.pma_scratch_quarantined.can_push()
+                        || !self.pma_scratch_quarantined.extents.try_push((s, l, true))
+                    {
+                        return NV_ERR_INSUFFICIENT_RESOURCES;
+                    }
+                } else if !self.pma_scratch_extents.extents.try_push((s, l)) {
                     return NV_ERR_INSUFFICIENT_RESOURCES;
                 }
-                *slot = 0;
-                seeded = true;
-                break;
             }
-            if !seeded {
-                break;
+            Self::heapsort_extents(self.pma_scratch_extents.extents.as_mut_slice());
+            if !Self::pma_merge_quarantined_sorted(
+                self.pma_scratch_extents.extents.as_slice(),
+                self.pma_scratch_pages.as_slice(),
+                page_size,
+                &mut self.pma_scratch_quarantined,
+            ) {
+                return NV_ERR_INSUFFICIENT_RESOURCES;
             }
         }
-        core::mem::swap(
-            &mut self.pma_free_extents[gpu_idx],
-            &mut self.pma_scratch_extents,
-        );
-        core::mem::swap(
-            &mut self.pma_quarantined_extents[gpu_idx],
-            &mut self.pma_scratch_quarantined,
-        );
+
+        // Pass 2: sort and coalesce all normal freed pages with existing free extents in
+        // O((M + K) log(M + K)), rewinding `pma_next_phys` on any contiguous tail run.
+        let mut touched_free = false;
+        self.pma_scratch_pages.clear();
+        if !overflow {
+            for &addr in pages {
+                if Self::pma_range_overlaps_quarantined_pdb(
+                    &self.quarantined_pdbs,
+                    gpu_id,
+                    addr,
+                    addr + page_size,
+                )
+                .is_none()
+                    && !self.pma_scratch_pages.try_push(addr)
+                {
+                    return NV_ERR_INSUFFICIENT_RESOURCES;
+                }
+            }
+        }
+        if !self.pma_scratch_pages.is_empty() {
+            touched_free = true;
+            Self::heapsort_u64(self.pma_scratch_pages.as_mut_slice());
+            self.pma_scratch_extents.clear();
+            self.pma_scratch_extents.max_slots = 0;
+            for &(s, l) in self.pma_free_extents[gpu_idx].extents.iter() {
+                if l != 0 && !self.pma_scratch_extents.extents.try_push((s, l)) {
+                    return NV_ERR_INSUFFICIENT_RESOURCES;
+                }
+            }
+            Self::heapsort_extents(self.pma_scratch_extents.extents.as_mut_slice());
+            self.pma_scratch_merged.clear();
+            self.pma_scratch_merged.max_slots = self.pma_free_extents[gpu_idx].max_slots;
+            if !Self::pma_merge_free_sorted(
+                self.pma_scratch_extents.extents.as_slice(),
+                self.pma_scratch_pages.as_slice(),
+                page_size,
+                &mut pma_next_phys,
+                &mut self.pma_scratch_merged,
+            ) {
+                return NV_ERR_INSUFFICIENT_RESOURCES;
+            }
+        }
+
+        if touched_free {
+            core::mem::swap(
+                &mut self.pma_free_extents[gpu_idx],
+                &mut self.pma_scratch_merged,
+            );
+        }
+        if touched_quarantined {
+            core::mem::swap(
+                &mut self.pma_quarantined_extents[gpu_idx],
+                &mut self.pma_scratch_quarantined,
+            );
+        }
         if let Some(gpu) = self.gpus[gpu_idx].as_mut() {
             gpu.pma_next_phys = pma_next_phys;
+            gpu.pma_allocated_pages = gpu.pma_allocated_pages.saturating_sub(pages.len());
         }
         NvStatus::OK
     }
@@ -5486,6 +5770,7 @@ mod tests {
                     gpu_va: 0x9000,
                     length: 0x1000,
                     ptes_cleared: false,
+                    permanently_frozen: false,
                 });
             }
         }
@@ -5664,6 +5949,7 @@ mod tests {
                 gpu_va: 0,
                 length: 0,
                 ptes_cleared: false,
+                permanently_frozen: false,
             });
         }
         let ch_q = reg
@@ -6492,5 +6778,116 @@ mod tests {
         );
         reclaimed.sort_unstable();
         assert_eq!(reclaimed, [p[1], p[3], p[4]]);
+    }
+
+    #[test]
+    fn pma_free_pages_4096_nonadjacent_pages_scales_in_n_log_n_and_prereserves_capacity() {
+        extern crate std;
+        use std::vec;
+        let mut reg = UvmInterfaceRegistry::new(false, false);
+        let uuid = [0x98; 16];
+        let mut desc = UvmGpuDescriptor::tesla_v100(uuid, 0x1db5, 0x4000_0000);
+        desc.gpu_id = 20;
+        desc.live_probe = true;
+        reg.add_probed_gpu(desc).unwrap();
+        reg.set_gpu_pma_base(&uuid, 0x100_0000);
+        let (s, _) = reg.session_create().unwrap();
+        let d = reg.device_create(s, &uuid).unwrap();
+
+        // Allocate 8,192 x 64 KiB pages, then free all 4,096 even (non-adjacent interior) pages
+        // in reverse order to stress worst-case non-coalescing batch input.
+        let mut pages = vec![0u64; 8192];
+        assert_eq!(reg.pma_alloc_pages(d, 0x1_0000, &mut pages), NvStatus::OK);
+
+        // Verify `pma_alloc_pages` pre-reserved capacity for all allocated pages BEFORE free so
+        // `pma_free_pages` requires zero heap allocations under arbitrary fragmentation.
+        assert!(reg.pma_free_extents[0].extents.capacity() >= 8192);
+        assert!(reg.pma_quarantined_extents[0].extents.capacity() >= 8192);
+        assert!(reg.pma_scratch_extents.extents.capacity() >= 8192);
+        assert!(reg.pma_scratch_merged.extents.capacity() >= 8192);
+        assert!(reg.pma_scratch_quarantined.extents.capacity() >= 8192);
+        assert!(reg.pma_scratch_pages.capacity() >= 8192);
+
+        let cap_free_before = reg.pma_free_extents[0].extents.capacity();
+        let cap_merged_before = reg.pma_scratch_merged.extents.capacity();
+        let cap_pages_before = reg.pma_scratch_pages.capacity();
+
+        let mut even: std::vec::Vec<u64> = (0..4096).rev().map(|i| pages[i * 2]).collect();
+        assert_eq!(reg.pma_free_pages(d, &even, 0x1_0000), NvStatus::OK);
+        assert_eq!(reg.pma_free_extents[0].extents.len(), 4096);
+        assert_eq!(reg.pma_free_extents[0].extents.capacity(), cap_free_before);
+        assert_eq!(reg.pma_scratch_merged.extents.capacity(), cap_merged_before);
+        assert_eq!(reg.pma_scratch_pages.capacity(), cap_pages_before);
+
+        // Free all 4,096 odd pages too: all 8,192 pages must coalesce back and rewind cursor!
+        let odd: std::vec::Vec<u64> = (0..4096).map(|i| pages[i * 2 + 1]).collect();
+        assert_eq!(reg.pma_free_pages(d, &odd, 0x1_0000), NvStatus::OK);
+        assert!(reg.pma_free_extents[0].extents.is_empty());
+        assert_eq!(reg.gpus[0].as_ref().unwrap().pma_next_phys, 0x100_0000);
+        let _ = &mut even;
+    }
+
+    #[test]
+    fn freeze_quarantined_for_gpu_preserves_old_incarnation_while_replacement_reclaims() {
+        let mut reg = UvmInterfaceRegistry::new(false, false);
+        let uuid = [0x99; 16];
+        let mut desc = UvmGpuDescriptor::tesla_v100(uuid, 0x1db5, 0x200_0000);
+        desc.gpu_id = 21;
+        desc.live_probe = true;
+        reg.add_probed_gpu(desc).unwrap();
+        reg.set_gpu_pma_base(&uuid, 0x100_0000);
+        let (s, _) = reg.session_create().unwrap();
+        let d = reg.device_create(s, &uuid).unwrap();
+        let (vas1, _) = reg
+            .address_space_create(d, 0x1000_0000, 0x1_0000_0000, false)
+            .unwrap();
+        let (vas2, _) = reg
+            .address_space_create(d, 0x2000_0000, 0x1_0000_0000, false)
+            .unwrap();
+
+        let mut p = [0u64; 4];
+        assert_eq!(reg.pma_alloc_pages(d, 0x1_0000, &mut p), NvStatus::OK);
+
+        // Old incarnation quarantines PDB `p[0]` and frees `p[0]` into `pma_quarantined_extents`.
+        assert!(reg.quarantine_unstopped_pdb(vas1, 21, p[0], 0x1_0000));
+        assert_eq!(reg.pma_free_pages(d, &[p[0]], 0x1_0000), NvStatus::OK);
+
+        // Freeze ONLY old incarnation's quarantined entries.
+        assert!(reg.freeze_quarantined_for_gpu(21));
+
+        // Replacement incarnation quarantines PDB `p[2]` and frees `p[2]`.
+        assert!(reg.quarantine_unstopped_pdb(vas2, 21, p[2], 0x1_0000));
+        assert_eq!(reg.pma_free_pages(d, &[p[2]], 0x1_0000), NvStatus::OK);
+
+        // Replacement confirms quiescence: `p[2]` reclaims, while frozen `p[0]` stays withheld.
+        reg.reclaim_quarantined_allocs_for_gpu(21);
+        assert!(
+            reg.pma_quarantined_extents[0]
+                .extents
+                .iter()
+                .any(|&(s, l, frozen)| s == p[0] && l == 0x1_0000 && frozen),
+            "old incarnation's frozen PMA range must remain withheld across replacement quiescence"
+        );
+        assert!(
+            !reg.pma_quarantined_extents[0]
+                .extents
+                .iter()
+                .any(|&(s, l, _)| s == p[2] && l != 0),
+            "replacement incarnation's non-frozen PMA range must reclaim cleanly"
+        );
+        assert!(
+            reg.quarantined_pdbs
+                .iter()
+                .flatten()
+                .any(|q| q.gpu_id == 21 && q.phys_address == p[0] && q.permanently_frozen),
+            "old incarnation's frozen PDB quarantine must remain held"
+        );
+        assert!(
+            !reg.quarantined_pdbs
+                .iter()
+                .flatten()
+                .any(|q| q.gpu_id == 21 && q.phys_address == p[2]),
+            "replacement incarnation's non-frozen PDB quarantine must reclaim cleanly"
+        );
     }
 }

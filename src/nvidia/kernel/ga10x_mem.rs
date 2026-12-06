@@ -1010,12 +1010,27 @@ impl Ga10xMem {
     #[inline(never)]
     fn demote_2m_to_4k(&mut self, pd0: u64, slot_off: u64) -> Result<u64, i32> {
         let low = self.rd64(pd0 + slot_off);
-        let small_pt = self.pde_child(pd0, slot_off + 8, false)?;
+        let high = self.rd64(pd0 + slot_off + 8);
+        let (small_pt, newly_alloc) = if (high >> 1) & 3 != 0 {
+            (((high >> 8) & ((1 << 46) - 1)) << 12, false)
+        } else {
+            (self.alloc(0x1000, 0x1000).ok_or(ENOMEM)?, true)
+        };
         if (low & 1) != 0 {
             let base_pa = ((low >> 8) & ((1 << 46) - 1)) << 12;
             let flags = low & !0x003f_ffff_ffff_ff00u64;
-            self.write_vram_ptes(small_pt, 0, base_pa, 0x1000, flags, 512)?;
+            if let Err(err) = self.write_vram_ptes(small_pt, 0, base_pa, 0x1000, flags, 512) {
+                if newly_alloc {
+                    self.free(small_pt, 0x1000);
+                }
+                return Err(err);
+            }
+            if newly_alloc {
+                self.wr64(pd0 + slot_off + 8, pde_vid(small_pt));
+            }
             self.wr64(pd0 + slot_off, 0);
+        } else if newly_alloc {
+            self.wr64(pd0 + slot_off + 8, pde_vid(small_pt));
         }
         Ok(small_pt)
     }
@@ -1039,13 +1054,21 @@ impl Ga10xMem {
 
     /// Demotes one valid 64 KiB Big-PT entry (`big_idx` in `0..32`) into 16 × 4 KiB Small-PT entries.
     #[inline(never)]
-    fn demote_64k_to_4k(&self, big_pt: u64, small_pt: u64, big_idx: u64) -> Result<(), i32> {
+    fn demote_64k_to_4k(
+        &self,
+        big_pt: u64,
+        small_pt: u64,
+        big_idx: u64,
+        clear_big: bool,
+    ) -> Result<(), i32> {
         let entry = self.rd64(big_pt + big_idx * 8);
         if (entry & 1) != 0 {
             let base_pa = ((entry >> 8) & ((1 << 46) - 1)) << 12;
             let flags = entry & !0x003f_ffff_ffff_ff00u64;
             self.write_vram_ptes(small_pt, big_idx * 16, base_pa, 0x1000, flags, 16)?;
-            self.wr64(big_pt + big_idx * 8, 0);
+            if clear_big {
+                self.wr64(big_pt + big_idx * 8, 0);
+            }
         }
         Ok(())
     }
@@ -1066,8 +1089,21 @@ impl Ga10xMem {
             return self.demote_2m_to_4k(pd0, slot_off);
         }
         if low == SPARSE_PDE {
-            let small_pt = self.pde_child(pd0, slot_off + 8, false)?;
-            self.fill_ptes(small_pt, 0, 512, SPARSE_PTE)?;
+            let high = self.rd64(pd0 + slot_off + 8);
+            let (small_pt, newly_alloc) = if (high >> 1) & 3 != 0 {
+                (((high >> 8) & ((1 << 46) - 1)) << 12, false)
+            } else {
+                (self.alloc(0x1000, 0x1000).ok_or(ENOMEM)?, true)
+            };
+            if let Err(err) = self.fill_ptes(small_pt, 0, 512, SPARSE_PTE) {
+                if newly_alloc {
+                    self.free(small_pt, 0x1000);
+                }
+                return Err(err);
+            }
+            if newly_alloc {
+                self.wr64(pd0 + slot_off + 8, pde_vid(small_pt));
+            }
             self.wr64(pd0 + slot_off, 0);
             return Ok(small_pt);
         }
@@ -1079,7 +1115,7 @@ impl Ga10xMem {
             for bi in b0..=b1 {
                 let entry = self.rd64(big_pt + bi * 8);
                 if (entry & 1) != 0 {
-                    self.demote_64k_to_4k(big_pt, small_pt, bi)?;
+                    self.demote_64k_to_4k(big_pt, small_pt, bi, true)?;
                 } else if entry == SPARSE_PTE {
                     self.fill_ptes(small_pt, bi * 16, 16, SPARSE_PTE)?;
                     self.wr64(big_pt + bi * 8, 0);
@@ -1500,14 +1536,43 @@ impl Ga10xMem {
                             } else {
                                 let entry = self.rd64(big_pt + bi * 8);
                                 if (entry & 1) != 0 {
-                                    let small_pt = self.pde_child(pd0, slot_off + 8, false)?;
-                                    created_small = true;
-                                    self.demote_64k_to_4k(big_pt, small_pt, bi)?;
+                                    let cur_hi = self.rd64(pd0 + slot_off + 8);
+                                    let (small_pt, newly_alloc) = if (cur_hi >> 1) & 3 != 0 {
+                                        (((cur_hi >> 8) & ((1 << 46) - 1)) << 12, false)
+                                    } else {
+                                        (self.alloc(0x1000, 0x1000).ok_or(ENOMEM)?, true)
+                                    };
+                                    if let Err(err) =
+                                        self.demote_64k_to_4k(big_pt, small_pt, bi, false)
+                                    {
+                                        if newly_alloc {
+                                            self.free(small_pt, 0x1000);
+                                        }
+                                        return Err(err);
+                                    }
+                                    if newly_alloc {
+                                        self.wr64(pd0 + slot_off + 8, pde_vid(small_pt));
+                                        created_small = true;
+                                    }
+                                    self.wr64(big_pt + bi * 8, 0);
                                     self.fill_ptes(small_pt, u_start, u_end - u_start, fill_val)?;
                                 } else if entry == SPARSE_PTE && !restore_sparse {
-                                    let small_pt = self.pde_child(pd0, slot_off + 8, false)?;
-                                    created_small = true;
-                                    self.fill_ptes(small_pt, b_start, 16, SPARSE_PTE)?;
+                                    let cur_hi = self.rd64(pd0 + slot_off + 8);
+                                    let (small_pt, newly_alloc) = if (cur_hi >> 1) & 3 != 0 {
+                                        (((cur_hi >> 8) & ((1 << 46) - 1)) << 12, false)
+                                    } else {
+                                        (self.alloc(0x1000, 0x1000).ok_or(ENOMEM)?, true)
+                                    };
+                                    if let Err(err) = self.fill_ptes(small_pt, b_start, 16, SPARSE_PTE) {
+                                        if newly_alloc {
+                                            self.free(small_pt, 0x1000);
+                                        }
+                                        return Err(err);
+                                    }
+                                    if newly_alloc {
+                                        self.wr64(pd0 + slot_off + 8, pde_vid(small_pt));
+                                        created_small = true;
+                                    }
                                     self.wr64(big_pt + bi * 8, 0);
                                     self.zero_ptes(small_pt, u_start, u_end - u_start)?;
                                 }

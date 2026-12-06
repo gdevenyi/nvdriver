@@ -461,6 +461,7 @@ enum ResumeChannelsOutcome {
 #[derive(Clone, Copy)]
 pub struct TsgGrCtx {
     pub active: bool,
+    pub quarantined: bool,
     pub group_id: u32,
     pub vram: u64,
 }
@@ -1642,17 +1643,8 @@ impl LiveEngine {
             .maxwell_default_pts
             .iter()
             .any(|s| s.state == DefaultPtState::Detached)
-            && self.flush_tlb_aperture(root_pde, false)
         {
-            for slot in self.maxwell_default_pts.iter_mut() {
-                if slot.state == DefaultPtState::Detached {
-                    slot.state = DefaultPtState::Free;
-                    slot.active_ptes = 0;
-                    slot.uncertain = false;
-                    slot.pending_clear_count = 0;
-                    slot.pending_clear_ptes = [0; 4];
-                }
-            }
+            let _ = self.recycle_maxwell_detached_pts(root_pde);
         }
         if let Some(pos) = self
             .maxwell_default_pts
@@ -1743,10 +1735,7 @@ impl LiveEngine {
         if !self.pramin_write64_checked(pde_addr, mmu_v1::encode_pde_multi(next)) {
             if self.pramin_write64_checked(pde_addr, 0) {
                 self.maxwell_default_pts.as_mut_slice()[slot_idx].state = DefaultPtState::Detached;
-                self.flush_bus();
-                if self.flush_tlb_aperture(root_pde, false) {
-                    self.maxwell_default_pts.as_mut_slice()[slot_idx].state = DefaultPtState::Free;
-                }
+                let _ = self.recycle_maxwell_detached_pts(root_pde);
             }
             return None;
         }
@@ -1799,8 +1788,30 @@ impl LiveEngine {
         DefaultPteWriteRes::WriteFailed { cleared_self }
     }
 
+    /// Confirms both a bus flush and MMU TLB invalidation for `pde3` before transitioning any
+    /// `Detached` Maxwell default-VAS page table to `Free`. Leaves tables `Detached` on either
+    /// flush failure so a later attempt can retry.
+    #[inline(never)]
+    fn recycle_maxwell_detached_pts(&mut self, pde3: u64) -> bool {
+        let bus_flushed = self.flush_bus_checked();
+        let tlb_flushed = self.flush_tlb_aperture(pde3, false);
+        let flushed = bus_flushed && tlb_flushed;
+        if flushed {
+            for slot in self.maxwell_default_pts.iter_mut() {
+                if slot.state == DefaultPtState::Detached {
+                    slot.state = DefaultPtState::Free;
+                    slot.active_ptes = 0;
+                    slot.uncertain = false;
+                    slot.pending_clear_count = 0;
+                    slot.pending_clear_ptes = [0; 4];
+                }
+            }
+        }
+        flushed
+    }
+
     /// Detaches any confirmed-empty Maxwell default-VAS page tables, flushes the bus and
-    /// MMU TLB, and recycles `Detached` tables to `Free` once TLB invalidation confirms.
+    /// MMU TLB, and recycles `Detached` tables to `Free` once both flushes confirm.
     #[inline(never)]
     fn finalize_maxwell_default_unmap(&mut self, pde3: u64) -> bool {
         let mut all_ok = true;
@@ -1827,20 +1838,7 @@ impl LiveEngine {
                 }
             }
         }
-        let bus_flushed = self.flush_bus_checked();
-        let tlb_flushed = self.flush_tlb_aperture(pde3, false);
-        let flushed = bus_flushed && tlb_flushed;
-        if flushed {
-            for slot in self.maxwell_default_pts.iter_mut() {
-                if slot.state == DefaultPtState::Detached {
-                    slot.state = DefaultPtState::Free;
-                    slot.active_ptes = 0;
-                    slot.uncertain = false;
-                    slot.pending_clear_count = 0;
-                    slot.pending_clear_ptes = [0; 4];
-                }
-            }
-        }
+        let flushed = self.recycle_maxwell_detached_pts(pde3);
         all_ok && flushed
     }
 
@@ -4328,7 +4326,7 @@ impl LiveEngine {
             return Ok((0, 0));
         }
         for slot in self.tsg_gr_ctxs.iter() {
-            if slot.active && slot.group_id == group_id {
+            if slot.active && !slot.quarantined && slot.group_id == group_id {
                 return Ok((slot.vram, main_sz));
             }
         }
@@ -4340,8 +4338,8 @@ impl LiveEngine {
         if let Some(pos) = self
             .tsg_gr_ctxs
             .iter()
-            .position(|s| !s.active && s.vram != 0)
-            .or_else(|| self.tsg_gr_ctxs.iter().position(|s| !s.active))
+            .position(|s| !s.active && !s.quarantined && s.vram != 0)
+            .or_else(|| self.tsg_gr_ctxs.iter().position(|s| !s.active && !s.quarantined))
         {
             let vram = if self.tsg_gr_ctxs.as_slice()[pos].vram != 0 {
                 self.tsg_gr_ctxs.as_slice()[pos].vram
@@ -4366,6 +4364,7 @@ impl LiveEngine {
             }
             self.tsg_gr_ctxs.as_mut_slice()[pos] = TsgGrCtx {
                 active: true,
+                quarantined: false,
                 group_id,
                 vram,
             };
@@ -4385,6 +4384,7 @@ impl LiveEngine {
         }
         let _ = self.tsg_gr_ctxs.push(TsgGrCtx {
             active: true,
+            quarantined: false,
             group_id,
             vram,
         });
@@ -4454,6 +4454,12 @@ impl LiveEngine {
                 }
                 if tsg_done {
                     self.tracked_tsgs.as_mut_slice()[idx].pending_hw_preempt = false;
+                    for slot in self.tsg_gr_ctxs.iter_mut() {
+                        if slot.quarantined && slot.group_id == entry.tsg_id {
+                            slot.active = false;
+                            slot.quarantined = false;
+                        }
+                    }
                 } else {
                     self.tracked_tsgs.as_mut_slice()[idx].pending_hw_preempt = true;
                     quiesced = false;
@@ -6288,10 +6294,13 @@ impl Engine for LiveEngine {
             .tracked_tsgs
             .iter()
             .any(|t| t.tsg_id == group && t.pending_hw_preempt);
-        if !has_pending_preempt {
-            for slot in self.tsg_gr_ctxs.iter_mut() {
-                if slot.active && slot.group_id == group {
+        for slot in self.tsg_gr_ctxs.iter_mut() {
+            if slot.active && slot.group_id == group {
+                if has_pending_preempt {
+                    slot.quarantined = true;
+                } else {
                     slot.active = false;
+                    slot.quarantined = false;
                 }
             }
         }
@@ -6794,6 +6803,14 @@ impl Engine for LiveEngine {
             );
             self.flush_bus();
             self.set_tsg_pending_hw_preempt(group, st != status::OK);
+            if st == status::OK {
+                for slot in self.tsg_gr_ctxs.iter_mut() {
+                    if slot.quarantined && slot.group_id == group {
+                        slot.active = false;
+                        slot.quarantined = false;
+                    }
+                }
+            }
             return st;
         }
         status::OK
@@ -7102,10 +7119,6 @@ pub struct LiveEnginePool {
     /// Binds disconnect/quiesce proofs to the specific device incarnation so a stale unbound
     /// `pci_dev` at the same BDF can never discard a replacement device's teardown state.
     gpu_incarnations: [(u32, u64); MAX_GPU_INCARNATIONS],
-    /// Slots whose prior unbound incarnation retired via bounded quarantine without DMA-drain
-    /// or disconnect proof: backing for these `gpu_id`s remains permanently reserved.
-    permanent_quarantine_gpus: [(u32, bool); MAX_GPU_INCARNATIONS],
-    permanent_quarantine_overflow: bool,
     /// One-shot confirmed GSP DMA unmap outcome `(gpu, va, size, confirmed)` set by
     /// `gsp_route::pre` for the immediately following `Node::unmap_memory_dma` ledger update.
     pending_gsp_unmap: Option<(u32, u64, u64, bool)>,
@@ -7117,37 +7130,8 @@ impl LiveEnginePool {
             engines: [const { LiveEngine::new() }; MAX_LIVE_GPUS],
             quiesced_gpus: KernelVec::new(),
             gpu_incarnations: [(0, 0); MAX_GPU_INCARNATIONS],
-            permanent_quarantine_gpus: [(0, false); MAX_GPU_INCARNATIONS],
-            permanent_quarantine_overflow: false,
             pending_gsp_unmap: None,
         }
-    }
-
-    pub fn latch_gpu_quarantine(&mut self, gpu_id: u32) {
-        if self
-            .permanent_quarantine_gpus
-            .iter()
-            .any(|&(id, used)| used && id == gpu_id)
-        {
-            return;
-        }
-        if let Some(slot) = self
-            .permanent_quarantine_gpus
-            .iter_mut()
-            .find(|slot| !slot.1)
-        {
-            *slot = (gpu_id, true);
-        } else {
-            self.permanent_quarantine_overflow = true;
-        }
-    }
-
-    pub fn is_gpu_quarantine_latched(&self, gpu_id: u32) -> bool {
-        self.permanent_quarantine_overflow
-            || self
-                .permanent_quarantine_gpus
-                .iter()
-                .any(|&(id, used)| used && id == gpu_id)
     }
 
     fn current_incarnation(&self, gpu_id: u32) -> Option<u64> {
@@ -7256,12 +7240,11 @@ impl LiveEnginePool {
             .any(|e| !e.active && e.gpu_id == gpu_id && e.quiesce_record_pending)
     }
 
-    /// Returns `true` ONLY when `gpu_id` is inactive, has no pending teardown retry,
-    /// unrecorded stop confirmation, or permanent quarantine latch, and its latest
-    /// `deactivate_gpu()` or confirmed PCI disconnect/drain confirmed hardware quiescence.
+    /// Returns `true` ONLY when `gpu_id` is inactive, has no pending teardown retry or
+    /// unrecorded stop confirmation, and its latest `deactivate_gpu()` or confirmed PCI
+    /// disconnect/drain confirmed hardware quiescence.
     pub fn is_gpu_confirmed_quiesced(&self, gpu_id: u32) -> bool {
-        !self.is_gpu_quarantine_latched(gpu_id)
-            && self.by_gpu(gpu_id).is_none()
+        self.by_gpu(gpu_id).is_none()
             && !self.has_pending_teardown(gpu_id)
             && !self.has_pending_quiesce_record(gpu_id)
             && self.quiesced_gpus.as_slice().contains(&gpu_id)
@@ -8406,8 +8389,6 @@ impl LiveEnginePool {
             eng.clear_and_free();
         }
         self.quiesced_gpus.clear_and_free();
-        self.permanent_quarantine_gpus = [(0, false); MAX_GPU_INCARNATIONS];
-        self.permanent_quarantine_overflow = false;
     }
 
     /// Targeted per-GPU MMU TLB invalidate for `gpu_id` (exact match, including `gpu_id == 0`).
@@ -8920,6 +8901,7 @@ impl Engine for LiveEnginePool {
                 return confirmed;
             }
         }
+        #[cfg(not(nv_rs_edu_guest))]
         if let Some(confirmed) = crate::gsp_route::unmap_dma_mapping_checked(
             gpu, client, device, space, sparse, va, size,
         ) {

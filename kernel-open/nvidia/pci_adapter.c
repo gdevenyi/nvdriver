@@ -828,8 +828,13 @@ int nv_rs_pci_quiesce_pdev_dma(struct pci_dev *pdev)
 /* Non-blocking PCI DMA drain retry for a still-registered, unbound pci_dev.
  * Never touches config space once the device is unregistered from the PCI bus
  * or claimed by any driver, and uses device_trylock() so it cannot deadlock
- * with concurrent probe/remove paths holding device_lock(). */
-int nv_rs_pci_quiesce_unbound_pdev_dma(struct pci_dev *pdev)
+ * with concurrent probe/remove paths holding device_lock().
+ *
+ * Returns 0 WITH device_lock(&pdev->dev) STILL HELD so the caller can mark
+ * RMAPI quiesced and release DMA/UVM backing atomically before any driver can
+ * bind `pdev` and re-enable Bus Master; caller MUST call device_unlock(&pdev->dev)
+ * whenever this returns 0. On any non-zero error, device_lock is NOT held. */
+int nv_rs_pci_trylock_quiesce_unbound_pdev(struct pci_dev *pdev)
 {
     int error = -EBUSY;
 
@@ -837,13 +842,16 @@ int nv_rs_pci_quiesce_unbound_pdev_dma(struct pci_dev *pdev)
         return -EINVAL;
     if (pci_dev_is_disconnected(pdev))
         return -ENODEV;
-    if (device_trylock(&pdev->dev)) {
-        if (!device_is_registered(&pdev->dev) || pci_dev_is_disconnected(pdev))
-            error = -ENODEV;
-        else if (!pdev->driver)
-            error = nv_rs_pci_quiesce_pdev_dma(pdev);
-        device_unlock(&pdev->dev);
+    if (!device_trylock(&pdev->dev))
+        return -EBUSY;
+    if (!device_is_registered(&pdev->dev) || pci_dev_is_disconnected(pdev)) {
+        error = -ENODEV;
+    } else if (!pdev->driver) {
+        error = nv_rs_pci_quiesce_pdev_dma(pdev);
+        if (error == 0)
+            return 0;
     }
+    device_unlock(&pdev->dev);
     return error;
 }
 #endif

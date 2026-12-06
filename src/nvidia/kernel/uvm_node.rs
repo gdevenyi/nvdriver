@@ -11,8 +11,9 @@ use nv_rs_core::uvm::ioctl::{self, MappingAttributes};
 use nv_rs_core::uvm::replayable_faults::{CoalescedFault, FaultMapResult, FaultPageMapper};
 use nv_rs_core::uvm::status;
 use nv_rs_core::uvm::va_space::{
-    map_external_host_pages, Backend, ChannelInfo, ChannelResource, ChannelStop, Environment,
-    GpuProperties, KernelFile, Protection, RmUserObject, TreeHold, Vma, FILE_CHANNELS, FILE_RANGES,
+    map_external_host_pages, Backend, ChannelInfo, ChannelResource, ChannelStop,
+    ChannelUnmapOutcome, Environment, GpuProperties, KernelFile, Protection, RmUserObject,
+    TreeHold, Vma, FILE_CHANNELS, FILE_RANGES,
 };
 use nv_rs_core::gpu::legacy_hal::mmu_v1;
 use nv_rs_core::uvm::{mmu_v1 as uvm_mmu_v1, mmu_v2, mmu_v3};
@@ -1672,23 +1673,44 @@ impl Backend for KernelUvmBackend {
         if st != status::OK {
             return Ok(st);
         }
-        // Reject registering a channel whose RM GPU differs from the selected GPU VA space
-        // so channel bind can never operate against another GPU's page tree.
-        if let Some(tree) = find_tree(gpu_va_space) {
-            if tree.has_gpu_id {
-                if let Ok(ch_gpu_id) =
-                    unsafe { rmapi_node::channel_gpu_id(channel.client, channel.object) }
-                {
-                    if ch_gpu_id != tree.gpu_id {
-                        return Ok(status::INVALID_DEVICE);
-                    }
-                }
-            }
-        }
+        let tree_gpu_id = find_tree(gpu_va_space)
+            .filter(|tree| tree.has_gpu_id)
+            .map(|tree| tree.gpu_id);
+        let vas_client = (gpu_va_space >> 32) as u32;
+        let vas_handle = gpu_va_space as u32;
         // a GA10x channel lives in GSP-RM; its context buffers come from the kernel side (ga10x_objects.rs)
         #[cfg(not(nv_rs_edu_guest))]
-        if crate::gsp_route::ga10x_retain_into(channel.client, channel.object, out) {
-            return Ok(status::OK);
+        if let Some(st) = crate::gsp_route::ga10x_retain_into(
+            gpu_va_space,
+            tree_gpu_id,
+            channel.client,
+            channel.object,
+            out,
+        ) {
+            return Ok(st);
+        }
+        // Reject registering a native channel whose RM GPU or RM VA space differs from the
+        // selected GPU VA space before any channel resources are mapped or bound.
+        if let Some(expected_gpu_id) = tree_gpu_id {
+            match unsafe { rmapi_node::channel_gpu_id(channel.client, channel.object) } {
+                Ok(ch_gpu_id) if ch_gpu_id != expected_gpu_id => {
+                    return Ok(status::INVALID_DEVICE);
+                }
+                Ok(_) => {}
+                Err(st) => return Ok(st),
+            }
+        }
+        match unsafe {
+            rmapi_node::channel_matches_gpu_va_space(
+                channel.client,
+                channel.object,
+                vas_client,
+                vas_handle,
+            )
+        } {
+            Ok(true) => {}
+            Ok(false) => return Ok(status::INVALID_CHANNEL),
+            Err(st) => return Ok(st),
         }
         let (runlist_id, group_id, _chid, _inst_addr, ctx_vram, ctx_size) =
             match unsafe { rmapi_node::lookup_channel(channel.client, channel.object) } {
@@ -1775,12 +1797,12 @@ impl Backend for KernelUvmBackend {
         gpu_va_space: u64,
         va: u64,
         size: u64,
-    ) -> Result<bool, Unavailable> {
+    ) -> Result<ChannelUnmapOutcome, Unavailable> {
         let Some(tree) = find_tree_mut(gpu_va_space) else {
-            return Ok(true);
+            return Ok(ChannelUnmapOutcome::Cleared);
         };
         if !tree.hold.takes_new_mappings() || tree.keep_channel_mappings {
-            return Ok(false);
+            return Ok(ChannelUnmapOutcome::RetainedMapped);
         }
         for i in 0..size.div_ceil(PAGE_4K) {
             tree.unmap_page_4k(va + i * PAGE_4K);
@@ -1789,9 +1811,9 @@ impl Backend for KernelUvmBackend {
             if tree.hold == TreeHold::Normal {
                 tree.hold = TreeHold::Unstopped;
             }
-            return Ok(false);
+            return Ok(ChannelUnmapOutcome::UnconfirmedClear);
         }
-        Ok(true)
+        Ok(ChannelUnmapOutcome::Cleared)
     }
 
     fn gpu_va_space_keeps_channel_mappings(&self, gpu_va_space: u64) -> bool {
@@ -1815,7 +1837,19 @@ impl Backend for KernelUvmBackend {
             Ok(id) => id,
             Err(st) => return Ok(st),
         };
+        let vas_client = (gpu_va_space >> 32) as u32;
+        let vas_handle = gpu_va_space as u32;
+        match unsafe {
+            rmapi_node::channel_matches_gpu_va_space(client, handle, vas_client, vas_handle)
+        } {
+            Ok(true) => {}
+            Ok(false) => return Ok(status::INVALID_CHANNEL),
+            Err(st) => return Ok(st),
+        }
         if let Some(tree) = find_tree_mut(gpu_va_space) {
+            if tree.has_gpu_id && tree.gpu_id != gpu_id {
+                return Ok(status::INVALID_DEVICE);
+            }
             // Map the 3 global GR circular buffers (BUNDLE_CB, PAGEPOOL, ATTRIBUTE_CB)
             // referenced by the saved golden context image once per V2 VA space, before
             // promoting the channel context so OOM leaves channel state untouched and
@@ -1833,6 +1867,8 @@ impl Backend for KernelUvmBackend {
                 }
                 tree.globals_mapped = true;
             }
+        } else {
+            return Ok(status::INVALID_STATE);
         }
         let (st, _gpu_id) = unsafe { rmapi_node::bind_channel_context(client, handle, resources) };
         if let Some(tree) = find_tree_mut(gpu_va_space) {
