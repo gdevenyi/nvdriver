@@ -35,7 +35,9 @@ unsafe extern "C" {
     fn nv_rs_uvm_release_retained_backing_uuid(uuid: *const u8);
 }
 
-static mut UVM_IFACE: UvmInterfaceRegistry = UvmInterfaceRegistry::new(false, false);
+type KernelUvmRegistry = UvmInterfaceRegistry<crate::rmapi_node::kernel_alloc::KernelAlloc>;
+
+static mut UVM_IFACE: KernelUvmRegistry = KernelUvmRegistry::new_in(false, false);
 static mut UVM_RUNLIST_SCRATCH: [(u16, u16, u64, u64); 32] = [(0, 0, 0, 0); 32];
 
 struct LockGuard;
@@ -58,8 +60,19 @@ impl Drop for LockGuard {
 }
 
 #[inline(always)]
-unsafe fn iface_mut() -> &'static mut UvmInterfaceRegistry {
+unsafe fn iface_mut() -> &'static mut KernelUvmRegistry {
     unsafe { &mut *ptr::addr_of_mut!(UVM_IFACE) }
+}
+
+/// Releases all dynamic PMA extent buffers owned by `UVM_IFACE` during `nv_rs_uvm_node_exit`
+/// before `nv_rs_rmapi_node_exit` verifies zero live kernel slab allocations.
+#[unsafe(no_mangle)]
+#[inline(never)]
+pub unsafe extern "C" fn nv_rs_uvm_iface_release_storage() {
+    unsafe {
+        let _guard = LockGuard::acquire();
+        iface_mut().release_storage();
+    }
 }
 
 /// Registers a live GV100 Tesla V100 GPU UUID (16 GiB or 32 GiB) in the RM↔UVM interface table.
@@ -366,7 +379,7 @@ pub unsafe extern "C" fn nv_rs_uvm_bridge_tsg_gpu_uuid(tsg: u64, uuid_out: *mut 
 
 #[inline(never)]
 unsafe fn unmap_and_free_alloc(
-    iface: &mut UvmInterfaceRegistry,
+    iface: &mut KernelUvmRegistry,
     va_space: u64,
     gpu_va: u64,
 ) -> u32 {
@@ -406,7 +419,7 @@ unsafe fn unmap_and_free_alloc(
 
 #[inline(never)]
 unsafe fn reclaim_or_detach_vas_quarantine(
-    iface: &mut UvmInterfaceRegistry,
+    iface: &mut KernelUvmRegistry,
     va_space: u64,
 ) -> bool {
     if !iface.has_quarantined_allocs_for_vas(va_space) {
@@ -441,7 +454,7 @@ unsafe fn reclaim_or_detach_vas_quarantine(
 }
 
 #[inline(never)]
-unsafe fn teardown_vas_in_registry(iface: &mut UvmInterfaceRegistry, va_space: u64) -> bool {
+unsafe fn teardown_vas_in_registry(iface: &mut KernelUvmRegistry, va_space: u64) -> bool {
     while let Some(gpu_va) = iface.next_live_hw_mapped_alloc_in_vas(va_space) {
         let _ = unsafe { unmap_and_free_alloc(iface, va_space, gpu_va) };
     }
@@ -510,7 +523,7 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_session_create(
 }
 
 #[inline(never)]
-unsafe fn teardown_p2p_devices(iface: &UvmInterfaceRegistry, dev1: u64, dev2: u64) {
+unsafe fn teardown_p2p_devices(iface: &KernelUvmRegistry, dev1: u64, dev2: u64) {
     if let (Some((g1, _)), Some((g2, _))) = (iface.device_hw_ids(dev1), iface.device_hw_ids(dev2)) {
         if g1 != 0 && g2 != 0 && g1 != g2 {
             unsafe {
@@ -1342,7 +1355,7 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_channel_allocate(
 }
 
 #[inline(never)]
-unsafe fn destroy_channel_hw(iface: &mut UvmInterfaceRegistry, channel: u64) -> u32 {
+unsafe fn destroy_channel_hw(iface: &mut KernelUvmRegistry, channel: u64) -> u32 {
     unsafe {
         let vas = iface.channel_va_space(channel);
         let gpfifo_info = iface.channel_hw_gpfifo_info(channel);

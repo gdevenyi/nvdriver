@@ -50,8 +50,10 @@ struct Mock {
     trees: Vec<MockTree>,
     /// Simulates an unstopped bound RM channel whose mappings must remain in place on `0x65`.
     keep_channel_mappings_on_bind_fail: bool,
-    /// Maps each retained channel token to the GPU VA-space token that owns it.
-    retained_channel_trees: Vec<(u64, u64)>,
+    /// Optional per-resource-id fault injection for `map_channel_resource`.
+    fail_map_resource_id: Option<(u32, NvStatus)>,
+    /// Records `(gpu_va_space, channel)` pairs received by `bind_channel`.
+    bound_va_spaces: Vec<(u64, u64)>,
 }
 
 struct MockTree {
@@ -230,9 +232,6 @@ impl Backend for Mock {
             info.resource_count = resources.len();
             info.resources[..resources.len()].copy_from_slice(resources);
         }
-        self.retained_channel_trees
-            .retain(|&(ch, _)| ch != info.token);
-        self.retained_channel_trees.push((info.token, token));
         Ok(Ok(info))
     }
     fn map_channel_resource(
@@ -241,20 +240,34 @@ impl Backend for Mock {
         resource: &ChannelResource,
         va: u64,
     ) -> Result<NvStatus, Unavailable> {
-        Ok(self.step(
+        let st = self.step(
             "map_channel_resource",
             format!("map_channel_resource {token:x} {} {va:x}", resource.id),
-        ))
+        );
+        if st != status::OK {
+            return Ok(st);
+        }
+        if let Some((fail_id, fail_st)) = self.fail_map_resource_id {
+            if resource.id == fail_id {
+                return Ok(fail_st);
+            }
+        }
+        Ok(status::OK)
     }
     fn unmap_channel_resource(
         &mut self,
         token: u64,
         va: u64,
         size: u64,
-    ) -> Result<(), Unavailable> {
+    ) -> Result<bool, Unavailable> {
         self.log
             .push(format!("unmap_channel_resource {token:x} {va:x} {size:x}"));
-        Ok(())
+        let kept = self
+            .trees
+            .iter()
+            .find(|t| t.token == token)
+            .is_some_and(|t| t.keep_channel_mappings || !t.hold.takes_new_mappings());
+        Ok(!kept)
     }
     fn gpu_va_space_keeps_channel_mappings(&self, token: u64) -> bool {
         self.trees
@@ -264,9 +277,11 @@ impl Backend for Mock {
     }
     fn bind_channel(
         &mut self,
+        gpu_va_space: u64,
         channel: u64,
         bindings: &[(u32, u64)],
     ) -> Result<NvStatus, Unavailable> {
+        self.bound_va_spaces.push((gpu_va_space, channel));
         let pairs: Vec<String> = bindings
             .iter()
             .map(|(id, va)| format!("{id}@{va:x}"))
@@ -276,16 +291,8 @@ impl Backend for Mock {
             format!("bind_channel {channel:x} {}", pairs.join(",")),
         );
         if st == NvStatus(0x65) && self.keep_channel_mappings_on_bind_fail {
-            if let Some(vas_token) = self
-                .retained_channel_trees
-                .iter()
-                .rev()
-                .find(|&&(ch, _)| ch == channel)
-                .map(|&(_, vas)| vas)
-            {
-                if let Some(tree) = self.trees.iter_mut().find(|t| t.token == vas_token) {
-                    tree.keep_channel_mappings = true;
-                }
+            if let Some(tree) = self.trees.iter_mut().find(|t| t.token == gpu_va_space) {
+                tree.keep_channel_mappings = true;
             }
         }
         Ok(st)
@@ -5023,5 +5030,189 @@ fn pre_bind_map_failure_on_held_vas_does_not_retain_unmapped_tsg_range_and_isola
             .iter()
             .any(|e| e.starts_with("bind_channel 9045 2@")),
         "retry of TSG 2 channel 0x45 must bind resource 2: {retry_log:?}"
+    );
+}
+
+#[test]
+fn bind_channel_targets_each_channels_own_gpu_va_space_for_multi_vas_client() {
+    let mut mock = Mock::default();
+    let mut file1 = TestFile::open();
+    let mut file2 = TestFile::open();
+    assert_eq!(call(&mut file1, &mut mock, ioctl::UVM_INITIALIZE, &[]).0, 0);
+    assert_eq!(call(&mut file2, &mut mock, ioctl::UVM_INITIALIZE, &[]).0, 0);
+    assert_eq!(register_gpu(&mut file1, &mut mock, &UUID_A).0, 0);
+    assert_eq!(register_gpu(&mut file2, &mut mock, &UUID_A).0, 0);
+    // Same RM client (0x2000), same GPU (UUID_A), TWO distinct GPU VA-space trees (0x101 vs 0x102).
+    assert_eq!(register_va_space(&mut file1, &mut mock, &UUID_A), 0);
+    assert_eq!(register_va_space(&mut file2, &mut mock, &UUID_A), 0);
+    mock.channels.push((
+        0x51,
+        None,
+        vec![ChannelResource {
+            id: 1,
+            descriptor: 0x30_0000,
+            alignment: 0x1000,
+            size: 0x1000,
+            page_size: 0x1000,
+        }],
+    ));
+    mock.channels.push((
+        0x52,
+        None,
+        vec![ChannelResource {
+            id: 2,
+            descriptor: 0x40_0000,
+            alignment: 0x1000,
+            size: 0x1000,
+            page_size: 0x1000,
+        }],
+    ));
+
+    // Bind channel 0x52 on the SECOND VA space (tree 0x102) with unconfirmed stop failure.
+    mock.fail = Some(("bind_channel", NvStatus(0x65)));
+    mock.keep_channel_mappings_on_bind_fail = true;
+    mock.bound_va_spaces.clear();
+    assert_eq!(
+        register_channel(&mut file2, &mut mock, &UUID_A, 0x52, 0x1000_0000, 0x10_0000),
+        0x65
+    );
+    assert_eq!(mock.bound_va_spaces, vec![(0x102, 0x9052)]);
+    assert!(
+        mock.gpu_va_space_keeps_channel_mappings(0x102),
+        "second VA space (0x102) must record keep_channel_mappings"
+    );
+    assert!(
+        !mock.gpu_va_space_keeps_channel_mappings(0x101),
+        "first VA space (0x101) on same (client, gpu) must NOT be affected"
+    );
+
+    // Bind channel 0x51 on the FIRST VA space (tree 0x101) cleanly.
+    mock.fail = None;
+    mock.keep_channel_mappings_on_bind_fail = false;
+    mock.bound_va_spaces.clear();
+    assert_eq!(
+        register_channel(&mut file1, &mut mock, &UUID_A, 0x51, 0x1000_0000, 0x10_0000),
+        0
+    );
+    assert_eq!(mock.bound_va_spaces, vec![(0x101, 0x9051)]);
+}
+
+#[test]
+fn rollback_keeps_mapped_resource_va_reserved_when_unmap_skipped_by_keep_channel_mappings() {
+    let (mut file, mut mock) = ready();
+    // Channel A fails bind with unconfirmed stop -> sets `keep_channel_mappings` on tree 0x101.
+    mock.channels.push((
+        0x61,
+        None,
+        vec![ChannelResource {
+            id: 10,
+            descriptor: 0x50_0000,
+            alignment: 0x1000,
+            size: 0x1000,
+            page_size: 0x1000,
+        }],
+    ));
+    // Channel B maps resource 20 (succeeds, installs PTE at 0x1100_0000) then fails resource 21
+    // before bind (never mapped, at 0x1100_1000).
+    mock.channels.push((
+        0x62,
+        None,
+        vec![
+            ChannelResource {
+                id: 20,
+                descriptor: 0x60_0000,
+                alignment: 0x1000,
+                size: 0x1000,
+                page_size: 0x1000,
+            },
+            ChannelResource {
+                id: 21,
+                descriptor: 0x61_0000,
+                alignment: 0x1000,
+                size: 0x1000,
+                page_size: 0x1000,
+            },
+        ],
+    ));
+
+    mock.fail = Some(("bind_channel", NvStatus(0x65)));
+    mock.keep_channel_mappings_on_bind_fail = true;
+    assert_eq!(
+        register_channel(&mut file, &mut mock, &UUID_A, 0x61, 0x1000_0000, 0x10_0000),
+        0x65
+    );
+    assert!(mock.gpu_va_space_keeps_channel_mappings(0x101));
+
+    // Channel B maps resource 20 at 0x1100_0000, then fails resource 21 at 0x1100_1000.
+    mock.fail = None;
+    mock.keep_channel_mappings_on_bind_fail = false;
+    mock.fail_map_resource_id = Some((21, status::NO_MEMORY));
+    mock.taken();
+    assert_eq!(
+        register_channel(&mut file, &mut mock, &UUID_A, 0x62, 0x1100_0000, 0x10_0000),
+        status::NO_MEMORY.0
+    );
+    let rb_log = mock.taken();
+    assert!(
+        rb_log
+            .iter()
+            .any(|e| e == "unmap_channel_resource 101 11000000 1000"),
+        "rollback must attempt unmap for mapped resource 20: {rb_log:?}"
+    );
+    assert!(
+        !rb_log
+            .iter()
+            .any(|e| e == "unmap_channel_resource 101 11001000 1000"),
+        "rollback must NOT attempt unmap for never-mapped resource 21: {rb_log:?}"
+    );
+
+    // Resource 20's VA (0x1100_0000) MUST remain reserved because unmap returned Ok(false)
+    // while `keep_channel_mappings` left its PTE installed.
+    assert_ne!(
+        range(
+            &mut file,
+            &mut mock,
+            ioctl::UVM_CREATE_EXTERNAL_RANGE,
+            0x1100_0000,
+            0x1000
+        ),
+        0,
+        "resource 20 VA must stay reserved while its PTE remains installed in kept tree"
+    );
+    // Never-mapped resource 21's VA (0x1100_1000) MUST have been dropped immediately so it
+    // can be allocated right away.
+    assert_eq!(
+        range(
+            &mut file,
+            &mut mock,
+            ioctl::UVM_CREATE_EXTERNAL_RANGE,
+            0x1100_1000,
+            0x1000
+        ),
+        0,
+        "never-mapped resource 21 VA reservation must be released immediately"
+    );
+
+    // Detaching the GPU VA space releases the retained channel range so 0x1100_0000 becomes free.
+    assert_eq!(
+        call(
+            &mut file,
+            &mut mock,
+            ioctl::UVM_UNREGISTER_GPU_VASPACE,
+            &[(0, &UUID_A)]
+        )
+        .0,
+        0
+    );
+    assert_eq!(
+        range(
+            &mut file,
+            &mut mock,
+            ioctl::UVM_CREATE_EXTERNAL_RANGE,
+            0x1100_0000,
+            0x1000
+        ),
+        0,
+        "detaching the GPU VA space must release the retained resource 20 VA reservation"
     );
 }

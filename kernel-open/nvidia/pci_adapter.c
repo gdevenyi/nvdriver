@@ -806,22 +806,51 @@ int nv_rs_pci_bus_master(struct nv_rs_pci *p, bool enable)
     mutex_unlock(&p->access);
     return error;
 }
-static int nv_rs_pci_quiesce_dma_locked(struct nv_rs_pci *p)
+int nv_rs_pci_quiesce_pdev_dma(struct pci_dev *pdev)
 {
     u16 command, status;
 
-    if (!pci_is_pcie(p->pdev))
+    if (!pdev || !pci_is_pcie(pdev))
         return -ENODEV;
-    pci_clear_master(p->pdev);
-    if (pci_read_config_word(p->pdev, PCI_COMMAND, &command) ||
+    pci_clear_master(pdev);
+    if (pci_read_config_word(pdev, PCI_COMMAND, &command) ||
         command == U16_MAX || (command & PCI_COMMAND_MASTER))
         return -EIO;
-    if (!pci_wait_for_pending_transaction(p->pdev))
+    if (!pci_wait_for_pending_transaction(pdev))
         return -ETIMEDOUT;
-    if (pcie_capability_read_word(p->pdev, PCI_EXP_DEVSTA, &status) ||
+    if (pcie_capability_read_word(pdev, PCI_EXP_DEVSTA, &status) ||
         status == U16_MAX || (status & PCI_EXP_DEVSTA_TRPND))
         return -EIO;
     return 0;
+}
+
+#ifndef NV_RS_PCI_HOST_FIXTURE
+/* Non-blocking PCI DMA drain retry for a still-registered, unbound pci_dev.
+ * Never touches config space once the device is unregistered from the PCI bus
+ * or claimed by any driver, and uses device_trylock() so it cannot deadlock
+ * with concurrent probe/remove paths holding device_lock(). */
+int nv_rs_pci_quiesce_unbound_pdev_dma(struct pci_dev *pdev)
+{
+    int error = -EBUSY;
+
+    if (!pdev)
+        return -EINVAL;
+    if (pci_dev_is_disconnected(pdev))
+        return -ENODEV;
+    if (device_trylock(&pdev->dev)) {
+        if (!device_is_registered(&pdev->dev) || pci_dev_is_disconnected(pdev))
+            error = -ENODEV;
+        else if (!pdev->driver)
+            error = nv_rs_pci_quiesce_pdev_dma(pdev);
+        device_unlock(&pdev->dev);
+    }
+    return error;
+}
+#endif
+
+static int nv_rs_pci_quiesce_dma_locked(struct nv_rs_pci *p)
+{
+    return nv_rs_pci_quiesce_pdev_dma(p->pdev);
 }
 
 int nv_rs_pci_quiesce_dma(struct nv_rs_pci *p)

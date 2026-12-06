@@ -1827,8 +1827,9 @@ impl LiveEngine {
                 }
             }
         }
-        self.flush_bus();
-        let flushed = self.flush_tlb_aperture(pde3, false);
+        let bus_flushed = self.flush_bus_checked();
+        let tlb_flushed = self.flush_tlb_aperture(pde3, false);
+        let flushed = bus_flushed && tlb_flushed;
         if flushed {
             for slot in self.maxwell_default_pts.iter_mut() {
                 if slot.state == DefaultPtState::Detached {
@@ -4427,12 +4428,12 @@ impl LiveEngine {
             }
             // 2. Preempt all TSGs ever scheduled (`_nv040364rm` + `_nv028338rm`:
             //    write `0x2634 = 0x0100_0000 | tsg`, poll `0x2634 & (1 << 20) == 0`).
-            //    Video TSGs without a pending hardware preempt skip 0x2634, but any TSG
-            //    with `pending_hw_preempt` MUST confirm hardware preemption just like
-            //    `preempt_group`, leaving `quiesced = false` until confirmed.
+            //    Video TSGs and retired TSGs without a pending hardware preempt skip 0x2634,
+            //    but ANY TSG (including a retired or video TSG) with `pending_hw_preempt`
+            //    MUST confirm hardware preemption before reporting `quiesced = true`.
             for idx in 0..self.tracked_tsgs.len() {
                 let entry = self.tracked_tsgs.as_slice()[idx];
-                if !entry.active || (entry.is_video && !entry.pending_hw_preempt) {
+                if !entry.pending_hw_preempt && (!entry.active || entry.is_video) {
                     continue;
                 }
                 if !self.wr32_checked(TSG_PREEMPT_REG, 0x0100_0000 | (entry.tsg_id & 0xfff)) {
@@ -6283,9 +6284,15 @@ impl Engine for LiveEngine {
     }
 
     fn method_buffers_free(&mut self, _gpu: u32, group: u32) {
-        for slot in self.tsg_gr_ctxs.iter_mut() {
-            if slot.active && slot.group_id == group {
-                slot.active = false;
+        let has_pending_preempt = self
+            .tracked_tsgs
+            .iter()
+            .any(|t| t.tsg_id == group && t.pending_hw_preempt);
+        if !has_pending_preempt {
+            for slot in self.tsg_gr_ctxs.iter_mut() {
+                if slot.active && slot.group_id == group {
+                    slot.active = false;
+                }
             }
         }
         self.retire_tsg_track(group);
@@ -7095,6 +7102,10 @@ pub struct LiveEnginePool {
     /// Binds disconnect/quiesce proofs to the specific device incarnation so a stale unbound
     /// `pci_dev` at the same BDF can never discard a replacement device's teardown state.
     gpu_incarnations: [(u32, u64); MAX_GPU_INCARNATIONS],
+    /// Slots whose prior unbound incarnation retired via bounded quarantine without DMA-drain
+    /// or disconnect proof: backing for these `gpu_id`s remains permanently reserved.
+    permanent_quarantine_gpus: [(u32, bool); MAX_GPU_INCARNATIONS],
+    permanent_quarantine_overflow: bool,
     /// One-shot confirmed GSP DMA unmap outcome `(gpu, va, size, confirmed)` set by
     /// `gsp_route::pre` for the immediately following `Node::unmap_memory_dma` ledger update.
     pending_gsp_unmap: Option<(u32, u64, u64, bool)>,
@@ -7106,8 +7117,37 @@ impl LiveEnginePool {
             engines: [const { LiveEngine::new() }; MAX_LIVE_GPUS],
             quiesced_gpus: KernelVec::new(),
             gpu_incarnations: [(0, 0); MAX_GPU_INCARNATIONS],
+            permanent_quarantine_gpus: [(0, false); MAX_GPU_INCARNATIONS],
+            permanent_quarantine_overflow: false,
             pending_gsp_unmap: None,
         }
+    }
+
+    pub fn latch_gpu_quarantine(&mut self, gpu_id: u32) {
+        if self
+            .permanent_quarantine_gpus
+            .iter()
+            .any(|&(id, used)| used && id == gpu_id)
+        {
+            return;
+        }
+        if let Some(slot) = self
+            .permanent_quarantine_gpus
+            .iter_mut()
+            .find(|slot| !slot.1)
+        {
+            *slot = (gpu_id, true);
+        } else {
+            self.permanent_quarantine_overflow = true;
+        }
+    }
+
+    pub fn is_gpu_quarantine_latched(&self, gpu_id: u32) -> bool {
+        self.permanent_quarantine_overflow
+            || self
+                .permanent_quarantine_gpus
+                .iter()
+                .any(|&(id, used)| used && id == gpu_id)
     }
 
     fn current_incarnation(&self, gpu_id: u32) -> Option<u64> {
@@ -7216,11 +7256,12 @@ impl LiveEnginePool {
             .any(|e| !e.active && e.gpu_id == gpu_id && e.quiesce_record_pending)
     }
 
-    /// Returns `true` ONLY when `gpu_id` is inactive, has no pending teardown retry or
-    /// unrecorded stop confirmation, and its latest `deactivate_gpu()` or confirmed PCI
-    /// disconnect/drain confirmed hardware quiescence.
+    /// Returns `true` ONLY when `gpu_id` is inactive, has no pending teardown retry,
+    /// unrecorded stop confirmation, or permanent quarantine latch, and its latest
+    /// `deactivate_gpu()` or confirmed PCI disconnect/drain confirmed hardware quiescence.
     pub fn is_gpu_confirmed_quiesced(&self, gpu_id: u32) -> bool {
-        self.by_gpu(gpu_id).is_none()
+        !self.is_gpu_quarantine_latched(gpu_id)
+            && self.by_gpu(gpu_id).is_none()
             && !self.has_pending_teardown(gpu_id)
             && !self.has_pending_quiesce_record(gpu_id)
             && self.quiesced_gpus.as_slice().contains(&gpu_id)
@@ -8365,6 +8406,8 @@ impl LiveEnginePool {
             eng.clear_and_free();
         }
         self.quiesced_gpus.clear_and_free();
+        self.permanent_quarantine_gpus = [(0, false); MAX_GPU_INCARNATIONS];
+        self.permanent_quarantine_overflow = false;
     }
 
     /// Targeted per-GPU MMU TLB invalidate for `gpu_id` (exact match, including `gpu_id == 0`).
@@ -8863,6 +8906,7 @@ impl Engine for LiveEnginePool {
         &mut self,
         gpu: u32,
         client: u32,
+        device: u32,
         space: u32,
         sparse: bool,
         va: u64,
@@ -8876,9 +8920,9 @@ impl Engine for LiveEnginePool {
                 return confirmed;
             }
         }
-        if let Some(confirmed) =
-            crate::gsp_route::unmap_dma_mapping_checked(gpu, client, space, sparse, va, size)
-        {
+        if let Some(confirmed) = crate::gsp_route::unmap_dma_mapping_checked(
+            gpu, client, device, space, sparse, va, size,
+        ) {
             return confirmed;
         }
         self.is_gpu_confirmed_quiesced(gpu)

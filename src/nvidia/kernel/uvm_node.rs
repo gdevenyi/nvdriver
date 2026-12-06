@@ -800,16 +800,6 @@ unsafe fn flush_tree_tlb_trylock(tree: &SysmemPageTree) -> bool {
     }
 }
 
-fn find_tree_by_client_and_gpu_mut(
-    client: u32,
-    gpu_id: u32,
-) -> Option<&'static mut SysmemPageTree> {
-    let trees = unsafe { &mut *ptr::addr_of_mut!(PAGE_TREES) };
-    trees.iter_mut().find(|t| {
-        t.active && t.has_gpu_id && (t.token >> 32) as u32 == client && t.gpu_id == gpu_id
-    })
-}
-
 /// UVM peer mapping into a GA10x pair's BAR1 window: system-memory-aperture PTEs to the owner's BAR1 bus address,
 /// uncached, without atomics (PCIe), pitch kind; 2 MiB PTEs where the VA, the bus address and the length allow (as
 /// nvdriver's own video-memory path and NVIDIA's UVM for external memory), 4 KiB at the edges. With 4 KiB tables for
@@ -1785,16 +1775,23 @@ impl Backend for KernelUvmBackend {
         gpu_va_space: u64,
         va: u64,
         size: u64,
-    ) -> Result<(), Unavailable> {
-        if let Some(tree) = find_tree(gpu_va_space) {
-            if !tree.hold.takes_new_mappings() || tree.keep_channel_mappings {
-                return Ok(());
-            }
-            for i in 0..size.div_ceil(PAGE_4K) {
-                tree.unmap_page_4k(va + i * PAGE_4K);
-            }
+    ) -> Result<bool, Unavailable> {
+        let Some(tree) = find_tree_mut(gpu_va_space) else {
+            return Ok(true);
+        };
+        if !tree.hold.takes_new_mappings() || tree.keep_channel_mappings {
+            return Ok(false);
         }
-        Ok(())
+        for i in 0..size.div_ceil(PAGE_4K) {
+            tree.unmap_page_4k(va + i * PAGE_4K);
+        }
+        if !unsafe { flush_tree_tlb(tree) } {
+            if tree.hold == TreeHold::Normal {
+                tree.hold = TreeHold::Unstopped;
+            }
+            return Ok(false);
+        }
+        Ok(true)
     }
 
     fn gpu_va_space_keeps_channel_mappings(&self, gpu_va_space: u64) -> bool {
@@ -1803,6 +1800,7 @@ impl Backend for KernelUvmBackend {
 
     fn bind_channel(
         &mut self,
+        gpu_va_space: u64,
         channel: u64,
         resources: &[(u32, u64)],
     ) -> Result<NvStatus, Unavailable> {
@@ -1817,7 +1815,7 @@ impl Backend for KernelUvmBackend {
             Ok(id) => id,
             Err(st) => return Ok(st),
         };
-        if let Some(tree) = find_tree_by_client_and_gpu_mut(client, gpu_id) {
+        if let Some(tree) = find_tree_mut(gpu_va_space) {
             // Map the 3 global GR circular buffers (BUNDLE_CB, PAGEPOOL, ATTRIBUTE_CB)
             // referenced by the saved golden context image once per V2 VA space, before
             // promoting the channel context so OOM leaves channel state untouched and
@@ -1836,8 +1834,8 @@ impl Backend for KernelUvmBackend {
                 tree.globals_mapped = true;
             }
         }
-        let (st, gpu_id) = unsafe { rmapi_node::bind_channel_context(client, handle, resources) };
-        if let Some(tree) = find_tree_by_client_and_gpu_mut(client, gpu_id) {
+        let (st, _gpu_id) = unsafe { rmapi_node::bind_channel_context(client, handle, resources) };
+        if let Some(tree) = find_tree_mut(gpu_va_space) {
             let flushed = unsafe { flush_tree_tlb(tree) };
             if st == status::OK && !flushed {
                 // Stop and evict the newly bound RM channel context BEFORE returning `0x65`
@@ -1861,7 +1859,7 @@ impl Backend for KernelUvmBackend {
             let reenable_st = unsafe { rmapi_node::reenable_channel_if_needed(client, handle) };
             if reenable_st != status::OK {
                 let stop = unsafe { rmapi_node::stop_channel_context(client, handle, true) };
-                if let Some(tree) = find_tree_by_client_and_gpu_mut(client, gpu_id) {
+                if let Some(tree) = find_tree_mut(gpu_va_space) {
                     if stop == ChannelStop::Unconfirmed {
                         tree.keep_channel_mappings = true;
                     }

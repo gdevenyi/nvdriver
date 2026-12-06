@@ -670,14 +670,15 @@ pub trait Engine {
         true
     }
 
-    /// Unmaps `[va, va + size)` for a specific `(gpu, client, space, sparse)` DMA mapping during
-    /// teardown (such as implicit `RM_FREE`). Defaults to [`Self::unmap_default_vram`]; split-RM
-    /// / GSP-RM engines override this to perform checked page-table unmap + FB flush + TLB
-    /// invalidation while the mapping identity is still available.
+    /// Unmaps `[va, va + size)` for a specific `(gpu, client, device, space, sparse)` DMA mapping
+    /// during teardown (such as implicit `RM_FREE`). Defaults to [`Self::unmap_default_vram`];
+    /// split-RM / GSP-RM engines override this to perform checked page-table unmap + FB flush +
+    /// TLB invalidation while the mapping identity is still available.
     fn unmap_dma_mapping(
         &mut self,
         gpu: u32,
         _client: u32,
+        _device: u32,
         _space: u32,
         _sparse: bool,
         va: u64,
@@ -907,6 +908,9 @@ pub struct Group {
     /// True when a prior `schedule` submitted a runlist command whose hardware wait failed or
     /// timed out, so channel bindings remain live until a retry runlist submission succeeds.
     pub schedule_pending: bool,
+    /// True when a prior `group_preempt` (`wait == true`) failed or timed out, so `group_free`
+    /// must confirm hardware preemption (or defer retirement) even if all members are `flag_3b0`.
+    pub pending_preempt: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1435,13 +1439,15 @@ impl<A: RmAlloc> Table<A> {
             legacy_shares: [0; 2],
             in_use: false,
             schedule_pending: false,
+            pending_preempt: false,
         });
         status::OK
     }
 
     /// `kchangrpapiDestruct_IMPL` after its channels are gone: `kchangrpDestroy`.
     /// Defers `engine.method_buffers_free` while any retired channel still holds a pending
-    /// `preempt_group` retry for this hardware TSG ID so its engine tracking stays intact.
+    /// `preempt_group` retry for this hardware TSG ID, or while a failed group preempt control
+    /// on this group still cannot be confirmed, so engine TSG tracking stays intact for teardown.
     pub fn group_free(&mut self, engine: &mut dyn Engine, client: u32, handle: u32) {
         let Some(slot) = self.groups.iter_mut().find(|slot| {
             slot.is_some_and(|group| group.client == client && group.handle == handle)
@@ -1450,7 +1456,17 @@ impl<A: RmAlloc> Table<A> {
         };
         let group = slot.take().expect("slot is live");
         if !self.has_deferred_preempt_group(group.gpu, group.id) {
-            engine.method_buffers_free(group.gpu, group.id);
+            let mut preempt_confirmed = true;
+            if group.pending_preempt {
+                let st = engine.preempt_group(group.gpu, group.id, true, None);
+                engine.bus_flush(group.gpu);
+                if st != status::OK && st != status::NOT_SUPPORTED {
+                    preempt_confirmed = false;
+                }
+            }
+            if preempt_confirmed {
+                engine.method_buffers_free(group.gpu, group.id);
+            }
         }
     }
 
@@ -3469,6 +3485,9 @@ impl<A: RmAlloc> Table<A> {
             let _ = engine.disable(group.gpu, member.id);
         }
         let result = engine.preempt_group(group.gpu, group.id, true, manual.then_some(timeout));
+        if let Some(g) = self.group_mut(client, handle) {
+            g.pending_preempt = result != status::OK && result != status::NOT_SUPPORTED;
+        }
         for member in self.members(client, handle).take(count) {
             if member.enabled {
                 let _ = engine.enable(group.gpu, member.id);
@@ -4256,8 +4275,13 @@ impl<A: RmAlloc> Table<A> {
                     if let Some(channel) = self.channels[index].as_mut() {
                         channel.pending_preempt_group = Some(group_id);
                     }
-                } else if let Some(channel) = self.channels[index].as_mut() {
-                    channel.pending_preempt_group = None;
+                } else {
+                    if let Some(channel) = self.channels[index].as_mut() {
+                        channel.pending_preempt_group = None;
+                    }
+                    if let Some(g) = self.group_mut(client, group_handle) {
+                        g.pending_preempt = false;
+                    }
                 }
             }
             if on_runlist {
@@ -4913,6 +4937,7 @@ mod unit_tests {
                 legacy_shares: [0; 2],
                 in_use: false,
                 schedule_pending: false,
+                pending_preempt: false,
             });
             let c_slot = table.channels.alloc_slot().unwrap();
             table.channels[c_slot] = Some(Channel {
@@ -5186,6 +5211,7 @@ mod unit_tests {
             legacy_shares: [0; 2],
             in_use: false,
             schedule_pending: false,
+            pending_preempt: false,
         });
         let c_slot = table.channels.alloc_slot().unwrap();
         table.channels[c_slot] = Some(Channel {
@@ -5600,6 +5626,7 @@ mod unit_tests {
                 legacy_shares: [0; 2],
                 in_use: true,
                 schedule_pending: false,
+                pending_preempt: false,
             });
             let c_slot = table.channels.alloc_slot().unwrap();
             table.channels[c_slot] = Some(Channel {
@@ -5844,6 +5871,7 @@ mod unit_tests {
             legacy_shares: [0; 2],
             in_use: true,
             schedule_pending: false,
+            pending_preempt: false,
         });
         let c_slot = table.channels.alloc_slot().unwrap();
         table.channels[c_slot] = Some(Channel {
@@ -6213,6 +6241,7 @@ mod unit_tests {
             legacy_shares: [0; 2],
             in_use: true,
             schedule_pending: false,
+            pending_preempt: false,
         });
 
         // Orphaned sysmem and video USERD records retained by memory::Table (handle == 0).
@@ -6526,5 +6555,283 @@ mod unit_tests {
         assert_eq!(eng5.submits, submits_before_resubmit + 1);
         assert_eq!(eng5.emitted_channels, 1);
         assert!(!t5.group(client, group).unwrap().schedule_pending);
+    }
+
+    #[test]
+    fn group_free_retries_or_defers_unconfirmed_user_preempt_for_flag_3b0_group() {
+        extern crate std;
+        use std::{vec, vec::Vec};
+        struct PreemptTrackEngine {
+            inner: ScheduleRetryEngine,
+            preempt_status: NvStatus,
+            preempt_calls: Vec<(u32, u32, bool)>,
+            freed_groups: Vec<(u32, u32)>,
+        }
+        impl Engine for PreemptTrackEngine {
+            fn present(&self, g: u32) -> bool {
+                self.inner.present(g)
+            }
+            fn kernel_ids(&mut self, g: u32) -> KernelIds {
+                self.inner.kernel_ids(g)
+            }
+            fn engine_runlist(&mut self, g: u32, e: u32) -> Option<u32> {
+                self.inner.engine_runlist(g, e)
+            }
+            fn ramfc_policy(&mut self, g: u32) -> RamfcPolicy {
+                self.inner.ramfc_policy(g)
+            }
+            fn timestamp(&mut self, g: u32) -> [u32; 2] {
+                self.inner.timestamp(g)
+            }
+            fn dummy_page(&mut self, g: u32) -> Option<u64> {
+                self.inner.dummy_page(g)
+            }
+            fn method_buffers_alloc(
+                &mut self,
+                g: u32,
+                grp: u32,
+            ) -> Result<[u64; RUNQUEUES], NvStatus> {
+                self.inner.method_buffers_alloc(g, grp)
+            }
+            fn method_buffers_free(&mut self, gpu: u32, group: u32) {
+                self.freed_groups.push((gpu, group));
+                self.inner.method_buffers_free(gpu, group);
+            }
+            fn instance_alloc(&mut self, g: u32, c: u32) -> Result<Instance, NvStatus> {
+                self.inner.instance_alloc(g, c)
+            }
+            fn instance_free(&mut self, g: u32, c: u32, inst: Instance) {
+                self.inner.instance_free(g, c, inst);
+            }
+            fn instance_begin(&mut self, g: u32, inst: Instance, p: Phase) -> NvStatus {
+                self.inner.instance_begin(g, inst, p)
+            }
+            fn instance_end(&mut self, g: u32, inst: Instance, p: Phase) {
+                self.inner.instance_end(g, inst, p);
+            }
+            fn instance_zero(&mut self, g: u32, inst: Instance, o: u32, l: u32) -> NvStatus {
+                self.inner.instance_zero(g, inst, o, l)
+            }
+            fn instance_write(&mut self, g: u32, inst: Instance, pairs: &[(u32, u32)]) -> NvStatus {
+                self.inner.instance_write(g, inst, pairs)
+            }
+            fn instance_write64(
+                &mut self,
+                g: u32,
+                inst: Instance,
+                offset: u32,
+                value: u64,
+            ) -> NvStatus {
+                self.inner.instance_write64(g, inst, offset, value)
+            }
+            fn instance_modify(
+                &mut self,
+                g: u32,
+                inst: Instance,
+                o: u32,
+                m: u32,
+                v: u32,
+            ) -> NvStatus {
+                self.inner.instance_modify(g, inst, o, m, v)
+            }
+            fn instance_flush(&mut self, g: u32, inst: Instance) {
+                self.inner.instance_flush(g, inst);
+            }
+            fn userd_clear(&mut self, g: u32, a: u64, b: u32) -> NvStatus {
+                self.inner.userd_clear(g, a, b)
+            }
+            fn bind(&mut self, g: u32, c: u32, w: u32) -> NvStatus {
+                self.inner.bind(g, c, w)
+            }
+            fn enable(&mut self, g: u32, c: u32) -> NvStatus {
+                self.inner.enable(g, c)
+            }
+            fn disable(&mut self, g: u32, c: u32) -> NvStatus {
+                self.inner.disable(g, c)
+            }
+            fn channel_idle(&mut self, g: u32, c: u32) {
+                self.inner.channel_idle(g, c);
+            }
+            fn unbind(&mut self, g: u32, c: u32) -> NvStatus {
+                self.inner.unbind(g, c)
+            }
+            fn channel_status(&mut self, g: u32, c: u32) -> u32 {
+                self.inner.channel_status(g, c)
+            }
+            fn bus_flush(&mut self, g: u32) {
+                self.inner.bus_flush(g);
+            }
+            fn runlist_flush(&mut self, g: u32) {
+                self.inner.runlist_flush(g);
+            }
+            fn runlist_wait(&mut self, g: u32, rl: u32) -> NvStatus {
+                self.inner.runlist_wait(g, rl)
+            }
+            fn runlist_begin(&mut self, g: u32, rl: u32) -> NvStatus {
+                self.inner.runlist_begin(g, rl)
+            }
+            fn runlist_group(&mut self, g: u32, h: [u32; 4]) -> NvStatus {
+                self.inner.runlist_group(g, h)
+            }
+            fn runlist_channel(&mut self, g: u32, e: [u32; 4]) -> NvStatus {
+                self.inner.runlist_channel(g, e)
+            }
+            fn runlist_submit(&mut self, g: u32, rl: u32) -> NvStatus {
+                self.inner.runlist_submit(g, rl)
+            }
+            fn timeslice_fields(&mut self, g: u32, us: u64) -> Result<(u8, u8), NvStatus> {
+                self.inner.timeslice_fields(g, us)
+            }
+            fn set_timeslice(&mut self, g: u32, rl: Option<u32>, grp: u32, us: u64) -> NvStatus {
+                self.inner.set_timeslice(g, rl, grp, us)
+            }
+            fn preempt_group(
+                &mut self,
+                gpu: u32,
+                group: u32,
+                wait: bool,
+                _: Option<u32>,
+            ) -> NvStatus {
+                self.preempt_calls.push((gpu, group, wait));
+                self.preempt_status
+            }
+            fn gr_object_alloc(&mut self, g: u32, o: &GrObject) -> NvStatus {
+                self.inner.gr_object_alloc(g, o)
+            }
+            fn gr_object_free(&mut self, g: u32, o: &GrObject) {
+                self.inner.gr_object_free(g, o);
+            }
+            fn gr_context_buffers(
+                &mut self,
+                g: u32,
+                grp: u32,
+                b: &mut [ContextBuffer; CONTEXT_BUFFERS],
+            ) -> Result<usize, NvStatus> {
+                self.inner.gr_context_buffers(g, grp, b)
+            }
+        }
+
+        let seed_flag_3b0_group =
+            |table: &mut Table, client: u32, group_h: u32, ch_h: u32, gid: u32| {
+                let g_slot = table.groups.alloc_slot().unwrap();
+                table.groups[g_slot] = Some(Group {
+                    client,
+                    handle: group_h,
+                    gpu: 0,
+                    space: None,
+                    error_notifier: 0,
+                    engine_param: 0,
+                    id: gid,
+                    unique_id: gid,
+                    runlist: 0,
+                    runlist_assigned: true,
+                    timeslice_us: DEFAULT_TIMESLICE_US,
+                    interleave_level: 1,
+                    legacy: false,
+                    subcontexts: 0,
+                    method_buffers: [0x2000, 0x3000],
+                    context: 0,
+                    graphics_context: 0,
+                    legacy_shares: [0; 2],
+                    in_use: true,
+                    schedule_pending: false,
+                    pending_preempt: false,
+                });
+                let c_slot = table.channels.alloc_slot().unwrap();
+                table.channels[c_slot] = Some(Channel {
+                    client,
+                    handle: ch_h,
+                    gpu: 0,
+                    id: 0,
+                    cid: 0,
+                    runlist: 0,
+                    runlist_set: true,
+                    runqueue: 0,
+                    veid: 0,
+                    group: group_h,
+                    share: 0,
+                    space: 0,
+                    notifier: None,
+                    token_notif_index: 1,
+                    userd_memory: 0,
+                    internal_userd: true,
+                    pascal_bar1_userd: false,
+                    userd_base: 0,
+                    userd: 0,
+                    userd_aperture: Aperture::Video,
+                    userd_pages: 0,
+                    instance: Instance {
+                        address: 0x4000,
+                        aperture: Aperture::Video,
+                    },
+                    gpfifo: 0,
+                    entries: 0,
+                    physical: 0,
+                    context_bound: false,
+                    disables: 0,
+                    bound: true,
+                    enabled: true,
+                    on_runlist: false,
+                    enable_staged: false,
+                    reenable_on_bind: false,
+                    flag_3b0: true,
+                    rm_group: 0,
+                    retire_pending: false,
+                    pending_preempt_group: None,
+                });
+            };
+
+        // Case 1: Timed-out user preempt on a group whose only channel has `flag_3b0` (so
+        // `stop_channel` skips preempt). If retry during `group_free` STILL times out,
+        // `method_buffers_free` MUST NOT retire the TSG engine entry.
+        let mut table = Table::new();
+        let client = 0xc1d0_0099u32;
+        let group_h = 0xa06c_0099u32;
+        let ch_h = 0xc36f_0099u32;
+        seed_flag_3b0_group(&mut table, client, group_h, ch_h, 7);
+        let mut eng = PreemptTrackEngine {
+            inner: ScheduleRetryEngine::new(None),
+            preempt_status: NvStatus(0x65),
+            preempt_calls: Vec::new(),
+            freed_groups: Vec::new(),
+        };
+        let params = [1u8, 0, 0, 0, 0, 0, 0, 0]; // wait=1, manual=0
+        assert_eq!(
+            table.preempt(&mut eng, client, group_h, &params),
+            NvStatus(0x65)
+        );
+        assert!(table.group(client, group_h).unwrap().pending_preempt);
+        table.channel_free(&mut eng, client, ch_h);
+        eng.preempt_calls.clear();
+        table.group_free(&mut eng, client, group_h);
+        assert_eq!(
+            eng.preempt_calls,
+            vec![(0, 7, true)],
+            "group_free must retry pending hardware preempt for group with flag_3b0 members"
+        );
+        assert!(
+            eng.freed_groups.is_empty(),
+            "group_free must NOT retire engine TSG entry while preempt retry remains unconfirmed"
+        );
+
+        // Case 2: When the retry in `group_free` succeeds, `method_buffers_free` retires cleanly.
+        let mut table2 = Table::new();
+        seed_flag_3b0_group(&mut table2, client, group_h, ch_h, 8);
+        let mut eng2 = PreemptTrackEngine {
+            inner: ScheduleRetryEngine::new(None),
+            preempt_status: NvStatus(0x65),
+            preempt_calls: Vec::new(),
+            freed_groups: Vec::new(),
+        };
+        assert_eq!(
+            table2.preempt(&mut eng2, client, group_h, &params),
+            NvStatus(0x65)
+        );
+        table2.channel_free(&mut eng2, client, ch_h);
+        eng2.preempt_status = status::OK;
+        eng2.preempt_calls.clear();
+        table2.group_free(&mut eng2, client, group_h);
+        assert_eq!(eng2.preempt_calls, vec![(0, 8, true)]);
+        assert_eq!(eng2.freed_groups, vec![(0, 8)]);
     }
 }

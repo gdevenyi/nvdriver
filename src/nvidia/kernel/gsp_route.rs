@@ -2736,12 +2736,13 @@ fn map_dma_ga10x_no_flush(
     if (flags & 0x0008_0008) == 0x0008_0008 {
         return Err(ST_INVALID_ARGUMENT);
     }
-    let (explicit_vas, dma_pte_kind, dma_sparse) =
+    let (explicit_vas, dma_pte_kind, dma_sparse, dma_range) =
         match node.classes.memory.find(client, h_dma).map(|m| m.backing) {
             Some(nv_rs_core::rmapi::memory::Backing::Virtual {
                 space,
                 pte_kind,
                 sparse,
+                range,
                 ..
             }) => (
                 if space != 0 && objs::vas_root(g, client, space).is_some() {
@@ -2751,8 +2752,9 @@ fn map_dma_ga10x_no_flush(
                 },
                 pte_kind,
                 sparse,
+                range,
             ),
-            _ => (None, 0, false),
+            _ => (None, 0, false, None),
         };
     let space = match explicit_vas {
         Some(s) => s,
@@ -2776,17 +2778,14 @@ fn map_dma_ga10x_no_flush(
     let Some(root) = objs::vas_root(g, client, space) else {
         return Ok(None);
     };
-    let avail = mem.size - mem_offset;
-    let raw_len = if req_len != 0 {
-        req_len.min(avail)
-    } else {
-        avail
-    };
-    let map_len = page_off
-        .saturating_add(raw_len)
-        .div_ceil(0x1000)
-        .saturating_mul(0x1000)
-        .min(mem.size - aligned_off);
+    let map_len = nv_rs_core::rmapi::memory::validate_dma_map_aligned_len(
+        mem.size,
+        mem_offset,
+        req_len,
+        dma_range,
+        Some(va | page_off),
+    )
+    .map_err(|st| st.0)?;
     let Some(va_end_excl) = va.checked_add(map_len) else {
         return Err(ST_INVALID_ARGUMENT);
     };
@@ -3126,13 +3125,15 @@ fn pre_unmap_memory_dma(node: &Node, owner: u64, top: &[u8]) -> Option<u32> {
 
 /// Performs checked split-RM / GSP-RM page-table unmap + FB flush + TLB invalidation for
 /// `[va, va + size)` during implicit teardown (`RM_FREE` / client close) while `(client, space)`
-/// is still alive. Returns `None` when `gpu` has no active GA10x+ GSP-RM session, `Some(true)`
-/// when unmap + FB flush + TLB invalidation all confirmed cleanly, or `Some(false)` so RM
-/// quarantines the VA span and backing until GPU quiescence.
+/// or the originating `device`'s default VAS is still alive. Returns `None` when `gpu` has no
+/// active GA10x+ GSP-RM session, `Some(true)` when unmap + FB flush + TLB invalidation all
+/// confirmed cleanly, or `Some(false)` so RM quarantines the VA span and backing until GPU
+/// quiescence.
 #[inline(never)]
 pub(crate) fn unmap_dma_mapping_checked(
     gpu: u32,
     client: u32,
+    device: u32,
     space: u32,
     sparse: bool,
     va: u64,
@@ -3154,42 +3155,43 @@ pub(crate) fn unmap_dma_mapping_checked(
         // Rejected by `map_dma_ga10x_no_flush`; no GA10x PTEs were installed here.
         return Some(true);
     }
-    let mut roots = [0u64; 8];
-    let root_count = if space != 0 {
-        if let Some(root) = objs::vas_root(g, client, space) {
-            roots[0] = root;
-            1
+    // Match `map_dma_ga10x_no_flush` and `unmap_dma_ga10x_no_flush`: prefer an explicit VAS
+    // root for `space`, and fall back ONLY to the originating `device`'s default VAS root
+    // rather than sweeping other devices' default VAS roots owned by `client`.
+    let eff_space = if space != 0 && objs::vas_root(g, client, space).is_some() {
+        space
+    } else if device != 0 {
+        if let Some(dev) = find(client, device) {
+            if dev.class == 0x2080 {
+                dev.parent
+            } else {
+                device
+            }
         } else {
-            0
+            device
         }
     } else {
-        objs::default_vas_roots_for_client(g, client, &mut roots)
+        0
     };
-    if root_count == 0 {
+    let Some(root) = objs::vas_root(g, client, eff_space) else {
         // No live kernel-managed VAS root found on an active GSP GPU: fail closed so RM
         // retains quarantine rather than assuming cleanup succeeded.
         return Some(false);
-    }
+    };
     const MAX_UNMAP_CHUNK: u64 = 0x10_0000;
-    let mut all_confirmed = true;
-    for &root in &roots[..root_count] {
-        let mut done = 0u64;
-        let mut unmap_ok = true;
-        while done < total_pages {
-            let chunk = (total_pages - done).min(MAX_UNMAP_CHUNK);
-            let cur_va = va_aligned + (done << 12);
-            if g.mem.unmap4k_range_opt(root, cur_va, chunk, sparse).is_err() {
-                unmap_ok = false;
-                break;
-            }
-            done += chunk;
+    let mut done = 0u64;
+    let mut unmap_ok = true;
+    while done < total_pages {
+        let chunk = (total_pages - done).min(MAX_UNMAP_CHUNK);
+        let cur_va = va_aligned + (done << 12);
+        if g.mem.unmap4k_range_opt(root, cur_va, chunk, sparse).is_err() {
+            unmap_ok = false;
+            break;
         }
-        let flush_ok = g.mem.fb_flush().is_ok() && g.mem.tlb_invalidate(root).is_ok();
-        if !unmap_ok || !flush_ok {
-            all_confirmed = false;
-        }
+        done += chunk;
     }
-    Some(all_confirmed)
+    let flush_ok = g.mem.fb_flush().is_ok() && g.mem.tlb_invalidate(root).is_ok();
+    Some(unmap_ok && flush_ok)
 }
 
 /// Records a host-side `NV_MEMORY_MAPPER` (`0x00fe`) instance allocated under a GA10x subdevice

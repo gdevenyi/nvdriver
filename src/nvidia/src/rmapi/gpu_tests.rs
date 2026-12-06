@@ -4928,7 +4928,8 @@ struct RecordVramMap {
     calls: Vec<(u64, u64, u64)>,
     vram_kinds: Vec<(u64, u64, u64, u8)>,
     unmaps: Vec<(u32, u64, u64)>,
-    dma_unmaps: Vec<(u32, u32, u32, bool, u64, u64)>,
+    dma_unmaps: Vec<(u32, u32, u32, u32, bool, u64, u64)>,
+    event_log: Option<std::rc::Rc<core::cell::RefCell<Vec<String>>>>,
     outcome: crate::rmapi::channel::DmaMapOutcome,
     unmap_ok: bool,
 }
@@ -4940,6 +4941,7 @@ impl RecordVramMap {
             vram_kinds: Vec::new(),
             unmaps: Vec::new(),
             dma_unmaps: Vec::new(),
+            event_log: None,
             outcome: crate::rmapi::channel::DmaMapOutcome::Ok,
             unmap_ok: true,
         }
@@ -5130,13 +5132,21 @@ impl crate::rmapi::channel::Engine for RecordVramMap {
         &mut self,
         gpu: u32,
         client: u32,
+        device: u32,
         space: u32,
         sparse: bool,
         va: u64,
         size: u64,
     ) -> bool {
-        self.dma_unmaps.push((gpu, client, space, sparse, va, size));
-        self.unmap_default_vram(gpu, va, size)
+        self.dma_unmaps
+            .push((gpu, client, device, space, sparse, va, size));
+        let ok = self.unmap_default_vram(gpu, va, size);
+        if let Some(log) = &self.event_log {
+            log.borrow_mut().push(std::format!(
+                "unmap_dma_mapping:{ok}:{gpu:x}:{client:x}:{device:x}:{space:x}:{sparse}:{va:x}:{size:x}"
+            ));
+        }
+        ok
     }
 }
 
@@ -11962,10 +11972,13 @@ fn modeset_bar1_window_policy_distinguishes_dedicated_userd_from_gv100() {
 #[test]
 fn rm_free_routes_dma_teardown_through_unmap_dma_mapping_and_quarantines_unconfirmed() {
     use super::memory;
+    use core::cell::RefCell;
+    use std::rc::Rc;
 
     struct TrackOs {
         next_token: u64,
         freed: Vec<u64>,
+        event_log: Rc<RefCell<Vec<String>>>,
     }
     impl memory::OsMemory for TrackOs {
         fn alloc_pages(
@@ -11983,6 +11996,9 @@ fn rm_free_routes_dma_teardown_through_unmap_dma_mapping_and_quarantines_unconfi
         }
         fn free_pages(&mut self, _: u32, pages: u64, _: u64, _: bool, _: u32) {
             self.freed.push(pages);
+            self.event_log
+                .borrow_mut()
+                .push(std::format!("free_pages:{pages:x}"));
         }
         fn kernel_map(&mut self, _: u32, _: u64, _: u64) -> Result<(), nv_rs_abi::NvStatus> {
             Err(status::NOT_SUPPORTED)
@@ -12053,15 +12069,23 @@ fn rm_free_routes_dma_teardown_through_unmap_dma_mapping_and_quarantines_unconfi
         pinned: false,
     };
     let cl = root(&mut node, &caller);
+    let event_log = Rc::new(RefCell::new(Vec::<String>::new()));
     let mut os = TrackOs {
         next_token: 0xbb00_0001,
         freed: Vec::new(),
+        event_log: Rc::clone(&event_log),
     };
     let mut eng = RecordVramMap::new();
+    eng.event_log = Some(Rc::clone(&event_log));
     let mut writes = UserWrites::default();
 
     let dev = 0x7600_0001u32;
+    let dev2 = 0x7600_0003u32;
     let virt_h = 0x7600_0002u32;
+    let virt_dev2 = 0x7600_0004u32;
+    let vas_h = 0x7600_0005u32;
+    let virt_sparse_h = 0x7600_0006u32;
+    let virt_small_h = 0x7600_0007u32;
     let mut dev_p = std::vec![0u8; 56];
     dev_p[4..8].copy_from_slice(&cl.to_le_bytes());
     let mut alloc_req = [0u8; 48];
@@ -12081,6 +12105,46 @@ fn rm_free_routes_dma_teardown_through_unmap_dma_mapping_and_quarantines_unconfi
         },
         &mut alloc_req,
         &mut dev_p,
+        &mut [],
+        &mut writes,
+    );
+    assert_eq!(word(&alloc_req, 40), status::OK.0);
+
+    // Second device under the same client to verify device-scoped default-VAS teardown identity.
+    alloc_req[8..12].copy_from_slice(&dev2.to_le_bytes());
+    let _ = node.execute_full(
+        &mut os,
+        &mut eng,
+        &Call {
+            caller,
+            escape: escape::RM_ALLOC,
+            control_node: true,
+        },
+        &mut alloc_req,
+        &mut dev_p,
+        &mut [],
+        &mut writes,
+    );
+    assert_eq!(word(&alloc_req, 40), status::OK.0);
+
+    // Explicit non-default 0x90f1 VA space under `dev` for non-zero space + sparse teardown coverage.
+    let mut vas_p = std::vec![0u8; super::vaspace::PARAMS_BYTES];
+    vas_p[8..16].copy_from_slice(&0x2000_0000u64.to_le_bytes());
+    vas_p[16..24].copy_from_slice(&0x1000_0000u64.to_le_bytes());
+    alloc_req[4..8].copy_from_slice(&dev.to_le_bytes());
+    alloc_req[8..12].copy_from_slice(&vas_h.to_le_bytes());
+    alloc_req[12..16].copy_from_slice(&super::vaspace::CLASS_VASPACE.to_le_bytes());
+    alloc_req[24..28].copy_from_slice(&(vas_p.len() as u32).to_le_bytes());
+    let _ = node.execute_full(
+        &mut os,
+        &mut eng,
+        &Call {
+            caller,
+            escape: escape::RM_ALLOC,
+            control_node: true,
+        },
+        &mut alloc_req,
+        &mut vas_p,
         &mut [],
         &mut writes,
     );
@@ -12109,9 +12173,105 @@ fn rm_free_routes_dma_teardown_through_unmap_dma_mapping_and_quarantines_unconfi
     );
     assert_eq!(word(&alloc_req, 40), status::OK.0);
 
+    // Virtual allocation under `dev2` (space == 0).
+    let mut virt_dev2_p = std::vec![0u8; memory::PARAMS];
+    virt_dev2_p[0..4].copy_from_slice(&1u32.to_le_bytes());
+    virt_dev2_p[8..12].copy_from_slice(&0x0008_0400u32.to_le_bytes());
+    virt_dev2_p[64..72].copy_from_slice(&0x10_0000u64.to_le_bytes());
+    alloc_req[4..8].copy_from_slice(&dev2.to_le_bytes());
+    alloc_req[8..12].copy_from_slice(&virt_dev2.to_le_bytes());
+    alloc_req[12..16].copy_from_slice(&memory::CLASS_VIRTUAL.to_le_bytes());
+    alloc_req[24..28].copy_from_slice(&(virt_dev2_p.len() as u32).to_le_bytes());
+    let _ = node.execute_full(
+        &mut os,
+        &mut eng,
+        &Call {
+            caller,
+            escape: escape::RM_ALLOC,
+            control_node: true,
+        },
+        &mut alloc_req,
+        &mut virt_dev2_p,
+        &mut [],
+        &mut writes,
+    );
+    assert_eq!(word(&alloc_req, 40), status::OK.0);
+
+    // Sparse virtual allocation in explicit `vas_h` (nonzero `space`, `sparse == true`).
+    let mut virt_sparse_p = std::vec![0u8; memory::PARAMS];
+    virt_sparse_p[0..4].copy_from_slice(&1u32.to_le_bytes());
+    virt_sparse_p[8..12].copy_from_slice(&(0x0008_0400u32 | memory::FLAG_SPARSE).to_le_bytes());
+    virt_sparse_p[64..72].copy_from_slice(&0x10_0000u64.to_le_bytes());
+    virt_sparse_p[108..112].copy_from_slice(&vas_h.to_le_bytes());
+    alloc_req[4..8].copy_from_slice(&dev.to_le_bytes());
+    alloc_req[8..12].copy_from_slice(&virt_sparse_h.to_le_bytes());
+    alloc_req[12..16].copy_from_slice(&memory::CLASS_VIRTUAL.to_le_bytes());
+    alloc_req[24..28].copy_from_slice(&(virt_sparse_p.len() as u32).to_le_bytes());
+    let _ = node.execute_full(
+        &mut os,
+        &mut eng,
+        &Call {
+            caller,
+            escape: escape::RM_ALLOC,
+            control_node: true,
+        },
+        &mut alloc_req,
+        &mut virt_sparse_p,
+        &mut [],
+        &mut writes,
+    );
+    assert_eq!(word(&alloc_req, 40), status::OK.0);
+
+    // 2-page virtual allocation (explicit 4 KiB page size) used to test a VA-limited
+    // zero-length mapping (only 1 page remaining at `base + 0x1000`).
+    let mut virt_small_p = std::vec![0u8; memory::PARAMS];
+    virt_small_p[0..4].copy_from_slice(&1u32.to_le_bytes());
+    virt_small_p[8..12].copy_from_slice(&0x0008_0400u32.to_le_bytes());
+    virt_small_p[24..28].copy_from_slice(&(1u32 << 23).to_le_bytes());
+    virt_small_p[64..72].copy_from_slice(&0x2000u64.to_le_bytes());
+    alloc_req[4..8].copy_from_slice(&dev.to_le_bytes());
+    alloc_req[8..12].copy_from_slice(&virt_small_h.to_le_bytes());
+    alloc_req[12..16].copy_from_slice(&memory::CLASS_VIRTUAL.to_le_bytes());
+    alloc_req[24..28].copy_from_slice(&(virt_small_p.len() as u32).to_le_bytes());
+    let _ = node.execute_full(
+        &mut os,
+        &mut eng,
+        &Call {
+            caller,
+            escape: escape::RM_ALLOC,
+            control_node: true,
+        },
+        &mut alloc_req,
+        &mut virt_small_p,
+        &mut [],
+        &mut writes,
+    );
+    assert_eq!(word(&alloc_req, 40), status::OK.0);
+
     let vbase = match node.classes.memory.find(cl, virt_h).unwrap().backing {
         memory::Backing::Virtual { range: Some(r), .. } => r.base,
         other => panic!("expected Virtual range for virt_h, got {other:?}"),
+    };
+    let vbase_dev2 = match node.classes.memory.find(cl, virt_dev2).unwrap().backing {
+        memory::Backing::Virtual { range: Some(r), .. } => r.base,
+        other => panic!("expected Virtual range for virt_dev2, got {other:?}"),
+    };
+    let vbase_sparse = match node.classes.memory.find(cl, virt_sparse_h).unwrap().backing {
+        memory::Backing::Virtual {
+            range: Some(r),
+            space,
+            sparse,
+            ..
+        } => {
+            assert_eq!(space, vas_h);
+            assert!(sparse);
+            r.base
+        }
+        other => panic!("expected sparse Virtual range for virt_sparse_h, got {other:?}"),
+    };
+    let small_range = match node.classes.memory.find(cl, virt_small_h).unwrap().backing {
+        memory::Backing::Virtual { range: Some(r), .. } => r,
+        other => panic!("expected Virtual range for virt_small_h, got {other:?}"),
     };
 
     let alloc_sys = |node: &mut ControlNode<8, 64>,
@@ -12150,18 +12310,21 @@ fn rm_free_routes_dma_teardown_through_unmap_dma_mapping_and_quarantines_unconfi
         }
     };
 
-    let map_fixed = |node: &mut ControlNode<8, 64>,
-                     os: &mut TrackOs,
-                     eng: &mut RecordVramMap,
-                     writes: &mut UserWrites,
-                     h: u32,
-                     va: u64| {
+    let map_fixed_in = |node: &mut ControlNode<8, 64>,
+                        os: &mut TrackOs,
+                        eng: &mut RecordVramMap,
+                        writes: &mut UserWrites,
+                        h_dev: u32,
+                        h_virt: u32,
+                        h: u32,
+                        req_len: u64,
+                        va: u64| {
         let mut req = [0u8; 64];
         req[0x00..0x04].copy_from_slice(&cl.to_le_bytes());
-        req[0x04..0x08].copy_from_slice(&dev.to_le_bytes());
-        req[0x08..0x0c].copy_from_slice(&virt_h.to_le_bytes());
+        req[0x04..0x08].copy_from_slice(&h_dev.to_le_bytes());
+        req[0x08..0x0c].copy_from_slice(&h_virt.to_le_bytes());
         req[0x0c..0x10].copy_from_slice(&h.to_le_bytes());
-        req[0x18..0x20].copy_from_slice(&0x2000u64.to_le_bytes());
+        req[0x18..0x20].copy_from_slice(&req_len.to_le_bytes());
         req[0x20..0x24].copy_from_slice(&0x0000_8000u32.to_le_bytes());
         req[0x30..0x38].copy_from_slice(&va.to_le_bytes());
         let rc = node.execute_full(
@@ -12206,21 +12369,36 @@ fn rm_free_routes_dma_teardown_through_unmap_dma_mapping_and_quarantines_unconfi
         assert_eq!(word(&req, 12), status::OK.0);
     };
 
-    // 1. Confirmed split-RM unmap during RM_FREE releases backing immediately without quarantine.
+    // 1. Confirmed split-RM unmap during RM_FREE must confirm unmap BEFORE releasing OS backing.
     let sys1 = 0x7600_0010u32;
     let tok1 = alloc_sys(&mut node, &mut os, &mut eng, &mut writes, sys1);
-    map_fixed(&mut node, &mut os, &mut eng, &mut writes, sys1, vbase);
+    map_fixed_in(
+        &mut node,
+        &mut os,
+        &mut eng,
+        &mut writes,
+        dev,
+        virt_h,
+        sys1,
+        0x2000,
+        vbase,
+    );
     eng.unmap_ok = true;
     eng.dma_unmaps.clear();
+    event_log.borrow_mut().clear();
     exec_free(&mut node, &mut os, &mut eng, &mut writes, sys1);
     assert_eq!(
         eng.dma_unmaps.as_slice(),
-        &[(hw_gpu, cl, 0, false, vbase, 0x2000)],
-        "RM_FREE must route DMA teardown through Engine::unmap_dma_mapping with mapping identity"
+        &[(hw_gpu, cl, dev, 0, false, vbase, 0x2000)],
+        "RM_FREE must route DMA teardown through Engine::unmap_dma_mapping with device + mapping identity"
     );
-    assert!(
-        os.freed.contains(&tok1),
-        "confirmed RM_FREE split-RM unmap must release OS backing immediately"
+    assert_eq!(
+        event_log.borrow().as_slice(),
+        &[
+            std::format!("unmap_dma_mapping:true:{hw_gpu:x}:{cl:x}:{dev:x}:0:false:{vbase:x}:2000"),
+            std::format!("free_pages:{tok1:x}"),
+        ],
+        "engine unmap confirmation must precede OS free_pages release"
     );
     assert!(!node
         .classes
@@ -12231,13 +12409,31 @@ fn rm_free_routes_dma_teardown_through_unmap_dma_mapping_and_quarantines_unconfi
     let sys2 = 0x7600_0011u32;
     let tok2 = alloc_sys(&mut node, &mut os, &mut eng, &mut writes, sys2);
     let va2 = vbase + 0x4000;
-    map_fixed(&mut node, &mut os, &mut eng, &mut writes, sys2, va2);
+    map_fixed_in(
+        &mut node,
+        &mut os,
+        &mut eng,
+        &mut writes,
+        dev,
+        virt_h,
+        sys2,
+        0x2000,
+        va2,
+    );
     eng.unmap_ok = false;
     eng.dma_unmaps.clear();
+    event_log.borrow_mut().clear();
     exec_free(&mut node, &mut os, &mut eng, &mut writes, sys2);
     assert_eq!(
         eng.dma_unmaps.as_slice(),
-        &[(hw_gpu, cl, 0, false, va2, 0x2000)],
+        &[(hw_gpu, cl, dev, 0, false, va2, 0x2000)],
+    );
+    assert_eq!(
+        event_log.borrow().as_slice(),
+        &[std::format!(
+            "unmap_dma_mapping:false:{hw_gpu:x}:{cl:x}:{dev:x}:0:false:{va2:x}:2000"
+        )],
+        "unconfirmed RM_FREE split-RM unmap must NOT call free_pages before quiescence"
     );
     assert!(
         !os.freed.contains(&tok2),
@@ -12254,6 +12450,92 @@ fn rm_free_routes_dma_teardown_through_unmap_dma_mapping_and_quarantines_unconfi
         os.freed.contains(&tok2),
         "GPU quiescence must release quarantined split-RM backing"
     );
+
+    // 3. Non-default DMA mapping identity (nonzero `space == vas_h`, `sparse == true`) and
+    //    originating device handle (`dev2` with `space == 0`) must be forwarded verbatim.
+    let sys3 = 0x7600_0012u32;
+    let tok3 = alloc_sys(&mut node, &mut os, &mut eng, &mut writes, sys3);
+    map_fixed_in(
+        &mut node,
+        &mut os,
+        &mut eng,
+        &mut writes,
+        dev,
+        virt_sparse_h,
+        sys3,
+        0x2000,
+        vbase_sparse,
+    );
+    eng.unmap_ok = true;
+    eng.dma_unmaps.clear();
+    event_log.borrow_mut().clear();
+    exec_free(&mut node, &mut os, &mut eng, &mut writes, sys3);
+    assert_eq!(
+        eng.dma_unmaps.as_slice(),
+        &[(hw_gpu, cl, dev, vas_h, true, vbase_sparse, 0x2000)],
+        "RM_FREE must forward nonzero space handle and sparse=true rather than defaults"
+    );
+    assert_eq!(
+        event_log.borrow().as_slice(),
+        &[
+            std::format!(
+                "unmap_dma_mapping:true:{hw_gpu:x}:{cl:x}:{dev:x}:{vas_h:x}:true:{vbase_sparse:x}:2000"
+            ),
+            std::format!("free_pages:{tok3:x}"),
+        ]
+    );
+
+    let sys4 = 0x7600_0013u32;
+    let _tok4 = alloc_sys(&mut node, &mut os, &mut eng, &mut writes, sys4);
+    map_fixed_in(
+        &mut node,
+        &mut os,
+        &mut eng,
+        &mut writes,
+        dev2,
+        virt_dev2,
+        sys4,
+        0x2000,
+        vbase_dev2,
+    );
+    eng.dma_unmaps.clear();
+    exec_free(&mut node, &mut os, &mut eng, &mut writes, sys4);
+    assert_eq!(
+        eng.dma_unmaps.as_slice(),
+        &[(hw_gpu, cl, dev2, 0, false, vbase_dev2, 0x2000)],
+        "space == 0 teardown must forward only the originating device handle (dev2)"
+    );
+
+    // 4. VA-limited zero-length request: 2-page backing mapped at the second page of a 2-page
+    //    virtual range (`small_range`, 1 page remaining) must compute, install, record, and
+    //    unmap the exact same 1-page (`0x1000`) span in both RM core and split-RM.
+    let sys5 = 0x7600_0014u32;
+    let tok5 = alloc_sys(&mut node, &mut os, &mut eng, &mut writes, sys5);
+    let va_tail = small_range.base + 0x1000;
+    let split_rm_installed_span =
+        memory::validate_dma_map_aligned_len(0x2000, 0, 0, Some(small_range), Some(va_tail))
+            .expect("VA-limited zero-length request must validate cleanly");
+    assert_eq!(split_rm_installed_span, 0x1000);
+    map_fixed_in(
+        &mut node,
+        &mut os,
+        &mut eng,
+        &mut writes,
+        dev,
+        virt_small_h,
+        sys5,
+        0,
+        va_tail,
+    );
+    eng.dma_unmaps.clear();
+    event_log.borrow_mut().clear();
+    exec_free(&mut node, &mut os, &mut eng, &mut writes, sys5);
+    assert_eq!(
+        eng.dma_unmaps.as_slice(),
+        &[(hw_gpu, cl, dev, 0, false, va_tail, split_rm_installed_span)],
+        "split-RM installed span and RM_FREE teardown cleared span must match for VA-limited zero-length requests"
+    );
+    assert!(os.freed.contains(&tok5));
 }
 
 #[test]

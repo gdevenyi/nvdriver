@@ -1425,8 +1425,13 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         top: &mut [u8],
     ) -> NvStatus {
         let client = word(top, 0);
+        let raw_dev = word(top, 4);
         let dma = word(top, 8);
         let handle = word(top, 12);
+        let h_device = match self.classes.find(client, raw_dev) {
+            Some(p) if p.kind == Kind::Subdevice => p.parent,
+            _ => raw_dev,
+        };
         if self.server.client_owner(client) != Some(caller.owner) {
             return status::INVALID_CLIENT;
         }
@@ -1510,35 +1515,17 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         let fixed_reply_va = fixed_va.map(|va| (va & !0xfff) | page_off);
         if let Some(mem) = mem_info {
             let (gpu, size, backing) = (mem.gpu, mem.size, mem.backing);
-            if eff_offset > size {
-                return status::INVALID_ARGUMENT;
-            }
-            let avail = size - eff_offset;
-            let map_len = if let Some(range) = dma_range {
-                let va = fixed_reply_va.unwrap_or(0);
-                if va < range.base || va > range.last {
-                    return status::INVALID_ARGUMENT;
-                }
-                let range_avail = range.last.saturating_sub(va).saturating_add(1);
-                if req_len != 0 {
-                    let requested = req_len.min(avail);
-                    if requested > range_avail {
-                        return status::INVALID_ARGUMENT;
-                    }
-                    requested
-                } else {
-                    avail.min(range_avail)
-                }
-            } else if req_len != 0 {
-                req_len.min(avail)
-            } else {
-                avail
+            let aligned_len = match memory::validate_dma_map_aligned_len(
+                size,
+                eff_offset,
+                req_len,
+                dma_range,
+                fixed_reply_va,
+            ) {
+                Ok(len) => len,
+                Err(st) => return st,
             };
-            let aligned_len = page_off
-                .saturating_add(map_len)
-                .div_ceil(0x1000)
-                .saturating_mul(0x1000)
-                .min(size.saturating_sub(aligned_off));
+            let va_span = aligned_len.max(0x1000);
             let is_turing_plus = self
                 .gpus
                 .facts(gpu)
@@ -1587,12 +1574,10 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             let (aligned_va, reply_va, dma_slot, prev_dma) = if let Some(va) = fixed_reply_va {
                 let aligned_va = va & !0xfff;
                 if !installs_hw_ptes
-                    && self.classes.memory.has_hw_dma_overlap(
-                        client,
-                        space,
-                        aligned_va,
-                        map_len_for_va,
-                    )
+                    && self
+                        .classes
+                        .memory
+                        .has_hw_dma_overlap(client, space, aligned_va, va_span)
                 {
                     return status::IN_USE;
                 }
@@ -1610,7 +1595,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                     dma,
                     handle,
                     aligned_va,
-                    map_len_for_va,
+                    va_span,
                     record_mapped_size,
                     dma_range.is_none(),
                     mem_backing_ref,
@@ -1639,6 +1624,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                     }
                     return status::NO_MEMORY;
                 };
+                self.classes.memory.set_dma_mapping_device(slot, h_device);
                 (aligned_va, va, slot, prev)
             } else {
                 // Dynamic `0x70` (`NV01_MEMORY_VIRTUAL`) or un-ranged DMA handle without
@@ -1652,12 +1638,13 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                     hw_pdb,
                     dma,
                     handle,
-                    map_len_for_va,
+                    va_span,
                     record_mapped_size,
                     mem_backing_ref,
                 ) else {
                     return status::NO_MEMORY;
                 };
+                self.classes.memory.set_dma_mapping_device(slot, h_device);
                 if matches!(backing, Backing::Video { .. })
                     && aligned_len != 0
                     && alloc_va.checked_add(aligned_len - 1).is_none()
@@ -1879,29 +1866,25 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 {
                     return status::IN_USE;
                 }
-                if self
-                    .classes
-                    .memory
-                    .record_dma_va_transactional(
-                        client,
-                        space,
-                        fallback_gpu,
-                        0,
-                        dma,
-                        handle,
-                        base_va,
-                        map_len_for_va,
-                        0,
-                        dma_range.is_none(),
-                        None,
-                    )
-                    .is_none()
-                {
+                let Some((slot, _)) = self.classes.memory.record_dma_va_transactional(
+                    client,
+                    space,
+                    fallback_gpu,
+                    0,
+                    dma,
+                    handle,
+                    base_va,
+                    map_len_for_va,
+                    0,
+                    dma_range.is_none(),
+                    None,
+                ) else {
                     return status::NO_MEMORY;
-                }
+                };
+                self.classes.memory.set_dma_mapping_device(slot, h_device);
                 va
             } else {
-                let Some((alloc_va, _)) = self.classes.alloc_dma_va(
+                let Some((alloc_va, slot)) = self.classes.alloc_dma_va(
                     client,
                     space,
                     fallback_gpu,
@@ -1914,6 +1897,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 ) else {
                     return status::NO_MEMORY;
                 };
+                self.classes.memory.set_dma_mapping_device(slot, h_device);
                 alloc_va | page_off
             };
             top[0x30..0x38].copy_from_slice(&reply_va.to_le_bytes());

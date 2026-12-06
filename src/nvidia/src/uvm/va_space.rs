@@ -343,12 +343,16 @@ pub trait Backend {
         va: u64,
     ) -> Result<NvStatus, Unavailable>;
     /// Teardown of a channel resource mapping whose last user left.
+    /// Returns `Ok(true)` only when PTEs are cleared and TLB invalidation is confirmed, or
+    /// `Ok(false)` when unmap was skipped (e.g. `keep_channel_mappings` / held tree) or TLB
+    /// invalidation could not be confirmed so the caller must retain the VA reservation until
+    /// the GPU VA space is detached.
     fn unmap_channel_resource(
         &mut self,
         gpu_va_space: u64,
         va: u64,
         size: u64,
-    ) -> Result<(), Unavailable>;
+    ) -> Result<bool, Unavailable>;
     /// Returns `true` when `gpu_va_space` has a bound RM channel whose stop/unbind could not
     /// be confirmed, so channel resource mappings must remain intact until the GPU VA space
     /// is torn down/quiesced.
@@ -356,9 +360,11 @@ pub trait Backend {
         false
     }
     /// `uvm_parent_gpu_add_user_channel` and `bind_channel_resources`
-    /// (`BindChannelResources` with one (resource id, VA) pair per buffer).
+    /// (`BindChannelResources` with one (resource id, VA) pair per buffer) targeting
+    /// `gpu_va_space` explicitly so multi-VAS clients always bind against the channel's own tree.
     fn bind_channel(
         &mut self,
+        gpu_va_space: u64,
         channel: u64,
         bindings: &[(u32, u64)],
     ) -> Result<NvStatus, Unavailable>;
@@ -2004,7 +2010,7 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
         }
         let reached_bind = result == status::OK;
         if reached_bind {
-            result = backend.bind_channel(info.token, &bindings[..count])?;
+            result = backend.bind_channel(token, info.token, &bindings[..count])?;
         }
         Ok((result, reached_bind, mapped))
     }
@@ -2126,9 +2132,10 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
         }
     }
 
-    /// Error-path rollback of `register_channel`: unmaps newly created ranges ONLY if this
-    /// attempt actually mapped them (`!created[i] || mapped[i]`), and drops reservations for
-    /// unmapped ranges so a subsequent retry cannot skip mapping them.
+    /// Error-path rollback of `register_channel`: drops reservations for never-mapped
+    /// resources immediately, and for mapped ranges releases the VA reservation ONLY when
+    /// `unmap_channel_resource` confirms PTE removal and TLB invalidation; otherwise retains
+    /// the VA reservation until the GPU VA space is detached.
     fn release_channel_ranges_filtered(
         &mut self,
         backend: &mut impl Backend,
@@ -2136,6 +2143,7 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
         created: &[bool; MAX_CHANNEL_RESOURCES],
         mapped: &[bool; MAX_CHANNEL_RESOURCES],
     ) -> Result<(), Unavailable> {
+        let mut retained_any = false;
         for index in 0..channel.resource_count {
             let start = channel.ranges[index];
             let Some(range_idx) = self.find(start) else {
@@ -2144,24 +2152,41 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
             let Some(mut range) = self.ranges[range_idx] else {
                 continue;
             };
-            let RangeKind::Channel { ref_count, .. } = &mut range.kind else {
+            let RangeKind::Channel {
+                ref_count,
+                retained_unstopped_refs,
+                ..
+            } = &mut range.kind
+            else {
                 continue;
             };
-            *ref_count -= 1;
-            if *ref_count == 0 {
+            if *ref_count == 1 {
                 if !created[index] || mapped[index] {
-                    if let Some(token) = self.gpu_va_space(channel.gpu) {
-                        backend.unmap_channel_resource(
+                    let cleared = match self.gpu_va_space(channel.gpu) {
+                        Some(token) => backend.unmap_channel_resource(
                             token,
                             range.start,
                             range.end - range.start + 1,
-                        )?;
+                        )?,
+                        None => true,
+                    };
+                    if !cleared {
+                        // PTE remains installed or TLB invalidation was unconfirmed: keep
+                        // the VA range reserved until the GPU VA space is detached.
+                        *retained_unstopped_refs = retained_unstopped_refs.saturating_add(1);
+                        self.ranges[range_idx] = Some(range);
+                        retained_any = true;
+                        continue;
                     }
                 }
                 self.remove_range(range_idx);
             } else {
+                *ref_count -= 1;
                 self.ranges[range_idx] = Some(range);
             }
+        }
+        if retained_any {
+            self.hold_unstopped(backend, channel.gpu)?;
         }
         Ok(())
     }
@@ -2194,6 +2219,7 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
         else {
             return Ok(());
         };
+        let mut retained_any = false;
         for slot in 0..count {
             let start = self.channels[index].as_ref().unwrap().ranges[slot];
             let Some(range_idx) = self.find(start) else {
@@ -2202,22 +2228,39 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
             let Some(mut range) = self.ranges[range_idx] else {
                 continue;
             };
-            let RangeKind::Channel { ref_count, .. } = &mut range.kind else {
+            let RangeKind::Channel {
+                ref_count,
+                retained_unstopped_refs,
+                ..
+            } = &mut range.kind
+            else {
                 continue;
             };
-            *ref_count -= 1;
-            if *ref_count == 0 {
-                if let Some(va_token) = self.gpu_va_space(gpu).filter(|_| !keep) {
-                    backend.unmap_channel_resource(
-                        va_token,
-                        range.start,
-                        range.end - range.start + 1,
-                    )?;
+            if *ref_count == 1 {
+                if !keep {
+                    let cleared = match self.gpu_va_space(gpu) {
+                        Some(va_token) => backend.unmap_channel_resource(
+                            va_token,
+                            range.start,
+                            range.end - range.start + 1,
+                        )?,
+                        None => true,
+                    };
+                    if !cleared {
+                        *retained_unstopped_refs = retained_unstopped_refs.saturating_add(1);
+                        self.ranges[range_idx] = Some(range);
+                        retained_any = true;
+                        continue;
+                    }
                 }
                 self.remove_range(range_idx);
             } else {
+                *ref_count -= 1;
                 self.ranges[range_idx] = Some(range);
             }
+        }
+        if retained_any {
+            self.hold_unstopped(backend, gpu)?;
         }
         self.channels[index] = None;
         if keep {

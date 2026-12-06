@@ -2447,11 +2447,66 @@ impl DmaBackingRef {
     }
 }
 
+/// Computes the validated page-aligned DMA byte span for `NV_ESC_RM_MAP_MEMORY_DMA`,
+/// shared by `Node::map_memory_dma` and split-RM (`gsp_route::map_dma_ga10x_no_flush`) so
+/// installed hardware PTE spans and recorded `DmaMapping::mapped_size` teardown spans match.
+pub fn validate_dma_map_aligned_len(
+    mem_size: u64,
+    eff_offset: u64,
+    req_len: u64,
+    dma_range: Option<Extent>,
+    reply_va: Option<u64>,
+) -> Result<u64, NvStatus> {
+    if eff_offset > mem_size {
+        return Err(status::INVALID_ARGUMENT);
+    }
+    let page_off = eff_offset & 0xfff;
+    let aligned_off = eff_offset & !0xfff;
+    let avail = mem_size - eff_offset;
+    let map_len = if let Some(range) = dma_range {
+        let va = reply_va.unwrap_or(0);
+        if va < range.base || va > range.last {
+            return Err(status::INVALID_ARGUMENT);
+        }
+        let range_avail = range.last.saturating_sub(va).saturating_add(1);
+        if req_len != 0 {
+            let requested = req_len.min(avail);
+            if requested > range_avail {
+                return Err(status::INVALID_ARGUMENT);
+            }
+            requested
+        } else {
+            avail.min(range_avail)
+        }
+    } else if req_len != 0 {
+        req_len.min(avail)
+    } else {
+        avail
+    };
+    let aligned_len = page_off
+        .saturating_add(map_len)
+        .div_ceil(0x1000)
+        .saturating_mul(0x1000)
+        .min(mem_size.saturating_sub(aligned_off));
+    if let Some(range) = dma_range {
+        let va_base = reply_va.unwrap_or(0) & !0xfff;
+        let range_aligned_avail = range.last.saturating_sub(va_base).saturating_add(1);
+        if aligned_len > range_aligned_avail {
+            return Err(status::INVALID_ARGUMENT);
+        }
+    }
+    Ok(aligned_len)
+}
+
 /// One dynamic GPU VA mapping created by `NV_ESC_RM_MAP_MEMORY_DMA` (`0x57`) on an
 /// un-ranged virtual memory handle (e.g. `0x70` `NV01_MEMORY_VIRTUAL`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DmaMapping {
     pub client: u32,
+    /// Originating `0x0080` Device handle from `NV_ESC_RM_MAP_MEMORY_DMA` (resolved from
+    /// any `0x2080` Subdevice handle), used by split-RM implicit teardown to target only
+    /// that device's default VAS root when `space == 0` or `space` has no VAS root.
+    pub device: u32,
     pub space: u32,
     /// Backing GPU ID whose hardware page directory (`pdb`) holds this mapping.
     pub gpu: u32,
@@ -3532,6 +3587,7 @@ impl<A: RmAlloc> Table<A> {
         let last = base + span - 1;
         let slot = self.insert_dma_mapping(DmaMapping {
             client,
+            device: 0,
             space,
             gpu,
             pdb,
@@ -3738,8 +3794,15 @@ impl<A: RmAlloc> Table<A> {
                     self.find(client, m.dma).map(|o| o.backing),
                     Some(Backing::Virtual { sparse: true, .. })
                 );
-            if engine.unmap_dma_mapping(m.gpu, m.client, m.space, dma_sparse, m.base, m.mapped_size)
-            {
+            if engine.unmap_dma_mapping(
+                m.gpu,
+                m.client,
+                m.device,
+                m.space,
+                dma_sparse,
+                m.base,
+                m.mapped_size,
+            ) {
                 if let Some(removed) = self.remove_dma_mapping_at(i) {
                     if let Some(b) = removed.backing {
                         self.release_if_unreferenced(b, os);
@@ -3776,6 +3839,20 @@ impl<A: RmAlloc> Table<A> {
                 }
             }
         }
+    }
+    /// Returns `true` when any quarantined DMA VA reservation or quarantine backing pin
+    /// remains held for `gpu`.
+    pub fn has_quarantined_dma_for_gpu(&self, gpu: u32) -> bool {
+        self.dma_mappings
+            .iter()
+            .flatten()
+            .any(|m| m.quarantined && m.gpu == gpu)
+            || self.dma_quarantine_pins.iter().flatten().any(|slot| {
+                matches!(
+                    slot,
+                    QuarantinePinSlot::Pinned { quarantine_gpu, .. } if *quarantine_gpu == gpu
+                )
+            })
     }
     /// Releases all quarantined DMA VA reservations and backing pins for `gpu` once the GPU
     /// has been deactivated/quiesced, freeing any OS pages, user locks, or scatter chains
@@ -3924,6 +4001,7 @@ impl<A: RmAlloc> Table<A> {
         }
         let new_mapping = DmaMapping {
             client,
+            device: 0,
             space,
             gpu,
             pdb,
@@ -3944,6 +4022,12 @@ impl<A: RmAlloc> Table<A> {
                 }
                 None
             }
+        }
+    }
+    /// Records the originating `Device` handle on a newly created `DmaMapping` slot.
+    pub fn set_dma_mapping_device(&mut self, slot: usize, device: u32) {
+        if let Some(m) = self.dma_mappings.get_mut(slot).and_then(Option::as_mut) {
+            m.device = device;
         }
     }
     /// Rolls back a DMA mapping installed at `slot`, restoring `prev` if it replaced one.

@@ -76,7 +76,7 @@ fn is_build_version_escape(escape: u32, top: &[u8]) -> bool {
     )
 }
 
-mod kernel_alloc {
+pub(crate) mod kernel_alloc {
     use core::ffi::c_void;
     use core::mem::{self, MaybeUninit};
     use core::{ptr, slice};
@@ -2470,6 +2470,7 @@ pub(crate) unsafe fn deactivate_runtime(pci: *mut core::ffi::c_void) -> bool {
         unsafe extern "C" {
             fn nv_rs_rmapi_revoke_runtime_userd(gpu_id: u32, pm_lost: bool);
             fn nv_rs_uvm_release_retained_backing_uuid(uuid: *const u8);
+            fn nv_rs_pci_release_adopted_quiesced_uuids(gpu_id: u32);
         }
         nv_rs_rmapi_revoke_runtime_userd(gpu_id, false);
         nv_rs_rmapi_node_lock();
@@ -2492,11 +2493,13 @@ pub(crate) unsafe fn deactivate_runtime(pci: *mut core::ffi::c_void) -> bool {
         // Only release quarantined DMA VA reservations and backing pins when
         // `LiveEngine::deactivate` confirms hardware quiescence (all channels disabled
         // and unbound, TSGs/runlists drained without timeout, PGRAPH idle, and default
-        // PDB TLB invalidated). If quiescence is unconfirmed, retain quarantine safely.
+        // PDB TLB invalidated) and no prior incarnation permanently latched quarantine.
         let quiesced = (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).deactivate_gpu(gpu_id, pci);
+        let quarantine_latched =
+            (&*ptr::addr_of!(LIVE_ENGINES)).is_gpu_quarantine_latched(gpu_id);
         if !node_ptr.is_null() {
             let node = &mut *node_ptr;
-            if quiesced {
+            if quiesced && !quarantine_latched {
                 let mut os = KernelOs;
                 node.classes
                     .memory
@@ -2507,13 +2510,14 @@ pub(crate) unsafe fn deactivate_runtime(pci: *mut core::ffi::c_void) -> bool {
             }
         }
         nv_rs_rmapi_node_unlock();
-        if quiesced {
+        if quiesced && !quarantine_latched {
             if let Some(uuid) = gpu_uuid {
                 nv_rs_uvm_release_retained_backing_uuid(uuid.as_ptr());
             }
+            nv_rs_pci_release_adopted_quiesced_uuids(gpu_id);
         }
         nv_rs_rm_api_lock();
-        if quiesced {
+        if quiesced && !quarantine_latched {
             crate::uvm_interface_ffi::reclaim_quarantined_allocs_for_gpu(gpu_id);
         }
         quiesced
@@ -3028,8 +3032,10 @@ pub unsafe extern "C" fn nv_rs_rmapi_bind_gpu_incarnation(
 /// Records confirmed quiescence for `gpu_id` and `incarnation` after PCI removal confirms
 /// permanent PCI disconnect (`disconnected == true`) or verified PCI DMA drain while present
 /// (`disconnected == false`).
-/// Returns `1` on confirmed quiescence, `0` when refused (active engine, pending teardown while
-/// present, or superseded incarnation), or `-12` (`-ENOMEM`) on allocation failure.
+/// Returns `1` on confirmed quiescence when backing may be released, `2` on confirmed quiescence
+/// when permanent quarantine is latched for `gpu_id` (caller must keep retained backing and pins),
+/// `0` when refused (active engine, pending teardown while present, or superseded incarnation),
+/// or `-12` (`-ENOMEM`) on allocation failure.
 #[cfg(not(nv_rs_edu_guest))]
 #[unsafe(no_mangle)]
 #[inline(never)]
@@ -3049,7 +3055,9 @@ pub unsafe extern "C" fn nv_rs_rmapi_mark_gpu_quiesced(
             incarnation,
             disconnected,
         );
-        if rc > 0 {
+        let quarantine_latched =
+            (&*ptr::addr_of!(LIVE_ENGINES)).is_gpu_quarantine_latched(gpu_id);
+        if rc > 0 && !quarantine_latched {
             let node_ptr = RMAPI_NODE_PTR;
             if !node_ptr.is_null() {
                 let node = &mut *node_ptr;
@@ -3060,7 +3068,7 @@ pub unsafe extern "C" fn nv_rs_rmapi_mark_gpu_quiesced(
             }
         }
         nv_rs_rmapi_node_unlock();
-        rc
+        if rc > 0 && quarantine_latched { 2 } else { rc }
     }
 }
 
@@ -3073,6 +3081,80 @@ pub unsafe extern "C" fn nv_rs_rmapi_mark_gpu_quiesced(
 ) -> i32 {
     0
 }
+
+/// Returns `true` when `gpu_id` retains an inactive pending engine teardown that requires
+/// BAR0 retry on a bound device before Bus Master can be enabled.
+#[cfg(not(nv_rs_edu_guest))]
+#[unsafe(no_mangle)]
+#[inline(never)]
+pub unsafe extern "C" fn nv_rs_rmapi_gpu_has_pending_teardown(gpu_id: u32) -> bool {
+    unsafe {
+        unsafe extern "C" {
+            fn nv_rs_rmapi_node_lock();
+            fn nv_rs_rmapi_node_unlock();
+        }
+        nv_rs_rmapi_node_lock();
+        let pending = (&*ptr::addr_of!(LIVE_ENGINES)).has_pending_teardown(gpu_id);
+        nv_rs_rmapi_node_unlock();
+        pending
+    }
+}
+
+#[cfg(nv_rs_edu_guest)]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_rmapi_gpu_has_pending_teardown(_gpu_id: u32) -> bool {
+    false
+}
+
+/// Returns `true` when RM currently holds quarantined DMA VA reservations or backing pins
+/// for `gpu_id`.
+#[cfg(not(nv_rs_edu_guest))]
+#[unsafe(no_mangle)]
+#[inline(never)]
+pub unsafe extern "C" fn nv_rs_rmapi_gpu_has_quarantined_dma(gpu_id: u32) -> bool {
+    unsafe {
+        unsafe extern "C" {
+            fn nv_rs_rmapi_node_lock();
+            fn nv_rs_rmapi_node_unlock();
+        }
+        nv_rs_rmapi_node_lock();
+        let node_ptr = RMAPI_NODE_PTR;
+        let has = !node_ptr.is_null()
+            && (&*node_ptr)
+                .classes
+                .memory
+                .has_quarantined_dma_for_gpu(gpu_id);
+        nv_rs_rmapi_node_unlock();
+        has
+    }
+}
+
+#[cfg(nv_rs_edu_guest)]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_rmapi_gpu_has_quarantined_dma(_gpu_id: u32) -> bool {
+    false
+}
+
+/// Permanently latches DMA/UVM quarantine for `gpu_id` when a prior unbound incarnation
+/// retired after bounded recovery without establishing DMA-drain or disconnect proof.
+#[cfg(not(nv_rs_edu_guest))]
+#[unsafe(no_mangle)]
+#[inline(never)]
+pub unsafe extern "C" fn nv_rs_rmapi_latch_gpu_quarantine(gpu_id: u32) {
+    unsafe {
+        unsafe extern "C" {
+            fn nv_rs_rmapi_node_lock();
+            fn nv_rs_rmapi_node_unlock();
+        }
+        nv_rs_rmapi_node_lock();
+        (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).latch_gpu_quarantine(gpu_id);
+        nv_rs_rmapi_node_unlock();
+    }
+}
+
+#[cfg(nv_rs_edu_guest)]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_rmapi_latch_gpu_quarantine(_gpu_id: u32) {}
 
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) unsafe fn uvm_hw_flush_vas_tlb(gpu_id: u32, pde3: u64) -> bool {
