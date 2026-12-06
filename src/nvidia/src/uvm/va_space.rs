@@ -310,6 +310,8 @@ pub trait Backend {
         gpu_va_space: u64,
         base: u64,
         length: u64,
+        memory_client: u32,
+        memory_object: u32,
     ) -> Result<(), Unavailable>;
     /// `nvUvmInterfaceRetainChannel`.
     fn retain_channel(
@@ -780,9 +782,13 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
         if let Some(token) = token {
             for index in first..last {
                 let map = self.maps[index];
-                if let Err(error) =
-                    backend.unmap_external(token, map.start, map.end - map.start + 1)
-                {
+                if let Err(error) = backend.unmap_external(
+                    token,
+                    map.start,
+                    map.end - map.start + 1,
+                    map.client,
+                    map.object,
+                ) {
                     self.remove_maps(first, index);
                     return Err(error);
                 }
@@ -1610,7 +1616,7 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
             if self.map_count == R {
                 return Ok(status::NO_MEMORY);
             }
-            backend.unmap_external(token, base, end - base + 1)?;
+            backend.unmap_external(token, base, end - base + 1, head.client, head.object)?;
             self.maps[first].end = base - 1;
             self.insert_map(
                 first + 1,
@@ -1626,7 +1632,7 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
         let mut whole = first;
         if head.start < base {
             // Trim right tail: keep [head.start, base - 1].
-            backend.unmap_external(token, base, head.end - base + 1)?;
+            backend.unmap_external(token, base, head.end - base + 1, head.client, head.object)?;
             self.maps[first].end = base - 1;
             whole += 1;
         }
@@ -1636,7 +1642,13 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
         self.unmap_maps_within(backend, gpu_id, Some(token), base, end)?;
         if trim_tail {
             // Trim left head: keep [end + 1, tail.end]. The removal moved it to `whole`.
-            backend.unmap_external(token, tail.start, end - tail.start + 1)?;
+            backend.unmap_external(
+                token,
+                tail.start,
+                end - tail.start + 1,
+                tail.client,
+                tail.object,
+            )?;
             self.maps[whole] = ExternalMap {
                 start: end + 1,
                 end: tail.end,
@@ -1922,14 +1934,19 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
                 }
             }
         }
+        let mut reached_bind = false;
+        let mut mapped = [false; MAX_CHANNEL_RESOURCES];
         if result == status::OK {
-            result = Self::map_and_bind_channel(
+            let (st, did_bind, did_map) = Self::map_and_bind_channel(
                 backend,
                 token,
                 &info,
                 &channel.ranges[..count],
                 &created[..count],
             )?;
+            result = st;
+            reached_bind = did_bind;
+            mapped = did_map;
         }
         if let (true, Some(slot)) = (result == status::OK, slot) {
             self.channels[slot] = Some(Channel {
@@ -1947,19 +1964,23 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
             }
             return Ok(status::OK);
         }
-        // Error paths: drop the range references taken above and the retained channel, unless
-        // a bound RM channel could not be confirmed stopped (keep its ranges/PTEs in place).
-        if backend.gpu_va_space_keeps_channel_mappings(token) {
+        // Error paths: retain ranges ONLY when THIS attempt reached `bind_channel` (so all
+        // created resources were mapped and the attempted bind may still reference them) AND
+        // the backend kept mappings for an unstopped channel. When this attempt failed before
+        // bind, release reservations for resources that were never mapped so a retry cannot
+        // observe `created == false` and skip a required map.
+        if reached_bind && backend.gpu_va_space_keeps_channel_mappings(token) {
             self.retain_unstopped_channel_ranges(&channel);
             self.hold_unstopped(backend, channel.gpu)?;
         } else {
-            self.release_channel_ranges(backend, &channel)?;
+            self.release_channel_ranges_filtered(backend, &channel, &created, &mapped)?;
             backend.release_channel(info.token)?;
         }
         Ok(result)
     }
 
     /// Out-of-line helper keeping `bindings` off `register_channel`'s stack frame.
+    /// Returns `(status, reached_bind, mapped_by_this_attempt)`.
     #[inline(never)]
     fn map_and_bind_channel(
         backend: &mut impl Backend,
@@ -1967,20 +1988,25 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
         info: &ChannelInfo,
         ranges: &[u64],
         created: &[bool],
-    ) -> Result<NvStatus, Unavailable> {
+    ) -> Result<(NvStatus, bool, [bool; MAX_CHANNEL_RESOURCES]), Unavailable> {
         let count = ranges.len();
         let mut result = status::OK;
         let mut bindings = [(0u32, 0u64); MAX_CHANNEL_RESOURCES];
+        let mut mapped = [false; MAX_CHANNEL_RESOURCES];
         for (index, resource) in info.resources[..count].iter().enumerate() {
             bindings[index] = (resource.id, ranges[index]);
             if created[index] && result == status::OK {
                 result = backend.map_channel_resource(token, resource, ranges[index])?;
+                if result == status::OK {
+                    mapped[index] = true;
+                }
             }
         }
-        if result == status::OK {
+        let reached_bind = result == status::OK;
+        if reached_bind {
             result = backend.bind_channel(info.token, &bindings[..count])?;
         }
-        Ok(result)
+        Ok((result, reached_bind, mapped))
     }
 
     /// `create_va_range`: the range of a group's buffer is shared by its channels;
@@ -2100,17 +2126,22 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
         }
     }
 
-    /// `destroy_va_ranges` of `uvm_user_channel_detach`.
-    fn release_channel_ranges(
+    /// Error-path rollback of `register_channel`: unmaps newly created ranges ONLY if this
+    /// attempt actually mapped them (`!created[i] || mapped[i]`), and drops reservations for
+    /// unmapped ranges so a subsequent retry cannot skip mapping them.
+    fn release_channel_ranges_filtered(
         &mut self,
         backend: &mut impl Backend,
         channel: &Channel,
+        created: &[bool; MAX_CHANNEL_RESOURCES],
+        mapped: &[bool; MAX_CHANNEL_RESOURCES],
     ) -> Result<(), Unavailable> {
-        for &start in &channel.ranges[..channel.resource_count] {
-            let Some(index) = self.find(start) else {
+        for index in 0..channel.resource_count {
+            let start = channel.ranges[index];
+            let Some(range_idx) = self.find(start) else {
                 continue;
             };
-            let Some(mut range) = self.ranges[index] else {
+            let Some(mut range) = self.ranges[range_idx] else {
                 continue;
             };
             let RangeKind::Channel { ref_count, .. } = &mut range.kind else {
@@ -2118,16 +2149,18 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
             };
             *ref_count -= 1;
             if *ref_count == 0 {
-                if let Some(token) = self.gpu_va_space(channel.gpu) {
-                    backend.unmap_channel_resource(
-                        token,
-                        range.start,
-                        range.end - range.start + 1,
-                    )?;
+                if !created[index] || mapped[index] {
+                    if let Some(token) = self.gpu_va_space(channel.gpu) {
+                        backend.unmap_channel_resource(
+                            token,
+                            range.start,
+                            range.end - range.start + 1,
+                        )?;
+                    }
                 }
-                self.remove_range(index);
+                self.remove_range(range_idx);
             } else {
-                self.ranges[index] = Some(range);
+                self.ranges[range_idx] = Some(range);
             }
         }
         Ok(())

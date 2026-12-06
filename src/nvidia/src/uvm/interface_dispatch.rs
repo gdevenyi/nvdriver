@@ -37,6 +37,7 @@ pub const MAX_UVM_PAGING_CHANNELS: usize = 32;
 pub const MAX_UVM_ALLOCS: usize = 1024;
 pub const MAX_UVM_QUARANTINED_ALLOCS: usize = 1024;
 pub const MAX_UVM_QUARANTINED_PDBS: usize = 32;
+const MAX_PMA_FREE_EXTENTS: usize = 64;
 const MAX_FREE_INTERNAL_VAS: usize = MAX_UVM_ALLOCS + MAX_UVM_QUARANTINED_ALLOCS + MAX_UVM_CHANNELS;
 pub const MAX_UVM_ACCESS_CNTRS: usize = 32;
 pub const MAX_UVM_ACCESS_BITS_BUFS: usize = 32;
@@ -331,6 +332,7 @@ pub struct UvmGpuPlatformInfo {
 struct RegisteredGpu {
     desc: UvmGpuDescriptor,
     refcount: u32,
+    probe_epoch: u64,
     pma_next_phys: u64,
     pma_quarantine_overflow: bool,
 }
@@ -548,6 +550,9 @@ pub struct UvmInterfaceRegistry {
     allocs: [Option<MemoryAllocSlot>; MAX_UVM_ALLOCS],
     quarantined_allocs: [Option<QuarantinedAllocSlot>; MAX_UVM_QUARANTINED_ALLOCS],
     quarantined_pdbs: [Option<QuarantinedPdbSlot>; MAX_UVM_QUARANTINED_PDBS],
+    /// Per-GPU reusable PMA page free-extent lists `(phys_start, length)` (`(0, 0)` = empty).
+    /// Stored outside `RegisteredGpu` so `add_probed_gpu` never places a large array on stack.
+    pma_free_extents: [[(u64, u64); MAX_PMA_FREE_EXTENTS]; MAX_UVM_GPUS],
     free_internal_vas: [Option<(u64, u64)>; MAX_FREE_INTERNAL_VAS],
     active_internal_va_allocs: usize,
     reclaimed_vas_queue: [u64; MAX_UVM_ADDRESS_SPACES],
@@ -566,6 +571,7 @@ pub struct UvmInterfaceRegistry {
     fatal_error: NvStatus,
     next_handle: u64,
     next_gpu_va: u64,
+    next_probe_epoch: u64,
 }
 
 impl Default for UvmInterfaceRegistry {
@@ -588,6 +594,7 @@ impl UvmInterfaceRegistry {
             allocs: [None; MAX_UVM_ALLOCS],
             quarantined_allocs: [None; MAX_UVM_QUARANTINED_ALLOCS],
             quarantined_pdbs: [None; MAX_UVM_QUARANTINED_PDBS],
+            pma_free_extents: [[(0, 0); MAX_PMA_FREE_EXTENTS]; MAX_UVM_GPUS],
             free_internal_vas: [None; MAX_FREE_INTERNAL_VAS],
             active_internal_va_allocs: 0,
             reclaimed_vas_queue: [0; MAX_UVM_ADDRESS_SPACES],
@@ -606,6 +613,7 @@ impl UvmInterfaceRegistry {
             fatal_error: NvStatus::OK,
             next_handle: 0x1000,
             next_gpu_va: 0x1_0000_0000,
+            next_probe_epoch: 0,
         }
     }
 
@@ -650,16 +658,19 @@ impl UvmInterfaceRegistry {
             dst.gpu_id = core::hint::black_box(src.gpu_id);
             dst.live_probe = core::hint::black_box(src.live_probe);
         }
+        self.next_probe_epoch = self.next_probe_epoch.saturating_add(1);
+        let epoch = self.next_probe_epoch;
         if let Some(idx) = self.find_gpu_index(&desc.uuid) {
             if let Some(slot) = self.gpus[idx].as_mut() {
                 copy_desc(&mut slot.desc, &desc);
+                slot.probe_epoch = epoch;
                 return Ok(idx);
             }
         }
         let pma_next_phys = self.pma_next_phys;
-        for (idx, slot) in self.gpus.iter_mut().enumerate() {
-            if slot.is_none() {
-                let g = slot.insert(RegisteredGpu {
+        for idx in 0..self.gpus.len() {
+            if self.gpus[idx].is_none() {
+                let g = self.gpus[idx].insert(RegisteredGpu {
                     desc: UvmGpuDescriptor {
                         uuid: [core::hint::black_box(0); 16],
                         name: [core::hint::black_box(0); UVM_GPU_NAME_LENGTH],
@@ -686,10 +697,15 @@ impl UvmInterfaceRegistry {
                         live_probe: false,
                     },
                     refcount: 0,
+                    probe_epoch: epoch,
                     pma_next_phys,
                     pma_quarantine_overflow: false,
                 });
                 copy_desc(&mut g.desc, &desc);
+                for ext in self.pma_free_extents[idx].iter_mut() {
+                    ext.0 = core::hint::black_box(0u64);
+                    ext.1 = core::hint::black_box(0u64);
+                }
                 return Ok(idx);
             }
         }
@@ -1671,13 +1687,18 @@ impl UvmInterfaceRegistry {
     }
 
     /// `nvUvmInterfaceMemoryFree` (`nv_uvm_interface.c:497-506`).
+    /// Returns internal GPU VA reservations immediately for unmapped spans (`!hw_mapped`),
+    /// while leaving hardware-mapped spans (`hw_mapped`) on the confirmed-unmap path.
     pub fn memory_free(&mut self, va_space: u64, gpu_va: u64) -> NvStatus {
-        for slot in self.allocs.iter_mut() {
-            if slot.is_some_and(|a| {
-                !a.quarantined && a.va_space_handle == va_space && a.gpu_va == gpu_va
-            }) {
-                *slot = None;
-                return NvStatus::OK;
+        for idx in 0..self.allocs.len() {
+            if let Some(a) = self.allocs[idx] {
+                if !a.quarantined && a.va_space_handle == va_space && a.gpu_va == gpu_va {
+                    self.allocs[idx] = None;
+                    if !a.hw_mapped && a.gpu_va != 0 && a.length != 0 {
+                        self.release_internal_gpu_va(a.gpu_va, a.length);
+                    }
+                    return NvStatus::OK;
+                }
             }
         }
         NV_ERR_INVALID_OBJECT_HANDLE
@@ -1880,12 +1901,28 @@ impl UvmInterfaceRegistry {
         self.vas_gpu_uuid(t.va_space_handle)
     }
 
-    /// Returns the 16-byte GPU UUID for a registered `gpu_id`.
+    /// Returns the 16-byte GPU UUID for the most recently probed GPU at `gpu_id`,
+    /// never allowing an older historical descriptor at the same BDF to override it.
     pub fn gpu_uuid_by_id(&self, gpu_id: u32) -> Option<[u8; 16]> {
         self.gpus
             .iter()
             .flatten()
-            .find(|g| g.desc.gpu_id == gpu_id)
+            .filter(|g| g.desc.gpu_id == gpu_id)
+            .max_by_key(|g| g.probe_epoch)
+            .map(|g| g.desc.uuid)
+    }
+
+    /// Returns the 16-byte GPU UUID registered for the exact PCI attachment
+    /// `(gpu_id, pci_dev_cookie)` (highest `probe_epoch`).
+    pub fn gpu_uuid_for_pci(&self, gpu_id: u32, pci_dev_cookie: usize) -> Option<[u8; 16]> {
+        if pci_dev_cookie == 0 {
+            return None;
+        }
+        self.gpus
+            .iter()
+            .flatten()
+            .filter(|g| g.desc.gpu_id == gpu_id && g.desc.pci_dev_cookie == pci_dev_cookie)
+            .max_by_key(|g| g.probe_epoch)
             .map(|g| g.desc.uuid)
     }
 
@@ -3321,15 +3358,21 @@ impl UvmInterfaceRegistry {
         NV_ERR_INVALID_OBJECT_HANDLE
     }
 
-    /// `nvUvmInterfaceGetExternalAllocPtes` (`nv_uvm_interface.c:1323-1347`).
-    pub fn get_external_alloc_ptes(
+    /// Validates `(va_space, duped_handle, offset, size)` for external allocation PTE/phys
+    /// queries without computing any placeholder physical address. Rejects zero/misaligned or
+    /// overflowing `(offset, size)` ranges before any backing lookup runs.
+    pub fn validate_external_alloc_range(
         &self,
         va_space: u64,
         duped_handle: u32,
         offset: u64,
         size: u64,
-    ) -> Result<u32, NvStatus> {
-        if size == 0 || (offset & 0xfff) != 0 || (size & 0xfff) != 0 {
+    ) -> Result<(), NvStatus> {
+        if size == 0
+            || (offset & 0xfff) != 0
+            || (size & 0xfff) != 0
+            || offset.checked_add(size).is_none()
+        {
             return Err(NvStatus::INVALID_ARGUMENT);
         }
         if !self
@@ -3348,6 +3391,18 @@ impl UvmInterfaceRegistry {
         {
             return Err(NV_ERR_INVALID_OBJECT_HANDLE);
         }
+        Ok(())
+    }
+
+    /// `nvUvmInterfaceGetExternalAllocPtes` (`nv_uvm_interface.c:1323-1347`).
+    pub fn get_external_alloc_ptes(
+        &self,
+        va_space: u64,
+        duped_handle: u32,
+        offset: u64,
+        size: u64,
+    ) -> Result<u32, NvStatus> {
+        self.validate_external_alloc_range(va_space, duped_handle, offset, size)?;
         Ok((size >> 12) as u32)
     }
 
@@ -3359,8 +3414,10 @@ impl UvmInterfaceRegistry {
         offset: u64,
         size: u64,
     ) -> Result<u64, NvStatus> {
-        let _ = self.get_external_alloc_ptes(va_space, duped_handle, offset, size)?;
-        Ok(0x200_0000 + offset)
+        self.validate_external_alloc_range(va_space, duped_handle, offset, size)?;
+        0x200_0000u64
+            .checked_add(offset)
+            .ok_or(NvStatus::INVALID_ARGUMENT)
     }
 
     /// `nvUvmInterfaceGetChannelResourcePtes` (`nv_uvm_interface.c:1441-1465`).
@@ -3385,6 +3442,203 @@ impl UvmInterfaceRegistry {
         Ok((size >> 12) as u32)
     }
 
+    fn pma_range_overlaps_quarantined_pdb(
+        quarantined_pdbs: &[Option<QuarantinedPdbSlot>],
+        gpu_id: u32,
+        start: u64,
+        end: u64,
+    ) -> Option<u64> {
+        for q in quarantined_pdbs.iter().flatten() {
+            if q.gpu_id != gpu_id || q.bytes == 0 {
+                continue;
+            }
+            let q_end = q.phys_address.saturating_add(q.bytes);
+            if start < q_end && q.phys_address < end {
+                return Some(q_end);
+            }
+        }
+        None
+    }
+
+    fn pma_count_available_in_extents(
+        extents: &[(u64, u64); MAX_PMA_FREE_EXTENTS],
+        quarantined_pdbs: &[Option<QuarantinedPdbSlot>],
+        gpu_id: u32,
+        page_size: u64,
+        fb_size_bytes: u64,
+        max_needed: usize,
+    ) -> usize {
+        let mut spare_slots = extents.iter().filter(|&&(_, len)| len == 0).count();
+        let mut count = 0usize;
+        for &(ext_start, ext_len) in extents.iter() {
+            if count >= max_needed {
+                break;
+            }
+            if ext_len == 0 {
+                continue;
+            }
+            let Some(ext_end) = ext_start.checked_add(ext_len) else {
+                continue;
+            };
+            let mut ext_left = ext_start;
+            let mut cur = ext_start;
+            while count < max_needed {
+                let Some(aligned) = cur.checked_add(page_size - 1).map(|v| v & !(page_size - 1))
+                else {
+                    break;
+                };
+                let Some(end) = aligned.checked_add(page_size) else {
+                    break;
+                };
+                if end > ext_end || (fb_size_bytes != 0 && end > fb_size_bytes) {
+                    break;
+                }
+                if let Some(q_end) =
+                    Self::pma_range_overlaps_quarantined_pdb(quarantined_pdbs, gpu_id, aligned, end)
+                {
+                    if q_end <= cur {
+                        break;
+                    }
+                    cur = q_end;
+                    continue;
+                }
+                let prefix = aligned - ext_left;
+                let suffix = ext_end - end;
+                if prefix > 0 && suffix > 0 {
+                    if spare_slots == 0 {
+                        break;
+                    }
+                    spare_slots -= 1;
+                } else if prefix == 0 && suffix == 0 {
+                    spare_slots += 1;
+                }
+                count += 1;
+                ext_left = end;
+                cur = end;
+            }
+        }
+        count
+    }
+
+    fn pma_carve_page_from_extents(
+        extents: &mut [(u64, u64); MAX_PMA_FREE_EXTENTS],
+        quarantined_pdbs: &[Option<QuarantinedPdbSlot>],
+        gpu_id: u32,
+        page_size: u64,
+        fb_size_bytes: u64,
+    ) -> Option<u64> {
+        let has_spare = extents.iter().any(|&(_, len)| len == 0);
+        for idx in 0..extents.len() {
+            let (ext_start, ext_len) = extents[idx];
+            if ext_len == 0 {
+                continue;
+            }
+            let Some(ext_end) = ext_start.checked_add(ext_len) else {
+                continue;
+            };
+            let mut cur = ext_start;
+            while let Some(aligned) = cur.checked_add(page_size - 1).map(|v| v & !(page_size - 1)) {
+                let Some(end) = aligned.checked_add(page_size) else {
+                    break;
+                };
+                if end > ext_end || (fb_size_bytes != 0 && end > fb_size_bytes) {
+                    break;
+                }
+                if let Some(q_end) =
+                    Self::pma_range_overlaps_quarantined_pdb(quarantined_pdbs, gpu_id, aligned, end)
+                {
+                    if q_end <= cur {
+                        break;
+                    }
+                    cur = q_end;
+                    continue;
+                }
+                let prefix = aligned - ext_start;
+                let suffix = ext_end - end;
+                if prefix > 0 && suffix > 0 && !has_spare {
+                    break;
+                }
+                if prefix > 0 && suffix > 0 {
+                    extents[idx] = (ext_start, prefix);
+                    for spare in extents.iter_mut() {
+                        if spare.1 == 0 {
+                            *spare = (end, suffix);
+                            break;
+                        }
+                    }
+                } else if prefix > 0 {
+                    extents[idx] = (ext_start, prefix);
+                } else if suffix > 0 {
+                    extents[idx] = (end, suffix);
+                } else {
+                    extents[idx] = (0, 0);
+                }
+                return Some(aligned);
+            }
+        }
+        None
+    }
+
+    fn pma_return_extent(
+        extents: &mut [(u64, u64); MAX_PMA_FREE_EXTENTS],
+        pma_next_phys: &mut u64,
+        mut start: u64,
+        mut len: u64,
+    ) {
+        if start == 0 || len == 0 {
+            return;
+        }
+        let Some(mut end) = start.checked_add(len) else {
+            return;
+        };
+        // Coalesce with any overlapping or adjacent free extents.
+        loop {
+            let mut merged = false;
+            for slot in extents.iter_mut() {
+                let (s, l) = *slot;
+                if l == 0 {
+                    continue;
+                }
+                let e = s.saturating_add(l);
+                if s <= end && start <= e {
+                    start = start.min(s);
+                    end = end.max(e);
+                    *slot = (0, 0);
+                    merged = true;
+                }
+            }
+            if !merged {
+                break;
+            }
+        }
+        // Rewind the bump cursor whenever the coalesced extent touches it.
+        if end == *pma_next_phys {
+            *pma_next_phys = start;
+            loop {
+                let mut rewound = false;
+                for slot in extents.iter_mut() {
+                    let (s, l) = *slot;
+                    if l != 0 && s.saturating_add(l) == *pma_next_phys {
+                        *pma_next_phys = s;
+                        *slot = (0, 0);
+                        rewound = true;
+                    }
+                }
+                if !rewound {
+                    break;
+                }
+            }
+            return;
+        }
+        len = end - start;
+        for slot in extents.iter_mut() {
+            if slot.1 == 0 {
+                *slot = (start, len);
+                return;
+            }
+        }
+    }
+
     fn next_unquarantined_pma_page(
         &self,
         gpu_id: u32,
@@ -3398,21 +3652,19 @@ impl UvmInterfaceRegistry {
             if fb_size_bytes != 0 && next > fb_size_bytes {
                 return None;
             }
-            let mut bumped = false;
-            for q in self.quarantined_pdbs.iter().flatten() {
-                if q.gpu_id != gpu_id || q.bytes == 0 {
-                    continue;
+            if let Some(q_end) = Self::pma_range_overlaps_quarantined_pdb(
+                &self.quarantined_pdbs,
+                gpu_id,
+                aligned,
+                next,
+            ) {
+                if q_end <= cursor {
+                    return None;
                 }
-                let q_end = q.phys_address.saturating_add(q.bytes);
-                if aligned < q_end && q.phys_address < next {
-                    cursor = q_end;
-                    bumped = true;
-                    break;
-                }
+                cursor = q_end;
+                continue;
             }
-            if !bumped {
-                return Some((aligned, next));
-            }
+            return Some((aligned, next));
         }
     }
 
@@ -3439,9 +3691,18 @@ impl UvmInterfaceRegistry {
         let gpu_id = gpu.desc.gpu_id;
         let fb_size_bytes = gpu.desc.fb_size_bytes;
         let start_cursor = gpu.pma_next_phys;
-        // Preflight overflow, VRAM bounds, and quarantined PDB overlap before mutating `pma_next_phys`.
+        // Phase 1: preflight pool + cursor capacity before mutating any state.
+        let from_pool = Self::pma_count_available_in_extents(
+            &self.pma_free_extents[gpu_idx],
+            &self.quarantined_pdbs,
+            gpu_id,
+            page_size,
+            fb_size_bytes,
+            out_pages.len(),
+        );
+        let from_cursor = out_pages.len() - from_pool;
         let mut cursor = start_cursor;
-        for _ in 0..out_pages.len() {
+        for _ in 0..from_cursor {
             let Some((_, next)) =
                 self.next_unquarantined_pma_page(gpu_id, cursor, page_size, fb_size_bytes)
             else {
@@ -3449,13 +3710,26 @@ impl UvmInterfaceRegistry {
             };
             cursor = next;
         }
+        // Phase 2: carve reusable freed pages first, then advance `pma_next_phys`.
         cursor = start_cursor;
         for slot in out_pages.iter_mut() {
-            let (aligned, next) = self
-                .next_unquarantined_pma_page(gpu_id, cursor, page_size, fb_size_bytes)
-                .unwrap();
-            *slot = aligned;
-            cursor = next;
+            if let Some(reused) = Self::pma_carve_page_from_extents(
+                &mut self.pma_free_extents[gpu_idx],
+                &self.quarantined_pdbs,
+                gpu_id,
+                page_size,
+                fb_size_bytes,
+            ) {
+                *slot = reused;
+            } else {
+                let Some((aligned, next)) =
+                    self.next_unquarantined_pma_page(gpu_id, cursor, page_size, fb_size_bytes)
+                else {
+                    return NV_ERR_INSUFFICIENT_RESOURCES;
+                };
+                *slot = aligned;
+                cursor = next;
+            }
         }
         if let Some(gpu) = self.gpus[gpu_idx].as_mut() {
             gpu.pma_next_phys = cursor;
@@ -3475,12 +3749,63 @@ impl UvmInterfaceRegistry {
     }
 
     /// `nvUvmInterfacePmaFreePages` (`nv_uvm_interface.c:510-522`).
-    pub fn pma_free_pages(&self, pma: u64, _pages: &[u64], page_size: u64) -> NvStatus {
-        if self.device_gpu(pma).is_err() {
+    /// Returns freed pages to the GPU's coalescing reusable PMA pool while keeping any
+    /// range overlapping a quarantined PDB (or while `pma_quarantine_overflow` is set)
+    /// excluded until GPU quiescence releases quarantine.
+    pub fn pma_free_pages(&mut self, pma: u64, pages: &[u64], page_size: u64) -> NvStatus {
+        let Some(gpu_idx) = self
+            .devices
+            .iter()
+            .flatten()
+            .find(|d| d.handle == pma)
+            .map(|d| d.gpu_index)
+        else {
             return NV_ERR_INVALID_OBJECT_HANDLE;
-        }
+        };
+        let Some(gpu) = self.gpus[gpu_idx].as_ref() else {
+            return NV_ERR_GPU_UUID_NOT_FOUND;
+        };
         if page_size == 0 || !page_size.is_power_of_two() {
             return NvStatus::INVALID_ARGUMENT;
+        }
+        let gpu_id = gpu.desc.gpu_id;
+        let fb_size_bytes = gpu.desc.fb_size_bytes;
+        let overflow = gpu.pma_quarantine_overflow;
+        let mut pma_next_phys = gpu.pma_next_phys;
+        for &addr in pages {
+            let Some(end) = addr.checked_add(page_size) else {
+                return NvStatus::INVALID_ARGUMENT;
+            };
+            if addr == 0
+                || (addr & (page_size - 1)) != 0
+                || (fb_size_bytes != 0 && end > fb_size_bytes)
+            {
+                return NvStatus::INVALID_ARGUMENT;
+            }
+        }
+        if !overflow {
+            for &addr in pages {
+                let end = addr + page_size;
+                if Self::pma_range_overlaps_quarantined_pdb(
+                    &self.quarantined_pdbs,
+                    gpu_id,
+                    addr,
+                    end,
+                )
+                .is_some()
+                {
+                    continue;
+                }
+                Self::pma_return_extent(
+                    &mut self.pma_free_extents[gpu_idx],
+                    &mut pma_next_phys,
+                    addr,
+                    page_size,
+                );
+            }
+            if let Some(gpu) = self.gpus[gpu_idx].as_mut() {
+                gpu.pma_next_phys = pma_next_phys;
+            }
         }
         NvStatus::OK
     }
@@ -5592,5 +5917,153 @@ mod tests {
         reg.gpus[0].as_mut().unwrap().pma_next_phys = 0x100_0000;
         assert_eq!(reg.pma_alloc_pages(d, 0x1_0000, &mut pages), NvStatus::OK);
         assert_eq!(pages[0], 0x100_0000);
+    }
+
+    #[test]
+    fn memory_free_returns_internal_va_for_unmapped_allocs_only() {
+        let mut reg = UvmInterfaceRegistry::new(false, false);
+        let uuid = [0x91; 16];
+        reg.add_probed_gpu(UvmGpuDescriptor::tesla_v100_32gb(uuid))
+            .unwrap();
+        let (s, _) = reg.session_create().unwrap();
+        let d = reg.device_create(s, &uuid).unwrap();
+        let (vas, _) = reg
+            .address_space_create(d, 0x1000_0000, 0x1_0000_0000, false)
+            .unwrap();
+
+        // 12 sequential 64 MiB FB allocate/free cycles exceed the 512 MiB internal VA window
+        // and must all succeed because unmapped `memory_free` returns the internal VA.
+        let mut info = UvmGpuAllocInfo {
+            gpu_phys_offset: 0,
+            page_size: 0,
+            alignment: 0,
+            b_contiguous_phys_alloc: 0,
+            b_mem_grows_down: 0,
+            b_persistent_vidmem: 0,
+            h_phys_handle: 0,
+            b_unprotected: 0,
+        };
+        for _ in 0..12 {
+            let va = reg
+                .memory_alloc_fb(vas, 64 * 1024 * 1024, &mut info)
+                .expect("64 MiB FB alloc must reuse returned internal VA");
+            assert_eq!(reg.memory_free(vas, va), NvStatus::OK);
+        }
+
+        // Hardware-mapped spans must NOT return their internal VA in `memory_free` alone.
+        let va_hw = reg
+            .memory_alloc_sys(vas, 256 * 1024 * 1024, &mut info)
+            .unwrap();
+        reg.mark_alloc_hw_mapped(vas, va_hw);
+        assert_eq!(reg.memory_free(vas, va_hw), NvStatus::OK);
+        // Only 256 MiB remains in the 512 MiB window until explicit confirmed-unmap release.
+        let va_other = reg
+            .memory_alloc_fb(vas, 256 * 1024 * 1024, &mut info)
+            .unwrap();
+        assert_ne!(va_other, va_hw);
+        assert!(reg
+            .memory_alloc_fb(vas, 64 * 1024 * 1024, &mut info)
+            .is_err());
+        reg.release_internal_gpu_va(va_hw, 256 * 1024 * 1024);
+        let va_after = reg
+            .memory_alloc_fb(vas, 64 * 1024 * 1024, &mut info)
+            .expect("explicit confirmed-unmap release must restore internal VA");
+        assert_eq!(reg.memory_free(vas, va_other), NvStatus::OK);
+        assert_eq!(reg.memory_free(vas, va_after), NvStatus::OK);
+    }
+
+    #[test]
+    fn validate_external_alloc_range_rejects_overflow_without_placeholder_panic() {
+        let mut reg = UvmInterfaceRegistry::new(false, false);
+        let uuid = [0x92; 16];
+        reg.add_probed_gpu(UvmGpuDescriptor::tesla_v100_32gb(uuid))
+            .unwrap();
+        let (s, _) = reg.session_create().unwrap();
+        let d = reg.device_create(s, &uuid).unwrap();
+        let (vas, _) = reg
+            .address_space_create(d, 0x1000_0000, 0x1_0000_0000, false)
+            .unwrap();
+        let dm = reg.dup_memory(d, 0xc1d0_0001, 0xfeed_0009).unwrap();
+
+        // Offset + size overflow must return INVALID_ARGUMENT cleanly.
+        assert_eq!(
+            reg.validate_external_alloc_range(vas, dm, u64::MAX - 0xfff, 0x2000),
+            Err(NvStatus::INVALID_ARGUMENT)
+        );
+        // Large aligned non-overflowing offset that would overflow `0x200_0000 + offset`
+        // must succeed validation cleanly so FFI can apply real backing-bounds checks,
+        // and `get_external_alloc_phys_addrs` must return Err rather than panicking.
+        let high_aligned = u64::MAX - 0x100_ffff; // page-aligned (low 12 bits == 0)
+        assert_eq!(high_aligned & 0xfff, 0);
+        assert_eq!(
+            reg.validate_external_alloc_range(vas, dm, high_aligned, 0x1000),
+            Ok(())
+        );
+        assert_eq!(
+            reg.get_external_alloc_phys_addrs(vas, dm, high_aligned, 0x1000),
+            Err(NvStatus::INVALID_ARGUMENT)
+        );
+    }
+
+    #[test]
+    fn pma_free_pages_reuses_pool_while_excluding_quarantined_pdbs() {
+        let mut reg = UvmInterfaceRegistry::new(false, false);
+        let uuid = [0x93; 16];
+        let mut desc = UvmGpuDescriptor::tesla_v100(uuid, 0x1db5, 0x140_0000);
+        desc.gpu_id = 15;
+        desc.live_probe = true;
+        reg.add_probed_gpu(desc).unwrap();
+        reg.set_gpu_pma_base(&uuid, 0x100_0000);
+        let (s, _) = reg.session_create().unwrap();
+        let d = reg.device_create(s, &uuid).unwrap();
+        let (vas, _) = reg
+            .address_space_create(d, 0x1000_0000, 0x1_0000_0000, false)
+            .unwrap();
+
+        // Total PMA window is [0x100_0000 .. 0x140_0000) = 4 MiB = 64 x 64 KiB pages.
+        // Repeatedly allocate and free 32 x 64 KiB pages (2 MiB) 10 times (20 MiB total).
+        let mut batch = [0u64; 32];
+        for _ in 0..10 {
+            assert_eq!(reg.pma_alloc_pages(d, 0x1_0000, &mut batch), NvStatus::OK);
+            assert_eq!(reg.pma_free_pages(d, &batch, 0x1_0000), NvStatus::OK);
+        }
+
+        // Allocate two non-adjacent chunks so freeing the first uses `pma_free_extents` (not cursor rewind).
+        let mut first = [0u64; 2];
+        let mut second = [0u64; 2];
+        assert_eq!(reg.pma_alloc_pages(d, 0x1_0000, &mut first), NvStatus::OK);
+        assert_eq!(reg.pma_alloc_pages(d, 0x1_0000, &mut second), NvStatus::OK);
+        // Quarantine `first[0]` as an unstopped PDB and attempt to free `first`.
+        assert!(reg.quarantine_unstopped_pdb(vas, 15, first[0], 0x1_0000));
+        assert_eq!(reg.pma_free_pages(d, &first, 0x1_0000), NvStatus::OK);
+
+        // Next alloc must reuse `first[1]` (unquarantined), NEVER `first[0]` (quarantined).
+        let mut reused = [0u64; 1];
+        assert_eq!(reg.pma_alloc_pages(d, 0x1_0000, &mut reused), NvStatus::OK);
+        assert_eq!(reused[0], first[1]);
+        assert_ne!(reused[0], first[0]);
+    }
+
+    #[test]
+    fn gpu_uuid_lookup_prefers_latest_probe_and_exact_pci_cookie() {
+        let mut reg = UvmInterfaceRegistry::new(false, false);
+        let uuid_a = [0xa1; 16];
+        let mut desc_a = UvmGpuDescriptor::tesla_v100_32gb(uuid_a);
+        desc_a.gpu_id = 0x0000_b300;
+        desc_a.pci_dev_cookie = 0x1111_0000;
+        desc_a.live_probe = true;
+        reg.add_probed_gpu(desc_a).unwrap();
+
+        let uuid_b = [0xb2; 16];
+        let mut desc_b = UvmGpuDescriptor::tesla_v100_32gb(uuid_b);
+        desc_b.gpu_id = 0x0000_b300;
+        desc_b.pci_dev_cookie = 0x2222_0000;
+        desc_b.live_probe = true;
+        reg.add_probed_gpu(desc_b).unwrap();
+
+        assert_eq!(reg.gpu_uuid_by_id(0x0000_b300), Some(uuid_b));
+        assert_eq!(reg.gpu_uuid_for_pci(0x0000_b300, 0x2222_0000), Some(uuid_b));
+        assert_eq!(reg.gpu_uuid_for_pci(0x0000_b300, 0x1111_0000), Some(uuid_a));
+        assert_eq!(reg.gpu_uuid_for_pci(0x0000_b300, 0x3333_0000), None);
     }
 }

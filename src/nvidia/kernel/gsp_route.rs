@@ -3124,6 +3124,74 @@ fn pre_unmap_memory_dma(node: &Node, owner: u64, top: &[u8]) -> Option<u32> {
     }
 }
 
+/// Performs checked split-RM / GSP-RM page-table unmap + FB flush + TLB invalidation for
+/// `[va, va + size)` during implicit teardown (`RM_FREE` / client close) while `(client, space)`
+/// is still alive. Returns `None` when `gpu` has no active GA10x+ GSP-RM session, `Some(true)`
+/// when unmap + FB flush + TLB invalidation all confirmed cleanly, or `Some(false)` so RM
+/// quarantines the VA span and backing until GPU quiescence.
+#[inline(never)]
+pub(crate) fn unmap_dma_mapping_checked(
+    gpu: u32,
+    client: u32,
+    space: u32,
+    sparse: bool,
+    va: u64,
+    size: u64,
+) -> Option<bool> {
+    let g = ga10x::get(gpu)?;
+    if size == 0 {
+        return Some(true);
+    }
+    let va_aligned = va & !0xfff;
+    let total_pages = size.div_ceil(0x1000);
+    let Some(span_bytes) = total_pages.checked_mul(0x1000) else {
+        return Some(false);
+    };
+    let Some(va_end_excl) = va_aligned.checked_add(span_bytes) else {
+        return Some(false);
+    };
+    if va_aligned <= objs::KERNEL_CTX_VA_END && va_end_excl > objs::KERNEL_CTX_VA_START {
+        // Rejected by `map_dma_ga10x_no_flush`; no GA10x PTEs were installed here.
+        return Some(true);
+    }
+    let mut roots = [0u64; 8];
+    let root_count = if space != 0 {
+        if let Some(root) = objs::vas_root(g, client, space) {
+            roots[0] = root;
+            1
+        } else {
+            0
+        }
+    } else {
+        objs::default_vas_roots_for_client(g, client, &mut roots)
+    };
+    if root_count == 0 {
+        // No live kernel-managed VAS root found on an active GSP GPU: fail closed so RM
+        // retains quarantine rather than assuming cleanup succeeded.
+        return Some(false);
+    }
+    const MAX_UNMAP_CHUNK: u64 = 0x10_0000;
+    let mut all_confirmed = true;
+    for &root in &roots[..root_count] {
+        let mut done = 0u64;
+        let mut unmap_ok = true;
+        while done < total_pages {
+            let chunk = (total_pages - done).min(MAX_UNMAP_CHUNK);
+            let cur_va = va_aligned + (done << 12);
+            if g.mem.unmap4k_range_opt(root, cur_va, chunk, sparse).is_err() {
+                unmap_ok = false;
+                break;
+            }
+            done += chunk;
+        }
+        let flush_ok = g.mem.fb_flush().is_ok() && g.mem.tlb_invalidate(root).is_ok();
+        if !unmap_ok || !flush_ok {
+            all_confirmed = false;
+        }
+    }
+    Some(all_confirmed)
+}
+
 /// Records a host-side `NV_MEMORY_MAPPER` (`0x00fe`) instance allocated under a GA10x subdevice
 /// (`memmapperConstruct_IMPL` `0x250830`: `+0x00` `hSemaphoreSurface`, `+0x04` `maxQueueSize`,
 /// `+0x08` `hNotificationMemory`, `+0x10` `notificationOffset`).

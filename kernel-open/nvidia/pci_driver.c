@@ -35,8 +35,9 @@ extern int nv_rs_gpu_pm_verify_alive(void *storage);
 extern void nv_rs_modeset_notify_suspend(u32 gpu_id);
 extern void nv_rs_modeset_notify_resume(u32 gpu_id);
 #ifndef NV_RS_PCI_TEST_EDU
-extern bool nv_rs_uvm_bridge_gpu_uuid_by_id(u32 gpu_id, u8 *uuid_out);
-extern bool nv_rs_rmapi_mark_gpu_quiesced(u32 gpu_id, bool disconnected);
+extern bool nv_rs_uvm_bridge_gpu_uuid_by_id(u32 gpu_id, uintptr_t pci_dev_cookie, u8 *uuid_out);
+extern int nv_rs_rmapi_mark_gpu_quiesced(u32 gpu_id, u64 incarnation, bool disconnected);
+extern int nv_rs_rmapi_bind_gpu_incarnation(u32 gpu_id, u64 incarnation, bool adopt_pending);
 extern int nv_rs_rmapi_retry_pending_teardown(struct nv_rs_pci *pci);
 extern void nv_rs_uvm_notify_gpu_remove_uuid(const u8 *uuid);
 extern void nv_rs_uvm_release_retained_backing_uuid(const u8 *uuid);
@@ -53,8 +54,18 @@ struct nv_rs_unbound_uvm_gpu {
     bool pci_dma_quiesced;
     struct pci_dev *pdev;
     u32 gpu_id;
+    u64 incarnation;
     u8 uuid[16];
 };
+
+static u32 nv_rs_pdev_gpu_id(struct pci_dev *pdev)
+{
+    if (!pdev || !pdev->bus)
+        return U32_MAX;
+    return (((u32)pci_domain_nr(pdev->bus) & 0xffffu) << 16) |
+           ((u32)pdev->bus->number << 8) |
+           (u32)PCI_SLOT(pdev->devfn);
+}
 
 static DEFINE_MUTEX(nv_rs_unbound_uvm_work_lock);
 static DEFINE_MUTEX(nv_rs_unbound_uvm_lock);
@@ -83,6 +94,7 @@ static void nv_rs_unbound_uvm_work_fn(struct work_struct *work)
     for (i = 0; i < NV_RS_MAX_UNBOUND_UVM_GPUS; i++) {
         struct pci_dev *pdev = NULL;
         u32 gpu_id = U32_MAX;
+        u64 incarnation = 0;
         u8 uuid[16];
         bool has_uuid = false;
         bool disc = false;
@@ -92,6 +104,7 @@ static void nv_rs_unbound_uvm_work_fn(struct work_struct *work)
         if (nv_rs_unbound_uvm_gpus[i].used) {
             pdev = pci_dev_get(nv_rs_unbound_uvm_gpus[i].pdev);
             gpu_id = nv_rs_unbound_uvm_gpus[i].gpu_id;
+            incarnation = nv_rs_unbound_uvm_gpus[i].incarnation;
             has_uuid = nv_rs_unbound_uvm_gpus[i].has_uuid;
             if (has_uuid)
                 memcpy(uuid, nv_rs_unbound_uvm_gpus[i].uuid, sizeof(uuid));
@@ -111,7 +124,8 @@ static void nv_rs_unbound_uvm_work_fn(struct work_struct *work)
         }
 
         if (disc || dma_quiesced) {
-            if (nv_rs_rmapi_mark_gpu_quiesced(gpu_id, disc)) {
+            int qrc = nv_rs_rmapi_mark_gpu_quiesced(gpu_id, incarnation, disc);
+            if (qrc > 0) {
                 struct pci_dev *released = NULL;
 
                 if (has_uuid)
@@ -124,7 +138,8 @@ static void nv_rs_unbound_uvm_work_fn(struct work_struct *work)
                 mutex_unlock(&nv_rs_unbound_uvm_lock);
                 if (released)
                     pci_dev_put(released);
-            } else {
+            } else if (qrc < 0) {
+                /* Only allocation failures in record_quiesced use the short 100 ms retry. */
                 retry_oom = true;
             }
         }
@@ -174,8 +189,9 @@ static struct notifier_block nv_rs_pci_bus_nb = {
     .notifier_call = nv_rs_pci_bus_notify,
 };
 
-static void nv_rs_unbound_uvm_track(struct pci_dev *pdev, u32 gpu_id, const u8 *uuid,
-                                    bool pci_dma_quiesced)
+static void nv_rs_unbound_uvm_track(struct pci_dev *pdev, u32 gpu_id, u64 incarnation,
+                                    const u8 *uuid, bool pci_dma_quiesced, bool oom_retry,
+                                    bool disc_already_tried)
 {
     int i, free_slot = -1;
     bool tracked = false;
@@ -188,6 +204,7 @@ static void nv_rs_unbound_uvm_track(struct pci_dev *pdev, u32 gpu_id, const u8 *
     for (i = 0; i < NV_RS_MAX_UNBOUND_UVM_GPUS; i++) {
         if (nv_rs_unbound_uvm_gpus[i].used && nv_rs_unbound_uvm_gpus[i].pdev == pdev) {
             nv_rs_unbound_uvm_gpus[i].gpu_id = gpu_id;
+            nv_rs_unbound_uvm_gpus[i].incarnation = incarnation;
             if (uuid) {
                 memcpy(nv_rs_unbound_uvm_gpus[i].uuid, uuid,
                        sizeof(nv_rs_unbound_uvm_gpus[i].uuid));
@@ -198,7 +215,6 @@ static void nv_rs_unbound_uvm_track(struct pci_dev *pdev, u32 gpu_id, const u8 *
             if (disc)
                 nv_rs_unbound_uvm_gpus[i].disconnected = true;
             disc = nv_rs_unbound_uvm_gpus[i].disconnected;
-            pci_dma_quiesced = nv_rs_unbound_uvm_gpus[i].pci_dma_quiesced;
             tracked = true;
             break;
         }
@@ -212,6 +228,7 @@ static void nv_rs_unbound_uvm_track(struct pci_dev *pdev, u32 gpu_id, const u8 *
         nv_rs_unbound_uvm_gpus[free_slot].pci_dma_quiesced = pci_dma_quiesced;
         nv_rs_unbound_uvm_gpus[free_slot].pdev = pci_dev_get(pdev);
         nv_rs_unbound_uvm_gpus[free_slot].gpu_id = gpu_id;
+        nv_rs_unbound_uvm_gpus[free_slot].incarnation = incarnation;
         if (uuid)
             memcpy(nv_rs_unbound_uvm_gpus[free_slot].uuid, uuid,
                    sizeof(nv_rs_unbound_uvm_gpus[free_slot].uuid));
@@ -221,48 +238,54 @@ static void nv_rs_unbound_uvm_track(struct pci_dev *pdev, u32 gpu_id, const u8 *
         tracked = true;
     }
     mutex_unlock(&nv_rs_unbound_uvm_lock);
-    if (tracked)
-        mod_delayed_work(system_wq, &nv_rs_unbound_uvm_work,
-                         (disc || pci_dma_quiesced) ? 0 : msecs_to_jiffies(1000));
+    if (tracked) {
+        unsigned long delay;
+        if (oom_retry)
+            delay = msecs_to_jiffies(100);
+        else if (disc && !disc_already_tried)
+            delay = 0;
+        else
+            delay = msecs_to_jiffies(1000);
+        mod_delayed_work(system_wq, &nv_rs_unbound_uvm_work, delay);
+    }
 }
 
-static void nv_rs_unbound_uvm_reconcile_on_probe(struct pci_dev *pdev, u32 gpu_id)
+/* Reconciles any older unbound pci_dev at the same BDF (`gpu_id`) BEFORE probing a
+ * replacement device. Returns 0 only when no older incarnation at `gpu_id` remains
+ * unretired; returns -EBUSY otherwise so slot reuse cannot proceed while an older
+ * recovery record is still pending. */
+static int nv_rs_unbound_uvm_reconcile_slot_on_probe(struct pci_dev *pdev, u32 gpu_id)
 {
+    bool busy = false;
+    bool retry_oom = false;
     int i;
 
     if (!pdev || gpu_id == U32_MAX)
-        return;
+        return 0;
     mutex_lock(&nv_rs_unbound_uvm_work_lock);
     for (i = 0; i < NV_RS_MAX_UNBOUND_UVM_GPUS; i++) {
         struct pci_dev *old_pdev = NULL;
         u32 old_gpu_id = U32_MAX;
+        u64 old_incarnation = 0;
         u8 old_uuid[16];
         bool old_has_uuid = false;
-        bool same_pdev = false;
         bool old_disconnected = false;
         bool old_dma_quiesced = false;
 
         mutex_lock(&nv_rs_unbound_uvm_lock);
-        if (nv_rs_unbound_uvm_gpus[i].used) {
-            if (nv_rs_unbound_uvm_gpus[i].pdev == pdev) {
-                old_pdev = nv_rs_unbound_uvm_gpus[i].pdev;
-                memset(&nv_rs_unbound_uvm_gpus[i], 0, sizeof(nv_rs_unbound_uvm_gpus[i]));
-                same_pdev = true;
-            } else if (nv_rs_unbound_uvm_gpus[i].gpu_id == gpu_id) {
-                old_pdev = pci_dev_get(nv_rs_unbound_uvm_gpus[i].pdev);
-                old_gpu_id = nv_rs_unbound_uvm_gpus[i].gpu_id;
-                old_has_uuid = nv_rs_unbound_uvm_gpus[i].has_uuid;
-                if (old_has_uuid)
-                    memcpy(old_uuid, nv_rs_unbound_uvm_gpus[i].uuid, sizeof(old_uuid));
-                old_disconnected = nv_rs_unbound_uvm_gpus[i].disconnected;
-                old_dma_quiesced = nv_rs_unbound_uvm_gpus[i].pci_dma_quiesced;
-            }
+        if (nv_rs_unbound_uvm_gpus[i].used &&
+            nv_rs_unbound_uvm_gpus[i].pdev != pdev &&
+            nv_rs_unbound_uvm_gpus[i].gpu_id == gpu_id) {
+            old_pdev = pci_dev_get(nv_rs_unbound_uvm_gpus[i].pdev);
+            old_gpu_id = nv_rs_unbound_uvm_gpus[i].gpu_id;
+            old_incarnation = nv_rs_unbound_uvm_gpus[i].incarnation;
+            old_has_uuid = nv_rs_unbound_uvm_gpus[i].has_uuid;
+            if (old_has_uuid)
+                memcpy(old_uuid, nv_rs_unbound_uvm_gpus[i].uuid, sizeof(old_uuid));
+            old_disconnected = nv_rs_unbound_uvm_gpus[i].disconnected;
+            old_dma_quiesced = nv_rs_unbound_uvm_gpus[i].pci_dma_quiesced;
         }
         mutex_unlock(&nv_rs_unbound_uvm_lock);
-        if (same_pdev) {
-            pci_dev_put(old_pdev);
-            continue;
-        }
         if (!old_pdev)
             continue;
         if (!old_disconnected && nv_rs_pci_confirmed_disconnected(old_pdev)) {
@@ -272,24 +295,83 @@ static void nv_rs_unbound_uvm_reconcile_on_probe(struct pci_dev *pdev, u32 gpu_i
                 nv_rs_unbound_uvm_gpus[i].disconnected = true;
             mutex_unlock(&nv_rs_unbound_uvm_lock);
         }
-        if ((old_disconnected || old_dma_quiesced) &&
-            nv_rs_rmapi_mark_gpu_quiesced(old_gpu_id, old_disconnected)) {
-            struct pci_dev *released = NULL;
+        if (old_disconnected || old_dma_quiesced) {
+            int qrc = nv_rs_rmapi_mark_gpu_quiesced(old_gpu_id, old_incarnation, old_disconnected);
+            if (qrc > 0) {
+                struct pci_dev *released = NULL;
 
-            if (old_has_uuid)
-                nv_rs_uvm_release_retained_backing_uuid(old_uuid);
-            mutex_lock(&nv_rs_unbound_uvm_lock);
-            if (nv_rs_unbound_uvm_gpus[i].used && nv_rs_unbound_uvm_gpus[i].pdev == old_pdev) {
-                released = nv_rs_unbound_uvm_gpus[i].pdev;
-                memset(&nv_rs_unbound_uvm_gpus[i], 0, sizeof(nv_rs_unbound_uvm_gpus[i]));
+                if (old_has_uuid)
+                    nv_rs_uvm_release_retained_backing_uuid(old_uuid);
+                mutex_lock(&nv_rs_unbound_uvm_lock);
+                if (nv_rs_unbound_uvm_gpus[i].used && nv_rs_unbound_uvm_gpus[i].pdev == old_pdev) {
+                    released = nv_rs_unbound_uvm_gpus[i].pdev;
+                    memset(&nv_rs_unbound_uvm_gpus[i], 0, sizeof(nv_rs_unbound_uvm_gpus[i]));
+                }
+                mutex_unlock(&nv_rs_unbound_uvm_lock);
+                if (released)
+                    pci_dev_put(released);
+            } else {
+                busy = true;
+                if (qrc < 0)
+                    retry_oom = true;
             }
-            mutex_unlock(&nv_rs_unbound_uvm_lock);
-            if (released)
-                pci_dev_put(released);
+        } else {
+            busy = true;
         }
         pci_dev_put(old_pdev);
     }
     mutex_unlock(&nv_rs_unbound_uvm_work_lock);
+    if (busy) {
+        mod_delayed_work(system_wq, &nv_rs_unbound_uvm_work,
+                         msecs_to_jiffies(retry_oom ? 100 : 1000));
+        return -EBUSY;
+    }
+    return 0;
+}
+
+/* Binds the new probe incarnation into RMAPI and clears any same-pdev unbound entry. */
+static int nv_rs_unbound_uvm_adopt_on_probe(struct pci_dev *pdev, u32 gpu_id, u64 incarnation)
+{
+    struct pci_dev *released = NULL;
+    bool same_pdev = false;
+    bool other_pending = false;
+    int same_idx = -1;
+    int i, rc;
+
+    if (!pdev || gpu_id == U32_MAX)
+        return 0;
+    mutex_lock(&nv_rs_unbound_uvm_work_lock);
+    mutex_lock(&nv_rs_unbound_uvm_lock);
+    for (i = 0; i < NV_RS_MAX_UNBOUND_UVM_GPUS; i++) {
+        if (!nv_rs_unbound_uvm_gpus[i].used)
+            continue;
+        if (nv_rs_unbound_uvm_gpus[i].pdev == pdev) {
+            same_pdev = true;
+            same_idx = i;
+        } else if (nv_rs_unbound_uvm_gpus[i].gpu_id == gpu_id) {
+            other_pending = true;
+        }
+    }
+    mutex_unlock(&nv_rs_unbound_uvm_lock);
+    if (other_pending) {
+        mutex_unlock(&nv_rs_unbound_uvm_work_lock);
+        return -EBUSY;
+    }
+    rc = nv_rs_rmapi_bind_gpu_incarnation(gpu_id, incarnation, same_pdev);
+    if (rc == 0 && same_idx >= 0) {
+        mutex_lock(&nv_rs_unbound_uvm_lock);
+        if (nv_rs_unbound_uvm_gpus[same_idx].used &&
+            nv_rs_unbound_uvm_gpus[same_idx].pdev == pdev) {
+            released = nv_rs_unbound_uvm_gpus[same_idx].pdev;
+            memset(&nv_rs_unbound_uvm_gpus[same_idx], 0,
+                   sizeof(nv_rs_unbound_uvm_gpus[same_idx]));
+        }
+        mutex_unlock(&nv_rs_unbound_uvm_lock);
+    }
+    mutex_unlock(&nv_rs_unbound_uvm_work_lock);
+    if (released)
+        pci_dev_put(released);
+    return rc;
 }
 
 static void nv_rs_unbound_uvm_cleanup_all(void)
@@ -434,6 +516,17 @@ static int nv_rs_probe(struct pci_dev *pdev, const struct pci_device_id *id)
                  pdev->subsystem_vendor, pdev->subsystem_device);
         return -ENODEV;
     }
+#ifndef NV_RS_PCI_TEST_EDU
+    /* Refuse same-slot reuse until any older unbound incarnation at this BDF
+     * has retired its recovery record cleanly. */
+    error = nv_rs_unbound_uvm_reconcile_slot_on_probe(pdev, nv_rs_pdev_gpu_id(pdev));
+    if (error) {
+        dev_warn(&pdev->dev,
+                 "deferring probe while prior unbound GPU incarnation at this slot has pending recovery (%d)\n",
+                 error);
+        return error;
+    }
+#endif
     error = nv_rs_pci_open(pdev, &lease);
     if (error) return error;
     nv_rs_sriov_maybe_unhide_msix(pdev);
@@ -464,7 +557,13 @@ static int nv_rs_probe(struct pci_dev *pdev, const struct pci_device_id *id)
     }
     pci_set_drvdata(pdev, owner);
 #ifndef NV_RS_PCI_TEST_EDU
-    nv_rs_unbound_uvm_reconcile_on_probe(pdev, nv_rs_pci_gpu_id(lease));
+    error = nv_rs_unbound_uvm_adopt_on_probe(pdev, nv_rs_pci_gpu_id(lease),
+                                             nv_rs_pci_incarnation(lease));
+    if (error) {
+        pci_set_drvdata(pdev, NULL);
+        nv_rs_gpu_owner_remove(owner);
+        return error;
+    }
 #endif
     /* RM API inventory (NV_ESC_CARD_INFO, probed ids). Failure only hides the GPU there. */
     error = nv_rs_rmapi_node_gpu_add(pdev, info.boot0);
@@ -537,6 +636,7 @@ static void nv_rs_remove(struct pci_dev *pdev)
 #ifndef NV_RS_PCI_TEST_EDU
     struct nv_rs_pci *pci = NULL;
     u32 gpu_id = U32_MAX;
+    u64 incarnation = 0;
     u8 gpu_uuid[16];
     bool has_uuid = false;
     int pci_quiesce = 0;
@@ -546,8 +646,9 @@ static void nv_rs_remove(struct pci_dev *pdev)
     pci = nv_rs_gpu_owner_pci_get(owner);
     if (pci) {
         gpu_id = nv_rs_pci_gpu_id(pci);
+        incarnation = nv_rs_pci_incarnation(pci);
         if (gpu_id != U32_MAX)
-            has_uuid = nv_rs_uvm_bridge_gpu_uuid_by_id(gpu_id, gpu_uuid);
+            has_uuid = nv_rs_uvm_bridge_gpu_uuid_by_id(gpu_id, (uintptr_t)pdev, gpu_uuid);
         nv_rs_pci_put(pci);
     }
 #endif
@@ -592,13 +693,15 @@ static void nv_rs_remove(struct pci_dev *pdev)
         nv_rs_uvm_notify_gpu_remove_uuid(gpu_uuid);
     pci_quiesce = nv_rs_gpu_owner_remove_quiesce(owner, gpu_id != U32_MAX);
     if (gpu_id != U32_MAX) {
-        if (pci_quiesce > 0 &&
-            nv_rs_rmapi_mark_gpu_quiesced(gpu_id, pci_quiesce == 2)) {
+        int qrc = (pci_quiesce > 0)
+                      ? nv_rs_rmapi_mark_gpu_quiesced(gpu_id, incarnation, pci_quiesce == 2)
+                      : 0;
+        if (qrc > 0) {
             if (has_uuid)
                 nv_rs_uvm_release_retained_backing_uuid(gpu_uuid);
         } else {
-            nv_rs_unbound_uvm_track(pdev, gpu_id, has_uuid ? gpu_uuid : NULL,
-                                    pci_quiesce == 1);
+            nv_rs_unbound_uvm_track(pdev, gpu_id, incarnation, has_uuid ? gpu_uuid : NULL,
+                                    pci_quiesce == 1, qrc < 0, pci_quiesce == 2);
         }
     }
 #else

@@ -3733,7 +3733,13 @@ impl<A: RmAlloc> Table<A> {
                 let _ = self.remove_dma_mapping_at(i);
                 continue;
             }
-            if engine.unmap_default_vram(m.gpu, m.base, m.mapped_size) {
+            let dma_sparse = m.dma != handle
+                && matches!(
+                    self.find(client, m.dma).map(|o| o.backing),
+                    Some(Backing::Virtual { sparse: true, .. })
+                );
+            if engine.unmap_dma_mapping(m.gpu, m.client, m.space, dma_sparse, m.base, m.mapped_size)
+            {
                 if let Some(removed) = self.remove_dma_mapping_at(i) {
                     if let Some(b) = removed.backing {
                         self.release_if_unreferenced(b, os);
@@ -3854,6 +3860,12 @@ impl<A: RmAlloc> Table<A> {
     ) -> Option<(usize, Option<DmaMapping>)> {
         let span = size.max(0x1000);
         let last = base.checked_add(span - 1)?;
+        // Reject a zero-length physical DMA mapping or replacement before removing any
+        // previous live mapping; keep `mapped_size == 0` valid only for genuinely software-only
+        // records (`backing.is_none()` and not replacing a live hardware-mapped entry).
+        if mapped_size == 0 && backing.is_some() {
+            return None;
+        }
         if mapped_size > 0
             && (self.has_quarantined_dma_va(gpu, pdb, base, mapped_size)
                 || self.has_conflicting_dma_overlap(client, space, gpu, pdb, base, mapped_size))
@@ -3861,6 +3873,20 @@ impl<A: RmAlloc> Table<A> {
             return None;
         }
         let key = dma_base_key(base);
+        if mapped_size == 0 {
+            let replaces_hw = self.dma_mappings.iter().flatten().any(|m| {
+                !m.quarantined
+                    && m.client == client
+                    && m.space == space
+                    && m.gpu == gpu
+                    && m.pdb == pdb
+                    && m.base == base
+                    && m.mapped_size > 0
+            });
+            if replaces_hw {
+                return None;
+            }
+        }
         let mut prev = None;
         loop {
             let existing = if self.dma_index.is_active() {

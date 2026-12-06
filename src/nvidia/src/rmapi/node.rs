@@ -1577,6 +1577,11 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 backing,
                 Backing::System { .. } | Backing::UserPages { .. } | Backing::Video { .. }
             );
+            // Reject an empty physical DMA range (e.g. page-aligned offset == backing size)
+            // BEFORE replacing or removing any existing mapping at the same VA.
+            if installs_hw_ptes && aligned_len == 0 {
+                return status::INVALID_ARGUMENT;
+            }
             let record_mapped_size = if installs_hw_ptes { aligned_len } else { 0 };
             let mem_backing_ref = memory::DmaBackingRef::from_object(&mem);
             let (aligned_va, reply_va, dma_slot, prev_dma) = if let Some(va) = fixed_reply_va {

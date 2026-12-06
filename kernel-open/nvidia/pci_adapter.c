@@ -145,10 +145,24 @@ struct nv_rs_pci {
     unsigned int dma_bits;
     unsigned int dma_users;
     bool dma_widen_warned;
+    u64 incarnation;
 #ifndef NV_RS_PCI_HOST_FIXTURE
     atomic_t pm_resuming;
 #endif
 };
+#ifdef NV_RS_PCI_HOST_FIXTURE
+static u64 nv_rs_pci_incarnation_seq;
+static u64 nv_rs_next_pci_incarnation(void)
+{
+    return ++nv_rs_pci_incarnation_seq;
+}
+#else
+static atomic64_t nv_rs_pci_incarnation_seq = ATOMIC64_INIT(0);
+static u64 nv_rs_next_pci_incarnation(void)
+{
+    return (u64)atomic64_inc_return(&nv_rs_pci_incarnation_seq);
+}
+#endif
 static int nv_rs_pci_quiesce_dma_locked(struct nv_rs_pci *p);
 
 /* A failed Devinit owns at most one entry per PCI function. Keeping the
@@ -201,6 +215,10 @@ struct device *nv_rs_pci_device(struct nv_rs_pci *p)
 void *nv_rs_pci_pdev(struct nv_rs_pci *p)
 {
     return p ? (void *)p->pdev : NULL;
+}
+u64 nv_rs_pci_incarnation(struct nv_rs_pci *p)
+{
+    return p ? p->incarnation : 0;
 }
 bool nv_rs_pci_is_removed(struct nv_rs_pci *p)
 {
@@ -674,6 +692,7 @@ int nv_rs_pci_open(struct pci_dev *pdev, struct nv_rs_pci **out)
 #endif
     p = kzalloc(sizeof(*p), GFP_KERNEL);
     if (!p) return -ENOMEM;
+    p->incarnation = nv_rs_next_pci_incarnation();
     p->pdev = pci_dev_get(pdev);
     error = pci_enable_device_mem(pdev);
     if (error) goto fail_reference;

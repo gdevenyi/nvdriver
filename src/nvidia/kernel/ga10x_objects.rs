@@ -402,6 +402,24 @@ pub(crate) fn vas_root(g: &Ga10xGpu, client: u32, handle: u32) -> Option<u64> {
         .find(|v| v.client == client && v.handle == handle && v.root != 0)
         .map(|v| v.root)
 }
+
+/// Collects all live implicit device-default VA-space roots (`hVASpace == 0`, keyed by
+/// `DEV_DEFAULT_VAS_BASE`) belonging to `client` on `g`.
+pub(crate) fn default_vas_roots_for_client(g: &Ga10xGpu, client: u32, out: &mut [u64]) -> usize {
+    let mut count = 0usize;
+    for v in g.objs.vas.iter() {
+        if v.client == client
+            && v.root != 0
+            && (v.gsp_handle & 0xff00_0000) == DEV_DEFAULT_VAS_BASE
+        {
+            if count < out.len() {
+                out[count] = v.root;
+                count += 1;
+            }
+        }
+    }
+    count
+}
 /// Base of kernel-internal `FERMI_VASPACE_A` handles backing each `Device`'s implicit default VA
 /// space (`hVASpace == 0`, used by standalone RM channels such as NVENC/NVDEC). Each slot uses a
 /// distinct `DEV_DEFAULT_VAS_BASE + slot + 1` handle so clients with multiple devices never collide.

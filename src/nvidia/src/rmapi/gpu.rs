@@ -127,6 +127,33 @@ pub const fn is_dedicated_userd_boot0(boot0: u32) -> bool {
     )
 }
 
+/// Selects the non-GSP BAR1 window `(phys_base, size)` available to kernel modeset/framebuffer
+/// mappings, denying access on dedicated-USERD Maxwell/Pascal chips whenever `runtime_engines`
+/// is enabled or a dedicated USERD BAR1 binding is already active.
+pub const fn select_modeset_bar1_window(
+    boot0: u32,
+    runtime_engines: bool,
+    pascal_userd_bar1_active: bool,
+    bar1_phys: u64,
+    bar1_size: u64,
+    bar1_identity_base: u64,
+    bar1_identity_bytes: u64,
+) -> Option<(u64, u64)> {
+    if pascal_userd_bar1_active {
+        return None;
+    }
+    if is_dedicated_userd_boot0(boot0) && runtime_engines {
+        return None;
+    }
+    if bar1_identity_bytes != 0 && bar1_phys != 0 {
+        return Some((
+            bar1_phys.saturating_add(bar1_identity_base),
+            bar1_identity_bytes,
+        ));
+    }
+    Some((bar1_phys, bar1_size))
+}
+
 pub const CMD_NUM_SUBDEVICES: u32 = 0x80_0280;
 pub const CMD_GPU_GET_SUBDEVICE_MASKS: u32 = 0x80_0281;
 pub const CMD_GPU_SET_DISPLAY_OWNER: u32 = 0x80_0282;

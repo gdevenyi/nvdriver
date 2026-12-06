@@ -669,6 +669,22 @@ pub trait Engine {
     fn unmap_default_vram(&mut self, _gpu: u32, _va: u64, _size: u64) -> bool {
         true
     }
+
+    /// Unmaps `[va, va + size)` for a specific `(gpu, client, space, sparse)` DMA mapping during
+    /// teardown (such as implicit `RM_FREE`). Defaults to [`Self::unmap_default_vram`]; split-RM
+    /// / GSP-RM engines override this to perform checked page-table unmap + FB flush + TLB
+    /// invalidation while the mapping identity is still available.
+    fn unmap_dma_mapping(
+        &mut self,
+        gpu: u32,
+        _client: u32,
+        _space: u32,
+        _sparse: bool,
+        va: u64,
+        size: u64,
+    ) -> bool {
+        self.unmap_default_vram(gpu, va, size)
+    }
 }
 
 /// Outcome of programming a default-VAS DMA mapping into hardware page tables.
@@ -3066,7 +3082,10 @@ impl<A: RmAlloc> Table<A> {
         if enable && skip_submit && skip_enable {
             return status::INVALID_ARGUMENT;
         }
-        if self.member_count(client, handle) == 0 || (group.in_use && !group.schedule_pending) {
+        let any_reenable_pending = self.members(client, handle).any(|ch| ch.reenable_on_bind);
+        if self.member_count(client, handle) == 0
+            || (group.in_use && !group.schedule_pending && (!any_reenable_pending || skip_enable))
+        {
             return status::OK;
         }
         if !enable || skip_submit {
@@ -3075,7 +3094,11 @@ impl<A: RmAlloc> Table<A> {
             return status::NOT_SUPPORTED;
         }
         let (was_in_use, was_schedule_pending) = (group.in_use, group.schedule_pending);
-        let group_was_pending = was_in_use && was_schedule_pending;
+        // Once a group is already in use (whether retrying a timed-out submission or servicing
+        // a channel stopped externally with `reenable_on_bind`), already-staged members keep
+        // their prior bind/enable/disable-ref state while un-staged or stopped members are
+        // staged when `!skip_enable`.
+        let group_was_active = was_in_use;
         // Internal control 0xa06c0201 (`_nv039891rm` -> `_nv028266rm` -> `_nv028267rm`):
         // per channel in list order bind, enable and runlist membership; one flush for
         // the whole group. On a retry after `schedule_pending`, already-staged members keep
@@ -3115,8 +3138,8 @@ impl<A: RmAlloc> Table<A> {
             if channel.reenable_on_bind {
                 set_bit(&mut was_reenable_on_bind, touched);
             }
-            let need_bind = !(group_was_pending && channel.bound && channel.on_runlist);
-            let need_enable = !skip_enable && !(group_was_pending && channel.enable_staged);
+            let need_bind = !(group_was_active && channel.bound && channel.on_runlist);
+            let need_enable = !skip_enable && !(group_was_active && channel.enable_staged);
             if need_bind {
                 let Ok(word) =
                     fifo::ccsr_binding(channel.instance.address, channel.instance.aperture)
@@ -4554,25 +4577,19 @@ impl<A: RmAlloc> Table<A> {
 
     /// Reflects a hardware channel disable+eviction performed by `stop_channel_context`
     /// (e.g. UVM registration rollback on failed TLB flush) into RM scheduling state:
-    /// clears `context_bound`, marks any previously scheduled channel disabled with
-    /// `reenable_on_bind = true`, and flags `group.schedule_pending` on in-use groups so
-    /// either a successful registration retry or an explicit `CMD_SCHEDULE` restores it.
+    /// clears `context_bound`, marks any previously enabled channel disabled with
+    /// `reenable_on_bind = true` while preserving `enable_staged` on channels that were
+    /// already disabled by a remaining disable reference. Does not overload
+    /// `group.schedule_pending` (which tracks unconfirmed runlist submissions independently).
     pub fn mark_channel_stopped_evicted(&mut self, client: u32, channel: u32) -> bool {
         let Some(ch) = self.channel_mut(client, channel) else {
             return false;
         };
         ch.context_bound = false;
-        let group_handle = ch.group;
-        let was_scheduled = ch.enabled || ch.enable_staged || ch.reenable_on_bind;
-        if was_scheduled {
+        if ch.enabled || ch.reenable_on_bind {
             ch.enabled = false;
             ch.enable_staged = false;
             ch.reenable_on_bind = true;
-            if let Some(group) = self.group_mut(client, group_handle) {
-                if group.in_use {
-                    group.schedule_pending = true;
-                }
-            }
         }
         true
     }
@@ -4585,30 +4602,18 @@ impl<A: RmAlloc> Table<A> {
     }
 
     /// Records that a channel disabled by `stop_channel_context` has been hardware re-enabled
-    /// after a successful UVM registration retry, clearing `group.schedule_pending` once every
-    /// non-retired member of the group is staged again.
+    /// after a successful UVM registration retry. Preserves `group.schedule_pending` so an
+    /// unconfirmed runlist submission is only cleared after a confirmed submission in `schedule`.
     pub fn mark_channel_reenabled(&mut self, client: u32, channel: u32) -> bool {
-        let group_handle = match self.channel_mut(client, channel) {
+        match self.channel_mut(client, channel) {
             Some(ch) => {
                 ch.enabled = true;
                 ch.enable_staged = true;
                 ch.reenable_on_bind = false;
-                ch.group
+                true
             }
-            None => return false,
-        };
-        let all_staged = self
-            .channels
-            .iter()
-            .flatten()
-            .filter(|ch| !ch.retire_pending && ch.client == client && ch.group == group_handle)
-            .all(|ch| ch.enable_staged);
-        if all_staged {
-            if let Some(group) = self.group_mut(client, group_handle) {
-                group.schedule_pending = false;
-            }
+            None => false,
         }
-        true
     }
 
     /// What `nvGpuOpsRetainChannel` reads of a user channel.
@@ -6398,7 +6403,7 @@ mod unit_tests {
         assert!(!ch.enable_staged);
         assert!(ch.reenable_on_bind);
         assert!(t1.channel_needs_reenable_on_bind(client, chan));
-        assert!(t1.group(client, group).unwrap().schedule_pending);
+        assert!(!t1.group(client, group).unwrap().schedule_pending);
 
         // Repeated stop preserves reenable_on_bind across multiple failed flush retries.
         assert!(t1.mark_channel_stopped_evicted(client, chan));
@@ -6426,5 +6431,100 @@ mod unit_tests {
         assert!(ch2.enable_staged);
         assert!(!ch2.reenable_on_bind);
         assert!(!t2.group(client, group).unwrap().schedule_pending);
+
+        // Path C: already-disabled channel with remaining disable ref preserves `enable_staged`
+        // across `mark_channel_stopped_evicted` so a submit retry does not consume another ref.
+        let mut t3 = Table::new();
+        seed_group_and_channel(&mut t3, client, group, chan);
+        t3.channel_mut(client, chan).unwrap().disables = 2;
+        let mut eng3 = ScheduleRetryEngine::new(Some(NvStatus(0x65)));
+        assert_eq!(
+            t3.schedule(&mut eng3, &resolver, client, group, &[1, 0, 0]),
+            NvStatus(0x65)
+        );
+        assert_eq!(t3.channel(client, chan).unwrap().disables, 1);
+        assert!(!t3.channel(client, chan).unwrap().enabled);
+        assert!(t3.channel(client, chan).unwrap().enable_staged);
+        assert!(t3.group(client, group).unwrap().schedule_pending);
+
+        assert!(t3.mark_channel_stopped_evicted(client, chan));
+        assert!(
+            t3.channel(client, chan).unwrap().enable_staged,
+            "already-disabled channel must preserve enable_staged"
+        );
+        assert!(!t3.channel(client, chan).unwrap().reenable_on_bind);
+        eng3.fail_submit = None;
+        assert_eq!(
+            t3.schedule(&mut eng3, &resolver, client, group, &[1, 0, 0]),
+            status::OK
+        );
+        assert_eq!(
+            t3.channel(client, chan).unwrap().disables,
+            1,
+            "retry after stop must not consume the remaining disable reference"
+        );
+        assert!(!t3.channel(client, chan).unwrap().enabled);
+        assert!(!t3.group(client, group).unwrap().schedule_pending);
+
+        // Path D: submit-only `[1, 0, 1]` clears `schedule_pending` without clearing
+        // `reenable_on_bind`; subsequent `[1, 0, 0]` must still re-enable the channel.
+        let mut t4 = Table::new();
+        seed_group_and_channel(&mut t4, client, group, chan);
+        let mut eng4 = ScheduleRetryEngine::new(Some(NvStatus(0x65)));
+        assert_eq!(
+            t4.schedule(&mut eng4, &resolver, client, group, &[1, 0, 0]),
+            NvStatus(0x65)
+        );
+        assert!(t4.channel(client, chan).unwrap().enabled);
+        assert!(t4.group(client, group).unwrap().schedule_pending);
+        assert!(t4.mark_channel_stopped_evicted(client, chan));
+        assert!(t4.channel(client, chan).unwrap().reenable_on_bind);
+
+        eng4.fail_submit = None;
+        let enables_before = eng4.enables;
+        assert_eq!(
+            t4.schedule(&mut eng4, &resolver, client, group, &[1, 0, 1]),
+            status::OK
+        );
+        assert_eq!(eng4.enables, enables_before);
+        assert!(!t4.group(client, group).unwrap().schedule_pending);
+        assert!(t4.channel(client, chan).unwrap().reenable_on_bind);
+        assert!(!t4.channel(client, chan).unwrap().enabled);
+
+        assert_eq!(
+            t4.schedule(&mut eng4, &resolver, client, group, &[1, 0, 0]),
+            status::OK
+        );
+        assert_eq!(eng4.enables, enables_before + 1);
+        assert!(t4.channel(client, chan).unwrap().enabled);
+        assert!(!t4.channel(client, chan).unwrap().reenable_on_bind);
+
+        // Path E: `mark_channel_reenabled` must NOT clear an unconfirmed runlist submission
+        // (`schedule_pending`); a later `CMD_SCHEDULE` must still resubmit the runlist.
+        let mut t5 = Table::new();
+        seed_group_and_channel(&mut t5, client, group, chan);
+        let mut eng5 = ScheduleRetryEngine::new(Some(NvStatus(0x65)));
+        assert_eq!(
+            t5.schedule(&mut eng5, &resolver, client, group, &[1, 0, 0]),
+            NvStatus(0x65)
+        );
+        assert!(t5.group(client, group).unwrap().schedule_pending);
+        assert!(t5.mark_channel_stopped_evicted(client, chan));
+        assert!(t5.mark_channel_reenabled(client, chan));
+        assert!(
+            t5.group(client, group).unwrap().schedule_pending,
+            "UVM channel re-enable must not clear an unconfirmed runlist submission"
+        );
+        eng5.fail_submit = None;
+        let enables_before_resubmit = eng5.enables;
+        let submits_before_resubmit = eng5.submits;
+        assert_eq!(
+            t5.schedule(&mut eng5, &resolver, client, group, &[1, 0, 0]),
+            status::OK
+        );
+        assert_eq!(eng5.enables, enables_before_resubmit);
+        assert_eq!(eng5.submits, submits_before_resubmit + 1);
+        assert_eq!(eng5.emitted_channels, 1);
+        assert!(!t5.group(client, group).unwrap().schedule_pending);
     }
 }
