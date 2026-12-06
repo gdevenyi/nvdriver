@@ -148,6 +148,41 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_register_gpu(
     }
 }
 
+/// Reclaims quarantined UVM sysmem allocation records for `gpu_id` once the GPU has been
+/// deactivated/quiesced.
+///
+/// # Safety
+/// Caller must hold `nv_rs_rm_api_lock`.
+#[inline(never)]
+#[allow(dead_code)]
+pub(crate) unsafe fn reclaim_quarantined_allocs_for_gpu(gpu_id: u32) {
+    unsafe {
+        iface_mut().reclaim_quarantined_allocs_for_gpu(gpu_id);
+    }
+}
+
+#[inline(never)]
+unsafe fn reclaim_or_detach_vas_quarantine(
+    iface: &mut UvmInterfaceRegistry,
+    va_space: u64,
+) -> bool {
+    if !iface.has_quarantined_allocs_for_vas(va_space) {
+        return true;
+    }
+    if let Some((gpu_id, _, pde3, _)) = iface.vas_hw_info(va_space) {
+        if gpu_id != 0 && pde3 != 0 {
+            if unsafe { crate::rmapi_node::uvm_hw_flush_vas_tlb(gpu_id, pde3) } {
+                iface.reclaim_quarantined_allocs_for_vas(va_space);
+                return true;
+            }
+            iface.detach_quarantined_allocs_for_vas(va_space);
+            return false;
+        }
+    }
+    iface.reclaim_quarantined_allocs_for_vas(va_space);
+    true
+}
+
 #[unsafe(no_mangle)]
 #[inline(never)]
 pub unsafe extern "C" fn nv_rs_uvm_iface_unregister_gpu(uuid: *const [u8; 16]) {
@@ -156,7 +191,16 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_unregister_gpu(uuid: *const [u8; 16]) {
             return;
         }
         let _guard = LockGuard::acquire();
-        iface_mut().unregister_gpu(&*uuid);
+        let iface = iface_mut();
+        let gpu_id = iface.gpu_id_for_uuid(&*uuid);
+        iface.unregister_gpu(&*uuid);
+        if iface.gpu_refcount(&*uuid) == 0 {
+            if let Some(gid) = gpu_id {
+                if gid != 0 {
+                    iface.reclaim_quarantined_allocs_for_gpu(gid);
+                }
+            }
+        }
     }
 }
 
@@ -208,6 +252,9 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_session_destroy(session: u64) -> u32 {
         while let Some((dev1, dev2)) = iface.take_p2p_object_for_session(session) {
             teardown_p2p_devices(iface, dev1, dev2);
         }
+        while let Some(vas) = iface.next_vas_with_quarantined_allocs_in_session(session) {
+            let _ = reclaim_or_detach_vas_quarantine(iface, vas);
+        }
         iface.session_destroy(session).0
     }
 }
@@ -247,6 +294,9 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_device_destroy(device: u64) {
         }
         while let Some((dev1, dev2)) = iface.take_p2p_object_for_device(device) {
             teardown_p2p_devices(iface, dev1, dev2);
+        }
+        while let Some(vas) = iface.next_vas_with_quarantined_allocs_in_device(device) {
+            let _ = reclaim_or_detach_vas_quarantine(iface, vas);
         }
         iface.device_destroy(device);
     }
@@ -438,11 +488,15 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_memory_alloc_sys(
                                 crate::rmapi_engine::UvmMapOutcome::Ok => {}
                                 crate::rmapi_engine::UvmMapOutcome::FailedRolledBack => {
                                     iface.memory_free(va_space, va);
+                                    iface.release_internal_gpu_va(va, length);
                                     return NvStatus(0x33).0;
                                 }
                                 crate::rmapi_engine::UvmMapOutcome::FailedUnconfirmedRollback => {
-                                    // Rollback TLB invalidation was not confirmed: retain the VA
-                                    // allocation and return 0x65 so the C bridge retains host pages.
+                                    // Move the failed mapping out of `iface.allocs` into the
+                                    // separate quarantine table so live slots are not exhausted
+                                    // and teardown can reclaim it after confirmed invalidation or
+                                    // GPU quiescence; return 0x65 so the C bridge quarantines pages.
+                                    let _ = iface.quarantine_memory_alloc(va_space, va, gpu_id);
                                     return NvStatus(0x65).0;
                                 }
                             }
@@ -534,7 +588,14 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_address_space_destroy(va_space: u64) ->
                 return st;
             }
         }
-        iface.address_space_destroy(va_space).0
+        let quarantine_reclaimed = reclaim_or_detach_vas_quarantine(iface, va_space);
+        let st = iface.address_space_destroy(va_space).0;
+        if st == NvStatus::OK.0 && !quarantine_reclaimed {
+            // Signal unconfirmed TLB flush so the C bridge keeps host pages quarantined
+            // until GPU unregister/quiescence rather than freeing them immediately.
+            return NvStatus(0x65).0;
+        }
+        st
     }
 }
 
@@ -549,7 +610,7 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_set_page_directory(
     dma_addr_out: *mut u64,
 ) -> u32 {
     unsafe {
-        static mut UVM_CH_SCRATCH: [(u32, u32, u64); 32] = [(0, 0, 0); 32];
+        static mut UVM_CH_SCRATCH: [(u32, u32, u64); 256] = [(0, 0, 0); 256];
         if dma_addr_out.is_null() {
             return NvStatus::INVALID_ARGUMENT.0;
         }
@@ -571,10 +632,14 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_set_page_directory(
                         gpu_id,
                         old_pde3,
                         phys_address,
+                        num_entries,
                         vidmem_aperture,
                         &scratch[..n],
                     ) {
                         crate::rmapi_engine::SetPageDirOutcome::Ok => {}
+                        crate::rmapi_engine::SetPageDirOutcome::InvalidArg => {
+                            return NvStatus::INVALID_ARGUMENT.0;
+                        }
                         crate::rmapi_engine::SetPageDirOutcome::Unsupported => {
                             return NV_ERR_NOT_SUPPORTED.0;
                         }
@@ -778,12 +843,15 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_channel_allocate(
                                 ) {
                                     crate::rmapi_engine::UvmMapOutcome::Ok => {}
                                     crate::rmapi_engine::UvmMapOutcome::FailedRolledBack => {
+                                        iface.release_internal_gpu_va(gpfifo_va, gpfifo_bytes);
                                         let _ = iface.channel_destroy(h);
                                         return NvStatus(0x33).0;
                                     }
                                     crate::rmapi_engine::UvmMapOutcome::FailedUnconfirmedRollback => {
-                                        // Retain channel/GPFIFO VA slot and signal 0x65 so the C
-                                        // bridge does not free `gpfifo_cpu` while TLB state is uncertain.
+                                        // Release the unpublished, unbound channel slot while
+                                        // keeping `gpfifo_va` un-reclaimed and returning 0x65 so
+                                        // the C bridge quarantines `gpfifo_cpu` until quiescence.
+                                        let _ = iface.channel_destroy(h);
                                         return NvStatus(0x65).0;
                                     }
                                 }

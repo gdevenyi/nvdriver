@@ -4210,7 +4210,9 @@ fn vulkan_rm_escapes_controls_and_usermode_bar0_parity() {
     // 8. NV_ESC_RM_MAP_MEMORY_DMA through a ContextDma with nonzero offset maps `eff_offset`.
     struct RecordVramMap {
         calls: Vec<(u64, u64, u64)>,
+        unmaps: Vec<(u32, u64, u64)>,
         outcome: crate::rmapi::channel::DmaMapOutcome,
+        unmap_ok: bool,
     }
     impl crate::rmapi::channel::Engine for RecordVramMap {
         fn present(&self, _: u32) -> bool {
@@ -4382,6 +4384,21 @@ fn vulkan_rm_escapes_controls_and_usermode_bar0_parity() {
             self.calls.push((va, vram_phys, size));
             self.outcome
         }
+        fn map_default_sysmem(
+            &mut self,
+            _: u32,
+            va: u64,
+            token: u64,
+            _: u64,
+            page_count: u64,
+        ) -> crate::rmapi::channel::DmaMapOutcome {
+            self.calls.push((va, token, page_count * 0x1000));
+            self.outcome
+        }
+        fn unmap_default_vram(&mut self, gpu: u32, va: u64, size: u64) -> bool {
+            self.unmaps.push((gpu, va, size));
+            self.unmap_ok
+        }
     }
     let base_phys = match node.classes.memory.find(cl, mem_h).unwrap().backing {
         memory::Backing::Video { offset, .. } => offset,
@@ -4396,7 +4413,9 @@ fn vulkan_rm_escapes_controls_and_usermode_bar0_parity() {
     map_dma[0x18..0x20].copy_from_slice(&0x1000u64.to_le_bytes()); // length = 0x1000
     let mut eng = RecordVramMap {
         calls: Vec::new(),
+        unmaps: Vec::new(),
         outcome: crate::rmapi::channel::DmaMapOutcome::Ok,
+        unmap_ok: true,
     };
     let mut writes = UserWrites::default();
     let map_call = Call {
@@ -4532,6 +4551,353 @@ fn vulkan_rm_escapes_controls_and_usermode_bar0_parity() {
             .flatten()
             .any(|m| m.client == cl && m.base == r1.base && m.quarantined),
         "quarantine entry must remain active after rejected replacement"
+    );
+
+    // 8c. Quarantine is scoped by hardware root `(gpu, pdb)` across distinct clients/spaces,
+    //     while independent GPUs or PDBs remain unaffected.
+    let mem_obj = node.classes.memory.find(cl, mem_h).unwrap();
+    let tiled_obj = node.classes.memory.find(cl, tiled_h).unwrap();
+    let hw_gpu = mem_obj.gpu;
+    assert!(
+        node.classes
+            .memory
+            .has_quarantined_dma_va(hw_gpu, 0, r1.base, 0x1000),
+        "hardware-root quarantine must cover the shared default PDB on hw_gpu"
+    );
+    assert!(
+        !node
+            .classes
+            .memory
+            .has_quarantined_dma_va(hw_gpu.wrapping_add(1), 0, r1.base, 0x1000),
+        "quarantine on hw_gpu must not affect an independent GPU"
+    );
+    assert!(
+        !node
+            .classes
+            .memory
+            .has_quarantined_dma_va(hw_gpu, 0x10_0000, r1.base, 0x1000),
+        "quarantine on default PDB (0) must not affect an independent non-zero PDB"
+    );
+    // Another client/space on the same `(hw_gpu, 0)` cannot record a fixed mapping over `r1.base`.
+    assert!(
+        node.classes
+            .memory
+            .record_dma_va_transactional(
+                cl.wrapping_add(1),
+                0x9999,
+                hw_gpu,
+                0,
+                0x8888,
+                0x7777,
+                r1.base,
+                0x1000,
+                0x1000,
+                true,
+            )
+            .is_none(),
+        "different client/space sharing (hw_gpu, default PDB) must respect quarantine"
+    );
+
+    // 8d. Partial fixed-VA replacement of a larger 2-page mapping on FailedAfterWrite:
+    //     unmaps the full 2-page previous span when confirmed, or quarantines all 2 pages +
+    //     pins previous backing when tail unmap fails.
+    let two_page_va = r1.base + 0x4000;
+    let mut big_dma = [0u8; 64];
+    big_dma[0x00..0x04].copy_from_slice(&cl.to_le_bytes());
+    big_dma[0x04..0x08].copy_from_slice(&dev.to_le_bytes());
+    big_dma[0x08..0x0c].copy_from_slice(&0x5000_0020u32.to_le_bytes());
+    big_dma[0x0c..0x10].copy_from_slice(&mem_h.to_le_bytes());
+    big_dma[0x18..0x20].copy_from_slice(&0x2000u64.to_le_bytes()); // 2 pages
+    big_dma[0x20..0x24].copy_from_slice(&0x0000_8000u32.to_le_bytes());
+    big_dma[0x30..0x38].copy_from_slice(&two_page_va.to_le_bytes());
+    eng.outcome = crate::rmapi::channel::DmaMapOutcome::Ok;
+    let rc = node.execute_full(
+        &mut crate::rmapi::memory::NoOs,
+        &mut eng,
+        &map_call,
+        &mut big_dma,
+        &mut [],
+        &mut [],
+        &mut writes,
+    );
+    assert_eq!((rc, word(&big_dma, 0x38)), (0, status::OK.0));
+
+    // Replace with 1 page, FailedAfterWrite, tail unmap confirmed -> clears full 2-page span.
+    let mut small_dma = big_dma;
+    small_dma[0x0c..0x10].copy_from_slice(&tiled_h.to_le_bytes());
+    small_dma[0x18..0x20].copy_from_slice(&0x1000u64.to_le_bytes());
+    small_dma[0x30..0x38].copy_from_slice(&two_page_va.to_le_bytes());
+    eng.unmaps.clear();
+    eng.unmap_ok = true;
+    eng.outcome = crate::rmapi::channel::DmaMapOutcome::FailedAfterWrite(status::NO_MEMORY);
+    let rc = node.execute_full(
+        &mut crate::rmapi::memory::NoOs,
+        &mut eng,
+        &map_call,
+        &mut small_dma,
+        &mut [],
+        &mut [],
+        &mut writes,
+    );
+    assert_eq!((rc, word(&small_dma, 0x38)), (0, status::NO_MEMORY.0));
+    assert!(
+        eng.unmaps.contains(&(hw_gpu, two_page_va, 0x2000)),
+        "FailedAfterWrite on smaller replacement must clear full previous 2-page span: {:?}",
+        eng.unmaps
+    );
+
+    // Re-install 2-page mapping, then fail 1-page replacement with unconfirmed tail unmap ->
+    // returns 0x65 and quarantines BOTH pages (`two_page_va` and `two_page_va + 0x1000`).
+    big_dma[0x30..0x38].copy_from_slice(&two_page_va.to_le_bytes());
+    eng.outcome = crate::rmapi::channel::DmaMapOutcome::Ok;
+    let rc = node.execute_full(
+        &mut crate::rmapi::memory::NoOs,
+        &mut eng,
+        &map_call,
+        &mut big_dma,
+        &mut [],
+        &mut [],
+        &mut writes,
+    );
+    assert_eq!((rc, word(&big_dma, 0x38)), (0, status::OK.0));
+
+    small_dma[0x30..0x38].copy_from_slice(&two_page_va.to_le_bytes());
+    eng.unmaps.clear();
+    eng.unmap_ok = false;
+    eng.outcome = crate::rmapi::channel::DmaMapOutcome::FailedAfterWrite(status::NO_MEMORY);
+    let rc = node.execute_full(
+        &mut crate::rmapi::memory::NoOs,
+        &mut eng,
+        &map_call,
+        &mut small_dma,
+        &mut [],
+        &mut [],
+        &mut writes,
+    );
+    assert_eq!((rc, word(&small_dma, 0x38)), (0, 0x65));
+    assert!(
+        node.classes
+            .memory
+            .has_quarantined_dma_va(hw_gpu, 0, two_page_va + 0x1000, 0x1000),
+        "unconfirmed tail cleanup must quarantine the untouched second page too"
+    );
+
+    // 8e. Quarantined mappings pin both attempted and replaced backings even after client
+    //     handles are removed, and release them cleanly on GPU quiescence/teardown (while
+    //     leaving backings with independent live references like `sem_h` untouched).
+    struct TrackFreeOs {
+        next_token: u64,
+        freed: Vec<u64>,
+    }
+    impl memory::OsMemory for TrackFreeOs {
+        fn alloc_pages(
+            &mut self,
+            _: u32,
+            _: u64,
+            _: u64,
+            _: bool,
+            _: u32,
+            _: i32,
+        ) -> Result<u64, nv_rs_abi::NvStatus> {
+            let tok = self.next_token;
+            self.next_token += 1;
+            Ok(tok)
+        }
+        fn free_pages(&mut self, _: u32, pages: u64, _: u64, _: bool, _: u32) {
+            self.freed.push(pages);
+        }
+        fn kernel_map(&mut self, _: u32, _: u64, _: u64) -> Result<(), nv_rs_abi::NvStatus> {
+            Err(status::NOT_SUPPORTED)
+        }
+        fn kernel_unmap(&mut self, _: u32, _: u64) {}
+        fn user_map(
+            &mut self,
+            _: u64,
+            _: u64,
+            _: u32,
+            _: u64,
+            _: u32,
+        ) -> Result<u64, nv_rs_abi::NvStatus> {
+            Err(status::NOT_SUPPORTED)
+        }
+        fn user_unmap(&mut self, _: u64, _: u64) {}
+        fn match_offset(&mut self, _: u64, _: u64) -> Option<u64> {
+            None
+        }
+        fn add_context(&mut self, _: &memory::MappingContext) -> nv_rs_abi::NvStatus {
+            status::NOT_SUPPORTED
+        }
+        fn flush_gpu_cache(&mut self, _: u32) {}
+        fn lock_user_pages(&mut self, _: u64, _: u64, _: bool) -> Result<u64, nv_rs_abi::NvStatus> {
+            Err(status::NOT_SUPPORTED)
+        }
+        fn unlock_user_pages(&mut self, _: u64, _: u64, _: bool) {}
+        fn lookup_user_io(&mut self, _: u64, _: u64) -> nv_rs_abi::NvStatus {
+            status::NOT_SUPPORTED
+        }
+        fn register_user_pages(
+            &mut self,
+            _: u32,
+            _: u64,
+            _: u64,
+            _: bool,
+        ) -> Result<u64, nv_rs_abi::NvStatus> {
+            Err(status::NOT_SUPPORTED)
+        }
+        fn unregister_user_pages(&mut self, _: u32, _: u64, _: u64) {}
+        fn reserve_page_tables(&mut self, _: u32, _: u64, _: u64) -> nv_rs_abi::NvStatus {
+            status::OK
+        }
+        fn map_video(
+            &mut self,
+            _: u32,
+            _: u64,
+            _: u64,
+            _: i32,
+        ) -> Result<u64, nv_rs_abi::NvStatus> {
+            Err(status::NOT_SUPPORTED)
+        }
+        fn unmap_video(&mut self, _: u32, _: u64) {}
+    }
+    let mut track_os = TrackFreeOs {
+        next_token: 0xdead_beef,
+        freed: Vec::new(),
+    };
+    let sys_h = 0x5000_0099u32;
+    let mut sys_p = [0u8; memory::PARAMS];
+    sys_p[0..4].copy_from_slice(&1u32.to_le_bytes());
+    sys_p[24..28].copy_from_slice(&((1u32 << 25) | (1u32 << 27)).to_le_bytes()); // LOCATION_PCI
+    sys_p[64..72].copy_from_slice(&0x2000u64.to_le_bytes()); // size = 2 pages
+    let mut sys_alloc = [0u8; 48];
+    sys_alloc[0..4].copy_from_slice(&cl.to_le_bytes());
+    sys_alloc[4..8].copy_from_slice(&dev.to_le_bytes());
+    sys_alloc[8..12].copy_from_slice(&sys_h.to_le_bytes());
+    sys_alloc[12..16].copy_from_slice(&memory::CLASS_SYSTEM.to_le_bytes());
+    sys_alloc[16..24].copy_from_slice(&0x1000u64.to_le_bytes());
+    sys_alloc[24..28].copy_from_slice(&(sys_p.len() as u32).to_le_bytes());
+    let alloc_call = Call {
+        caller: c,
+        escape: escape::RM_ALLOC,
+        control_node: true,
+    };
+    let rc = node.execute_full(
+        &mut track_os,
+        &mut eng,
+        &alloc_call,
+        &mut sys_alloc,
+        &mut sys_p,
+        &mut [],
+        &mut writes,
+    );
+    assert_eq!((rc, word(&sys_alloc, 40)), (0, status::OK.0));
+    let sys_obj = node.classes.memory.find(cl, sys_h).unwrap();
+    let sys_token = match sys_obj.backing {
+        memory::Backing::System { pages, .. } => pages,
+        other => panic!("expected System backing for sys_h, got {other:?}"),
+    };
+    let sys_va = r1.base + 0x8000;
+    let mut sys_dma = big_dma;
+    sys_dma[0x0c..0x10].copy_from_slice(&sys_h.to_le_bytes());
+    sys_dma[0x18..0x20].copy_from_slice(&0x2000u64.to_le_bytes());
+    sys_dma[0x30..0x38].copy_from_slice(&sys_va.to_le_bytes());
+    eng.outcome = crate::rmapi::channel::DmaMapOutcome::UnconfirmedRollback;
+    let rc = node.execute_full(
+        &mut track_os,
+        &mut eng,
+        &map_call,
+        &mut sys_dma,
+        &mut [],
+        &mut [],
+        &mut writes,
+    );
+    assert_eq!((rc, word(&sys_dma, 0x38)), (0, 0x65));
+
+    // Freeing the client handle via RM_FREE while quarantined must NOT release OS pages yet.
+    let mut free_req = [0u8; 16];
+    free_req[0..4].copy_from_slice(&cl.to_le_bytes());
+    free_req[4..8].copy_from_slice(&dev.to_le_bytes());
+    free_req[8..12].copy_from_slice(&sys_h.to_le_bytes());
+    let free_call = Call {
+        caller: c,
+        escape: escape::RM_FREE,
+        control_node: true,
+    };
+    let rc = node.execute_full(
+        &mut track_os,
+        &mut eng,
+        &free_call,
+        &mut free_req,
+        &mut [],
+        &mut [],
+        &mut writes,
+    );
+    assert_eq!((rc, word(&free_req, 12)), (0, status::OK.0));
+    assert!(
+        track_os.freed.is_empty(),
+        "freeing client handle while quarantined must NOT release OS pages: {:?}",
+        track_os.freed
+    );
+
+    let _ = node.classes.memory.remove(cl, mem_h);
+    let _ = node.classes.memory.remove(cl, tiled_h);
+    assert!(
+        node.classes
+            .memory
+            .has_backing_ref(mem_obj.gpu, mem_obj.backing),
+        "quarantine pin must keep replaced backing alive after handle free"
+    );
+    assert!(
+        node.classes
+            .memory
+            .has_backing_ref(tiled_obj.gpu, tiled_obj.backing),
+        "quarantine pin must keep attempted VRAM backing alive after handle free"
+    );
+    assert!(
+        node.classes
+            .memory
+            .has_backing_ref(sys_obj.gpu, sys_obj.backing),
+        "quarantine pin must keep attempted sysmem backing alive after RM_FREE"
+    );
+
+    node.classes
+        .memory
+        .release_dma_quarantine_for_gpu(hw_gpu, &mut track_os);
+    assert!(
+        !node
+            .classes
+            .memory
+            .has_quarantined_dma_va(hw_gpu, 0, r1.base, 0x1000)
+            && !node
+                .classes
+                .memory
+                .has_quarantined_dma_va(hw_gpu, 0, two_page_va, 0x2000)
+            && !node
+                .classes
+                .memory
+                .has_quarantined_dma_va(hw_gpu, 0, sys_va, 0x2000),
+        "GPU quiescence must clear all quarantined VA reservations for hw_gpu"
+    );
+    assert!(
+        !node
+            .classes
+            .memory
+            .has_backing_ref(tiled_obj.gpu, tiled_obj.backing)
+            && !node
+                .classes
+                .memory
+                .has_backing_ref(sys_obj.gpu, sys_obj.backing),
+        "GPU quiescence must release unreferenced quarantine backing pins"
+    );
+    assert_eq!(
+        track_os.freed,
+        std::vec![sys_token],
+        "GPU quiescence must release OS pages of freed quarantined sysmem backing exactly once"
+    );
+    assert!(
+        node.classes
+            .memory
+            .has_backing_ref(mem_obj.gpu, mem_obj.backing),
+        "independent live semaphore-surface pin on mem_obj must survive quarantine release"
     );
 }
 

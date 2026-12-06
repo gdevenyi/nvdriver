@@ -1516,6 +1516,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                     return st;
                 }
             }
+            let hw_pdb = 0u64;
             let (aligned_va, reply_va, dma_slot, prev_dma) = if let Some(va) = fixed_reply_va {
                 let aligned_va = va & !0xfff;
                 if matches!(backing, Backing::Video { .. })
@@ -1527,6 +1528,8 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 let Some((slot, prev)) = self.classes.memory.record_dma_va_transactional(
                     client,
                     space,
+                    gpu,
+                    hw_pdb,
                     dma,
                     handle,
                     aligned_va,
@@ -1535,8 +1538,8 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                     dma_range.is_none(),
                 ) else {
                     if self.classes.memory.has_quarantined_dma_va(
-                        client,
-                        space,
+                        gpu,
+                        hw_pdb,
                         aligned_va,
                         map_len_for_va,
                     ) {
@@ -1553,6 +1556,8 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 let Some((alloc_va, slot)) = self.classes.alloc_dma_va(
                     client,
                     space,
+                    gpu,
+                    hw_pdb,
                     dma,
                     handle,
                     map_len_for_va,
@@ -1569,6 +1574,12 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 }
                 (alloc_va, alloc_va | page_off, slot, None)
             };
+            let prev_obj = prev_dma.and_then(|old| {
+                let (prev_mem_h, _) = self
+                    .classes
+                    .resolve_memory_with_offset(old.client, old.memory);
+                self.classes.memory.find(old.client, prev_mem_h)
+            });
             let outcome = match backing {
                 Backing::System { pages, .. } | Backing::UserPages { pages, .. } => engine
                     .map_default_sysmem(
@@ -1659,20 +1670,57 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                     return st;
                 }
                 super::channel::DmaMapOutcome::FailedAfterWrite(st) => {
-                    // Hardware PTEs were modified and cleanly rolled back: drop slot without
-                    // reinstating overwritten `prev_dma`.
+                    // Hardware PTEs in the attempted span were modified and cleanly rolled back.
+                    // If replacing a prior mapping whose span extends beyond what was cleared,
+                    // clear and invalidate the full prior span before dropping its record; if
+                    // that cleanup cannot be confirmed, quarantine the full affected span and
+                    // keep the prior backing pinned until GPU quiescence.
+                    if let Some(old) = prev_dma {
+                        if old.mapped_size > 0
+                            && !engine.unmap_default_vram(old.gpu, old.base, old.mapped_size)
+                        {
+                            let old_span = old
+                                .last
+                                .saturating_sub(old.base)
+                                .saturating_add(1)
+                                .max(old.mapped_size);
+                            self.classes.memory.quarantine_dma_va(
+                                dma_slot,
+                                aligned_len.max(old_span),
+                                None,
+                                prev_obj,
+                            );
+                            return NvStatus(0x65);
+                        }
+                    }
                     self.classes.memory.rollback_dma_va(dma_slot, None);
                     return st;
                 }
                 super::channel::DmaMapOutcome::UnconfirmedRollback => {
-                    // Quarantine `[aligned_va, aligned_va + aligned_len)` so no later mapping
-                    // can replace or reuse the VA until GPU teardown/quiescence.
-                    self.classes.memory.quarantine_dma_va(dma_slot);
+                    // Quarantine the full affected VA span and pin every backing (`mem` and any
+                    // replaced `prev_obj`) that the GPU may still reach until GPU quiescence.
+                    let full_span = prev_dma.map_or(aligned_len, |old| {
+                        let old_span = old
+                            .last
+                            .saturating_sub(old.base)
+                            .saturating_add(1)
+                            .max(old.mapped_size);
+                        aligned_len.max(old_span)
+                    });
+                    self.classes
+                        .memory
+                        .quarantine_dma_va(dma_slot, full_span, Some(mem), prev_obj);
                     return NvStatus(0x65);
                 }
             }
             top[0x30..0x38].copy_from_slice(&reply_va.to_le_bytes());
         } else {
+            let fallback_gpu = self
+                .classes
+                .memory
+                .find(client, dma)
+                .map(|m| m.gpu)
+                .unwrap_or(0);
             let reply_va = if let Some(va) = fixed_reply_va {
                 if self
                     .classes
@@ -1680,6 +1728,8 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                     .record_dma_va_transactional(
                         client,
                         space,
+                        fallback_gpu,
+                        0,
                         dma,
                         handle,
                         va & !0xfff,
@@ -1690,8 +1740,8 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                     .is_none()
                 {
                     if self.classes.memory.has_quarantined_dma_va(
-                        client,
-                        space,
+                        fallback_gpu,
+                        0,
                         va & !0xfff,
                         map_len_for_va,
                     ) {
@@ -1704,6 +1754,8 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 let Some((alloc_va, _)) = self.classes.alloc_dma_va(
                     client,
                     space,
+                    fallback_gpu,
+                    0,
                     dma,
                     handle,
                     map_len_for_va,

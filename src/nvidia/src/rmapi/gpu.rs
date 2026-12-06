@@ -4440,12 +4440,15 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
     }
 
     /// Allocates a dynamic DMA VA range checking reservations across all handles sharing the
-    /// same `space_id`, matching [`memory::Table::virtual_alloc_with_reserved`].
+    /// same `space_id` and any quarantined ranges on hardware root `(gpu, pdb)`, matching
+    /// [`memory::Table::virtual_alloc_with_reserved`].
     #[allow(clippy::too_many_arguments)]
     pub fn alloc_dma_va(
         &mut self,
         client: u32,
         space: u32,
+        gpu: u32,
+        pdb: u64,
         dma: u32,
         memory: u32,
         size: u64,
@@ -4465,15 +4468,23 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
             spaces,
             ..
         } = self;
-        mem_table.alloc_dma_va_in_space(client, space, dma, memory, size, mapped_size, |c, s| {
-            match target_space_id {
+        mem_table.alloc_dma_va_in_space(
+            client,
+            space,
+            gpu,
+            pdb,
+            dma,
+            memory,
+            size,
+            mapped_size,
+            |c, s| match target_space_id {
                 Some(id) => spaces
                     .iter()
                     .flatten()
                     .any(|e| e.client == c && e.handle == s && e.space_id == id),
                 None => c == client && s == 0,
-            }
-        })
+            },
+        )
     }
 
     /// Returns the number of `SEMSURF_STRIDE`-byte (32 B) slots in `rec`, matching
@@ -5751,30 +5762,43 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
         } else {
             None
         };
-        let target_space_id = if handle == 0 {
-            None
+        let (target_space_id, target_pdb) = if handle == 0 {
+            (None, 0u64)
         } else {
             self.classes
                 .spaces
                 .iter()
                 .flatten()
                 .find(|e| e.client == object.client && e.handle == handle)
-                .map(|e| e.space_id)
+                .map_or((None, 0u64), |e| {
+                    let pdb = e
+                        .directory
+                        .filter(|d| {
+                            matches!(e.space, Constructed::New(s) if s.externally_owned)
+                                && d.address != 0
+                        })
+                        .map_or(0u64, |d| d.address);
+                    (Some(e.space_id), pdb)
+                })
         };
         let GpuClasses { memory, spaces, .. } = &mut *self.classes;
-        let range =
-            match memory.virtual_alloc_with_reserved(&mut reply, &heap, gsp_reserved, |c, s| {
-                match target_space_id {
-                    Some(id) => spaces
-                        .iter()
-                        .flatten()
-                        .any(|e| e.client == c && e.handle == s && e.space_id == id),
-                    None => c == object.client && s == 0,
-                }
-            }) {
-                Ok(range) => range,
-                Err(status) => return status,
-            };
+        let range = match memory.virtual_alloc_with_reserved(
+            &mut reply,
+            &heap,
+            gsp_reserved,
+            device.gpu_id,
+            target_pdb,
+            |c, s| match target_space_id {
+                Some(id) => spaces
+                    .iter()
+                    .flatten()
+                    .any(|e| e.client == c && e.handle == s && e.space_id == id),
+                None => c == object.client && s == 0,
+            },
+        ) {
+            Ok(range) => range,
+            Err(status) => return status,
+        };
         if let (true, Some(range)) = (reserves, range) {
             let size = range.last - range.base + 1;
             if self.os.reserve_page_tables(device.gpu_id, range.base, size) != status::OK {

@@ -974,8 +974,12 @@ pub struct Channel {
     /// (`bAllocatedByRm`); 0 when the caller supplied a group.
     pub rm_group: u32,
     /// Teardown could not yet confirm runlist removal because an earlier runlist submission was
-    /// still pending; `unbind` and `instance_free` are deferred until recovery completes both.
+    /// still pending or TSG preemption timed out; `unbind` and `instance_free` are deferred until
+    /// recovery confirms both preemption and runlist removal.
     pub retire_pending: bool,
+    /// Hardware TSG ID whose preemption timed out during `stop_channel`; recovery must confirm
+    /// `preempt_group` succeeds before calling `unbind` or `instance_free`.
+    pub pending_preempt_group: Option<u32>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2032,6 +2036,7 @@ impl<A: RmAlloc> Table<A> {
             flag_3b0,
             rm_group,
             retire_pending: false,
+            pending_preempt_group: None,
         });
         if group.in_use && !flag_3b0 {
             // `_nv019338rm` step 5: a channel that joins a group in use is scheduled by
@@ -3962,6 +3967,16 @@ impl<A: RmAlloc> Table<A> {
                 continue;
             };
             if ch.retire_pending && ch.gpu == gpu && ch.runlist == runlist {
+                if let Some(group_id) = ch.pending_preempt_group {
+                    let st = engine.preempt_group(ch.gpu, group_id, true, None);
+                    engine.bus_flush(ch.gpu);
+                    if st != status::OK && st != status::NOT_SUPPORTED {
+                        continue;
+                    }
+                    if let Some(c) = self.channels[idx].as_mut() {
+                        c.pending_preempt_group = None;
+                    }
+                }
                 if ch.bound {
                     let _ = engine.unbind(ch.gpu, ch.id);
                 }
@@ -4134,6 +4149,11 @@ impl<A: RmAlloc> Table<A> {
                 engine.bus_flush(gpu);
                 if preempt_st != status::OK && preempt_st != status::NOT_SUPPORTED {
                     removal_confirmed = false;
+                    if let Some(channel) = self.channels[index].as_mut() {
+                        channel.pending_preempt_group = Some(group_id);
+                    }
+                } else if let Some(channel) = self.channels[index].as_mut() {
+                    channel.pending_preempt_group = None;
                 }
             }
             if on_runlist {
@@ -4778,6 +4798,7 @@ mod unit_tests {
                 context_bound: false,
                 rm_group: 0,
                 retire_pending: false,
+                pending_preempt_group: None,
             });
         }
 
@@ -5049,6 +5070,7 @@ mod unit_tests {
             context_bound: false,
             rm_group: 0,
             retire_pending: false,
+            pending_preempt_group: None,
         });
     }
 
@@ -5232,6 +5254,7 @@ mod unit_tests {
             context_bound: false,
             rm_group: 0,
             retire_pending: false,
+            pending_preempt_group: None,
         });
 
         eng2.fail_submit = None;
@@ -5459,6 +5482,7 @@ mod unit_tests {
                 context_bound: false,
                 rm_group: 0,
                 retire_pending: false,
+                pending_preempt_group: None,
             });
         }
 
@@ -5701,6 +5725,7 @@ mod unit_tests {
             context_bound: false,
             rm_group: 0,
             retire_pending: false,
+            pending_preempt_group: None,
         });
 
         // 1. Ordinary rebuild hits the pending-runlist guard (returns 0x65).
@@ -5776,6 +5801,7 @@ mod unit_tests {
             context_bound: false,
             rm_group: 0,
             retire_pending: false,
+            pending_preempt_group: None,
         });
         eng.pending_blocked = true;
         eng.wait_clears_pending = true;
@@ -6105,6 +6131,7 @@ mod unit_tests {
             context_bound: false,
             rm_group: 0,
             retire_pending: false,
+            pending_preempt_group: None,
         });
         let c2 = table.channels.alloc_slot().unwrap();
         table.channels[c2] = Some(Channel {
@@ -6145,6 +6172,7 @@ mod unit_tests {
             context_bound: false,
             rm_group: 0,
             retire_pending: false,
+            pending_preempt_group: None,
         });
 
         let mut eng = PendingRecoveryEngine {

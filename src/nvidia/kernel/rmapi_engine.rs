@@ -320,6 +320,7 @@ pub struct TsgTrack {
     pub tsg_id: u32,
     pub runlist: u8,
     pub is_video: bool,
+    pub active: bool,
 }
 
 /// Bounded recycling pool of Maxwell MMU v1 default-VAS small page tables so repeated
@@ -334,6 +335,9 @@ pub enum DefaultPtState {
     Attached,
     /// PDE cleared (`active_ptes == 0`), waiting for a confirmed TLB flush before recycling.
     Detached,
+    /// PDE attachment write failed with uncertain hardware state; never reused as `Free` or
+    /// `Attached` until PDE clear (`0`) and TLB invalidation are both confirmed.
+    Unconfirmed,
 }
 
 #[derive(Clone, Copy)]
@@ -342,6 +346,60 @@ pub struct MaxwellDefaultPtSlot {
     pub pde_index: u16,
     pub pt_phys: u64,
     pub active_ptes: u32,
+    /// True when any partial PTE write/clear or read failure left live PTE accounting uncertain;
+    /// while set, this table is never detached or recycled.
+    pub uncertain: bool,
+    /// Small-PT indices whose 64-bit clear previously failed mid-write (bit 0 may already be
+    /// zero while `active_ptes` still counts the entry), so a retry can finish the clear and
+    /// decrement `active_ptes` exactly once.
+    pub pending_clear_count: u8,
+    pub pending_clear_ptes: [u16; 4],
+}
+
+impl MaxwellDefaultPtSlot {
+    fn has_pending_clear(&self, pte_idx: u16) -> bool {
+        let n = usize::from(self.pending_clear_count).min(self.pending_clear_ptes.len());
+        for i in 0..n {
+            if self.pending_clear_ptes[i] == pte_idx {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn record_pending_clear(&mut self, pte_idx: u16) {
+        if self.has_pending_clear(pte_idx) {
+            return;
+        }
+        let n = usize::from(self.pending_clear_count);
+        if n < self.pending_clear_ptes.len() {
+            self.pending_clear_ptes[n] = pte_idx;
+            self.pending_clear_count = (n + 1) as u8;
+        } else {
+            self.uncertain = true;
+        }
+    }
+
+    fn remove_pending_clear(&mut self, pte_idx: u16) -> bool {
+        let n = usize::from(self.pending_clear_count).min(self.pending_clear_ptes.len());
+        for i in 0..n {
+            if self.pending_clear_ptes[i] == pte_idx {
+                let last = n - 1;
+                self.pending_clear_ptes[i] = self.pending_clear_ptes[last];
+                self.pending_clear_ptes[last] = 0;
+                self.pending_clear_count = last as u8;
+                return true;
+            }
+        }
+        false
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DefaultPteWriteRes {
+    Written,
+    ReadFailed,
+    WriteFailed { cleared_self: bool },
 }
 
 /// Outcome of mapping sysmem/VRAM pages into a UVM VA space (`uvm_map_range` / `uvm_map_pages`).
@@ -359,14 +417,16 @@ pub enum UvmMapOutcome {
 /// Outcome of migrating a UVM VA space's root page directory (`uvm_set_page_directory`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SetPageDirOutcome {
-    /// Hardware PDE copy, channel PDB updates, and TLB invalidations all succeeded.
+    /// Hardware PDE copy, channel PDB updates, TLB invalidations, and channel resume succeeded.
     Ok,
+    /// Requested root extent (`num_entries`) is invalid/too small (rejected before mutating hardware).
+    InvalidArg,
     /// Requested root aperture/mode is unsupported (rejected before mutating hardware).
     Unsupported,
     /// Hardware switch failed and old PDB / channel state was cleanly restored.
     FailedRolledBack,
-    /// Hardware switch and rollback TLB confirmation both failed; affected channels remain
-    /// quiesced/disabled out of service (`0x65`).
+    /// Hardware switch and rollback confirmation both failed (or channels failed to resume);
+    /// affected channels remain quiesced/disabled out of service (`0x65`).
     FailedUnconfirmed,
 }
 
@@ -540,6 +600,10 @@ pub struct LiveEngine {
     pub used_runlists: u32,
     pub tracked_tsgs: KernelVec<TsgTrack>,
     pub tracked_channels: KernelVec<u32>,
+    /// Hardware channel IDs left disabled after an unconfirmed page-directory switch/rollback
+    /// (`u32::MAX` marks cleared slots); never re-enabled on retry until a switch or rollback
+    /// confirms a known PDB + TLB flush.
+    pub unconfirmed_pdb_channels: KernelVec<u32>,
     /// Storm-guarded PGRAPH-only (`0x1000`) IRQ servicer (armed only when `live_pci_irq=1`).
     pub irq_servicer: StormGuardedServicer,
     pub irq_armed: bool,
@@ -619,6 +683,7 @@ impl LiveEngine {
             used_runlists: 0,
             tracked_tsgs: KernelVec::new(),
             tracked_channels: KernelVec::new(),
+            unconfirmed_pdb_channels: KernelVec::new(),
             irq_servicer: StormGuardedServicer::new(PMC_BIT_PGRAPH),
             irq_armed: false,
             irq_handle: core::ptr::null_mut(),
@@ -674,9 +739,15 @@ impl LiveEngine {
         for slot in self.tracked_tsgs.iter_mut() {
             if slot.tsg_id == tsg_id {
                 slot.runlist = runlist;
-                // Preserve explicit video classification from `video_object_alloc` even when
-                // a copy engine shares `runlist` (e.g. GP104 runlist 5).
-                slot.is_video = slot.is_video || inferred_video;
+                if slot.active {
+                    // Preserve explicit video classification from `video_object_alloc` across
+                    // runlist updates for the same live group (e.g. GP104 runlist 5).
+                    slot.is_video = slot.is_video || inferred_video;
+                } else {
+                    // Retired hardware TSG ID reused by a new group: reset classification.
+                    slot.active = true;
+                    slot.is_video = inferred_video;
+                }
                 return;
             }
         }
@@ -684,6 +755,7 @@ impl LiveEngine {
             tsg_id,
             runlist,
             is_video: inferred_video,
+            active: true,
         });
     }
 
@@ -692,6 +764,7 @@ impl LiveEngine {
             if slot.tsg_id == tsg_id {
                 slot.runlist = runlist;
                 slot.is_video = true;
+                slot.active = true;
                 return;
             }
         }
@@ -699,20 +772,92 @@ impl LiveEngine {
             tsg_id,
             runlist,
             is_video: true,
+            active: true,
         });
+    }
+
+    fn retire_tsg_track(&mut self, tsg_id: u32) {
+        for slot in self.tracked_tsgs.iter_mut() {
+            if slot.tsg_id == tsg_id {
+                slot.active = false;
+                slot.is_video = false;
+            }
+        }
     }
 
     fn tsg_track_of(&self, tsg_id: u32) -> Option<TsgTrack> {
         self.tracked_tsgs
             .iter()
-            .find(|t| t.tsg_id == tsg_id)
+            .find(|t| t.active && t.tsg_id == tsg_id)
             .copied()
+    }
+
+    fn is_pdb_unconfirmed(&self, chid: u32) -> bool {
+        self.unconfirmed_pdb_channels.as_slice().contains(&chid)
+    }
+
+    fn mark_pdb_unconfirmed(&mut self, chid: u32) {
+        if self.is_pdb_unconfirmed(chid) {
+            return;
+        }
+        for slot in self.unconfirmed_pdb_channels.iter_mut() {
+            if *slot == u32::MAX {
+                *slot = chid;
+                return;
+            }
+        }
+        let _ = self.unconfirmed_pdb_channels.push(chid);
+    }
+
+    fn clear_pdb_unconfirmed(&mut self, chid: u32) {
+        for slot in self.unconfirmed_pdb_channels.iter_mut() {
+            if *slot == chid {
+                *slot = u32::MAX;
+            }
+        }
+    }
+
+    fn enable_channel_checked(&mut self, channel: u32) -> bool {
+        self.record_channel(channel);
+        let reg = CCSR_BASE + 4 + 8 * u64::from(channel);
+        let Some(cur) = self.rd32_checked(reg) else {
+            return false;
+        };
+        if !self.wr32_checked(reg, cur | 0x400) {
+            return false;
+        }
+        self.rd32_checked(reg).is_some_and(|after| (after & 1) != 0)
+    }
+
+    fn disable_channel_checked(&self, channel: u32) -> bool {
+        let reg = CCSR_BASE + 4 + 8 * u64::from(channel);
+        let Some(cur) = self.rd32_checked(reg) else {
+            return false;
+        };
+        if !self.wr32_checked(reg, cur | 0x800) {
+            return false;
+        }
+        self.rd32_checked(reg).is_some_and(|after| (after & 1) == 0)
+    }
+
+    fn resume_confirmed_channels(&mut self, channels: &[(u32, u32, u64)]) -> bool {
+        let mut all_ok = true;
+        for &(_, hw_chid, inst) in channels {
+            if inst == 0 {
+                continue;
+            }
+            if self.is_pdb_unconfirmed(hw_chid) || !self.enable_channel_checked(hw_chid) {
+                all_ok = false;
+            }
+        }
+        all_ok
     }
 
     pub fn clear_and_free(&mut self) {
         self.tsg_gr_ctxs.clear_and_free();
         self.tracked_tsgs.clear_and_free();
         self.tracked_channels.clear_and_free();
+        self.unconfirmed_pdb_channels.clear_and_free();
         self.maxwell_default_pts.clear_and_free();
         self.legacy_ce_runlist_mask = 0;
         for rl in self.uvm_rl_entries.iter_mut() {
@@ -1205,9 +1350,9 @@ impl LiveEngine {
 
     /// Bounded, recycling Maxwell MMU v1 small-PT walk for the RM default VA space
     /// (`self.rm_default_pdb`) so repeated map/unmap cycles across distinct PDEs reuse
-    /// emptied page tables and cannot exhaust the VRAM arena. Detached tables whose TLB
-    /// invalidation previously failed are never reused as attached; they are only recycled
-    /// after a confirmed TLB flush, and pool metadata is reserved before VRAM allocation.
+    /// emptied page tables and cannot exhaust the VRAM arena. Detached or unconfirmed
+    /// tables are never reused as attached or free until PDE cleanup and TLB invalidation
+    /// are both confirmed, and pool metadata is reserved before VRAM allocation.
     #[inline(never)]
     fn walk_or_alloc_v1_small_pt_default(
         &mut self,
@@ -1217,6 +1362,16 @@ impl LiveEngine {
         let big_shift = self.maxwell_v1_big_shift();
         let walk = mmu_v1::walk_va(va, big_shift).ok()?;
         let pde_idx = walk.pde_index as u16;
+        // Opportunistically finish clearing any previously Unconfirmed PDE attachment so it
+        // can transition to Detached and then recycle once TLB invalidation confirms.
+        for i in 0..self.maxwell_default_pts.len() {
+            let slot = self.maxwell_default_pts.as_slice()[i];
+            if slot.state == DefaultPtState::Unconfirmed
+                && self.pramin_write64_checked(root_pde + u64::from(slot.pde_index) * 8, 0)
+            {
+                self.maxwell_default_pts.as_mut_slice()[i].state = DefaultPtState::Detached;
+            }
+        }
         if self
             .maxwell_default_pts
             .iter()
@@ -1226,6 +1381,10 @@ impl LiveEngine {
             for slot in self.maxwell_default_pts.iter_mut() {
                 if slot.state == DefaultPtState::Detached {
                     slot.state = DefaultPtState::Free;
+                    slot.active_ptes = 0;
+                    slot.uncertain = false;
+                    slot.pending_clear_count = 0;
+                    slot.pending_clear_ptes = [0; 4];
                 }
             }
         }
@@ -1237,13 +1396,14 @@ impl LiveEngine {
             let pt_small = self.maxwell_default_pts.as_slice()[pos].pt_phys;
             return Some((pt_small, walk.small_pte_index, pos));
         }
-        // Never accept a new mapping into a PDE whose previous table is still Detached
-        // awaiting confirmed TLB invalidation.
-        if self
-            .maxwell_default_pts
-            .iter()
-            .any(|s| s.state == DefaultPtState::Detached && s.pde_index == pde_idx)
-        {
+        // Never accept a new mapping into a PDE whose previous or attempted table is still
+        // Detached or Unconfirmed awaiting confirmed PDE cleanup and TLB invalidation.
+        if self.maxwell_default_pts.iter().any(|s| {
+            matches!(
+                s.state,
+                DefaultPtState::Detached | DefaultPtState::Unconfirmed
+            ) && s.pde_index == pde_idx
+        }) {
             return None;
         }
         let occupied_count = self
@@ -1280,6 +1440,9 @@ impl LiveEngine {
                     pde_index: 0,
                     pt_phys: 0,
                     active_ptes: 0,
+                    uncertain: false,
+                    pending_clear_count: 0,
+                    pending_clear_ptes: [0; 4],
                 })?
             };
             let Some(pt) = self.alloc_vram(pt_bytes, 0x1000) else {
@@ -1300,14 +1463,113 @@ impl LiveEngine {
         next.aperture_small = mmu_v1::PdeAperture::VideoMemory;
         next.addr_small = pt_small;
         next.vol_small = false;
+        // Mark the slot unavailable BEFORE attempting the PDE write so a partial write or
+        // PRAMIN-restore failure can never recycle this table into another PDE.
+        {
+            let slot = &mut self.maxwell_default_pts.as_mut_slice()[slot_idx];
+            slot.state = DefaultPtState::Unconfirmed;
+            slot.pde_index = pde_idx;
+            slot.active_ptes = 0;
+            slot.uncertain = false;
+            slot.pending_clear_count = 0;
+            slot.pending_clear_ptes = [0; 4];
+        }
         if !self.pramin_write64_checked(pde_addr, mmu_v1::encode_pde_multi(next)) {
+            if self.pramin_write64_checked(pde_addr, 0) {
+                self.maxwell_default_pts.as_mut_slice()[slot_idx].state = DefaultPtState::Detached;
+                self.flush_bus();
+                if self.flush_tlb_aperture(root_pde, false) {
+                    self.maxwell_default_pts.as_mut_slice()[slot_idx].state = DefaultPtState::Free;
+                }
+            }
             return None;
         }
         let slot = &mut self.maxwell_default_pts.as_mut_slice()[slot_idx];
         slot.state = DefaultPtState::Attached;
         slot.pde_index = pde_idx;
         slot.active_ptes = 0;
+        slot.uncertain = false;
+        slot.pending_clear_count = 0;
         Some((pt_small, walk.small_pte_index, slot_idx))
+    }
+
+    /// Writes one Maxwell default-VAS small PTE while keeping `active_ptes` and partial-write
+    /// tracking exact even if a 64-bit PRAMIN write fails mid-update.
+    #[inline(never)]
+    fn write_maxwell_default_pte(
+        &mut self,
+        slot_idx: usize,
+        pte_addr: u64,
+        pte_idx: u16,
+        pte: u64,
+    ) -> DefaultPteWriteRes {
+        let Some(prev) = self.pramin_read32_checked(pte_addr) else {
+            return DefaultPteWriteRes::ReadFailed;
+        };
+        let was_counted =
+            (prev & 1) != 0 || self.maxwell_default_pts.as_slice()[slot_idx].has_pending_clear(pte_idx);
+        if self.pramin_write64_checked(pte_addr, pte) {
+            let s = &mut self.maxwell_default_pts.as_mut_slice()[slot_idx];
+            let _ = s.remove_pending_clear(pte_idx);
+            if !was_counted {
+                s.active_ptes = s.active_ptes.saturating_add(1);
+            }
+            return DefaultPteWriteRes::Written;
+        }
+        let cleared_self = self.pramin_write64_checked(pte_addr, 0);
+        let s = &mut self.maxwell_default_pts.as_mut_slice()[slot_idx];
+        if was_counted {
+            if cleared_self {
+                let _ = s.remove_pending_clear(pte_idx);
+                s.active_ptes = s.active_ptes.saturating_sub(1);
+            } else {
+                s.record_pending_clear(pte_idx);
+            }
+        } else if !cleared_self {
+            // Uncounted PTE may have had its low valid bit written before failure; refuse
+            // to detach this table while its live PTE count is uncertain.
+            s.uncertain = true;
+        }
+        DefaultPteWriteRes::WriteFailed { cleared_self }
+    }
+
+    /// Detaches any confirmed-empty Maxwell default-VAS page tables, flushes the bus and
+    /// MMU TLB, and recycles `Detached` tables to `Free` once TLB invalidation confirms.
+    #[inline(never)]
+    fn finalize_maxwell_default_unmap(&mut self, pde3: u64) -> bool {
+        let mut all_ok = true;
+        for i in 0..self.maxwell_default_pts.len() {
+            let slot = self.maxwell_default_pts.as_slice()[i];
+            if slot.state == DefaultPtState::Unconfirmed {
+                if self.pramin_write64_checked(pde3 + u64::from(slot.pde_index) * 8, 0) {
+                    self.maxwell_default_pts.as_mut_slice()[i].state = DefaultPtState::Detached;
+                }
+            } else if slot.state == DefaultPtState::Attached
+                && slot.active_ptes == 0
+                && slot.pending_clear_count == 0
+                && !slot.uncertain
+            {
+                if self.pramin_write64_checked(pde3 + u64::from(slot.pde_index) * 8, 0) {
+                    self.maxwell_default_pts.as_mut_slice()[i].state = DefaultPtState::Detached;
+                } else {
+                    all_ok = false;
+                }
+            }
+        }
+        self.flush_bus();
+        let flushed = self.flush_tlb_aperture(pde3, false);
+        if flushed {
+            for slot in self.maxwell_default_pts.iter_mut() {
+                if slot.state == DefaultPtState::Detached {
+                    slot.state = DefaultPtState::Free;
+                    slot.active_ptes = 0;
+                    slot.uncertain = false;
+                    slot.pending_clear_count = 0;
+                    slot.pending_clear_ptes = [0; 4];
+                }
+            }
+        }
+        all_ok && flushed
     }
 
     #[inline(never)]
@@ -1758,16 +2020,6 @@ impl LiveEngine {
                     };
                 };
                 let pte_addr = pt_small + u64::from(pte_idx) * 8;
-                let Some(prev) = self.pramin_read32_checked(pte_addr) else {
-                    if idx == 0 {
-                        return DmaMapOutcome::FailedBeforeWrite(status::NO_MEMORY);
-                    }
-                    return if self.unmap_rm_default_vram(va_base, idx * 0x1000) {
-                        DmaMapOutcome::FailedAfterWrite(status::NO_MEMORY)
-                    } else {
-                        DmaMapOutcome::UnconfirmedRollback
-                    };
-                };
                 let pte = mmu_v1::encode_pte(mmu_v1::PteParams {
                     valid: true,
                     privilege: false,
@@ -1783,16 +2035,30 @@ impl LiveEngine {
                     read_disable: false,
                     write_disable: false,
                 });
-                if !self.pramin_write64_checked(pte_addr, pte) {
-                    return if self.unmap_rm_default_vram(va_base, (idx + 1) * 0x1000) {
-                        DmaMapOutcome::FailedAfterWrite(status::NO_MEMORY)
-                    } else {
-                        DmaMapOutcome::UnconfirmedRollback
-                    };
-                }
-                if (prev & 1) == 0 {
-                    let s = &mut self.maxwell_default_pts.as_mut_slice()[slot_idx];
-                    s.active_ptes = s.active_ptes.saturating_add(1);
+                match self.write_maxwell_default_pte(slot_idx, pte_addr, pte_idx as u16, pte) {
+                    DefaultPteWriteRes::Written => {}
+                    DefaultPteWriteRes::ReadFailed => {
+                        if idx == 0 {
+                            return DmaMapOutcome::FailedBeforeWrite(status::NO_MEMORY);
+                        }
+                        return if self.unmap_rm_default_vram(va_base, idx * 0x1000) {
+                            DmaMapOutcome::FailedAfterWrite(status::NO_MEMORY)
+                        } else {
+                            DmaMapOutcome::UnconfirmedRollback
+                        };
+                    }
+                    DefaultPteWriteRes::WriteFailed { cleared_self } => {
+                        let prior_ok = if idx > 0 {
+                            self.unmap_rm_default_vram(va_base, idx * 0x1000)
+                        } else {
+                            self.finalize_maxwell_default_unmap(pde3)
+                        };
+                        return if cleared_self && prior_ok {
+                            DmaMapOutcome::FailedAfterWrite(status::NO_MEMORY)
+                        } else {
+                            DmaMapOutcome::UnconfirmedRollback
+                        };
+                    }
                 }
             }
             self.flush_bus();
@@ -1899,16 +2165,23 @@ impl LiveEngine {
                     s.state == DefaultPtState::Attached && s.pde_index == walk.pde_index as u16
                 }) {
                     let pt_small = self.maxwell_default_pts.as_slice()[pos].pt_phys;
+                    let pte_idx_u16 = walk.small_pte_index as u16;
                     let pte_addr = pt_small + u64::from(walk.small_pte_index) * 8;
                     let Some(prev) = self.pramin_read32_checked(pte_addr) else {
+                        self.maxwell_default_pts.as_mut_slice()[pos].uncertain = true;
                         all_ok = false;
                         continue;
                     };
-                    if (prev & 1) != 0 {
+                    let was_pending =
+                        self.maxwell_default_pts.as_slice()[pos].has_pending_clear(pte_idx_u16);
+                    if (prev & 1) != 0 || was_pending {
                         if self.pramin_write64_checked(pte_addr, 0) {
                             let s = &mut self.maxwell_default_pts.as_mut_slice()[pos];
+                            let _ = s.remove_pending_clear(pte_idx_u16);
                             s.active_ptes = s.active_ptes.saturating_sub(1);
                         } else {
+                            self.maxwell_default_pts.as_mut_slice()[pos]
+                                .record_pending_clear(pte_idx_u16);
                             all_ok = false;
                         }
                     }
@@ -1918,26 +2191,8 @@ impl LiveEngine {
                     }
                 }
             }
-            for i in 0..self.maxwell_default_pts.len() {
-                let slot = self.maxwell_default_pts.as_slice()[i];
-                if slot.state == DefaultPtState::Attached && slot.active_ptes == 0 {
-                    if self.pramin_write64_checked(pde3 + u64::from(slot.pde_index) * 8, 0) {
-                        self.maxwell_default_pts.as_mut_slice()[i].state = DefaultPtState::Detached;
-                    } else {
-                        all_ok = false;
-                    }
-                }
-            }
-            self.flush_bus();
-            let flushed = self.flush_tlb_aperture(pde3, false);
-            if flushed {
-                for slot in self.maxwell_default_pts.iter_mut() {
-                    if slot.state == DefaultPtState::Detached {
-                        slot.state = DefaultPtState::Free;
-                    }
-                }
-            }
-            return all_ok && flushed;
+            let finalized = self.finalize_maxwell_default_unmap(pde3);
+            return all_ok && finalized;
         }
         let mut idx = 0u64;
         while idx < page_count {
@@ -1999,16 +2254,6 @@ impl LiveEngine {
                     };
                 };
                 let pte_addr = pt_small + u64::from(pte_idx) * 8;
-                let Some(prev) = self.pramin_read32_checked(pte_addr) else {
-                    if idx == 0 {
-                        return DmaMapOutcome::FailedBeforeWrite(status::NO_MEMORY);
-                    }
-                    return if self.unmap_rm_default_vram(va_base, idx * 0x1000) {
-                        DmaMapOutcome::FailedAfterWrite(status::NO_MEMORY)
-                    } else {
-                        DmaMapOutcome::UnconfirmedRollback
-                    };
-                };
                 let pte = mmu_v1::encode_pte(mmu_v1::PteParams {
                     valid: true,
                     privilege: false,
@@ -2024,16 +2269,30 @@ impl LiveEngine {
                     read_disable: false,
                     write_disable: false,
                 });
-                if !self.pramin_write64_checked(pte_addr, pte) {
-                    return if self.unmap_rm_default_vram(va_base, (idx + 1) * 0x1000) {
-                        DmaMapOutcome::FailedAfterWrite(status::NO_MEMORY)
-                    } else {
-                        DmaMapOutcome::UnconfirmedRollback
-                    };
-                }
-                if (prev & 1) == 0 {
-                    let s = &mut self.maxwell_default_pts.as_mut_slice()[slot_idx];
-                    s.active_ptes = s.active_ptes.saturating_add(1);
+                match self.write_maxwell_default_pte(slot_idx, pte_addr, pte_idx as u16, pte) {
+                    DefaultPteWriteRes::Written => {}
+                    DefaultPteWriteRes::ReadFailed => {
+                        if idx == 0 {
+                            return DmaMapOutcome::FailedBeforeWrite(status::NO_MEMORY);
+                        }
+                        return if self.unmap_rm_default_vram(va_base, idx * 0x1000) {
+                            DmaMapOutcome::FailedAfterWrite(status::NO_MEMORY)
+                        } else {
+                            DmaMapOutcome::UnconfirmedRollback
+                        };
+                    }
+                    DefaultPteWriteRes::WriteFailed { cleared_self } => {
+                        let prior_ok = if idx > 0 {
+                            self.unmap_rm_default_vram(va_base, idx * 0x1000)
+                        } else {
+                            self.finalize_maxwell_default_unmap(pde3)
+                        };
+                        return if cleared_self && prior_ok {
+                            DmaMapOutcome::FailedAfterWrite(status::NO_MEMORY)
+                        } else {
+                            DmaMapOutcome::UnconfirmedRollback
+                        };
+                    }
                 }
             }
             self.flush_bus();
@@ -2243,10 +2502,60 @@ impl LiveEngine {
         st
     }
 
+    /// Flushes the bus and invalidates the MMU TLB for UVM page directory `pde3`.
+    /// Returns `true` iff MMU TLB invalidation completed cleanly.
+    #[inline(never)]
+    pub fn uvm_flush_vas_tlb(&mut self, pde3: u64) -> bool {
+        if !self.active || self.pci.is_null() || pde3 == 0 {
+            return false;
+        }
+        self.flush_bus();
+        self.flush_tlb_aperture(pde3, false)
+    }
+
+    #[inline(never)]
+    fn maxwell_rollback_page_directory(
+        &mut self,
+        old_pde3: u64,
+        new_pde3: u64,
+        old_word_200: u32,
+        old_word_204: u32,
+        old_va_limit_208: u64,
+        channels: &[(u32, u32, u64)],
+    ) -> SetPageDirOutcome {
+        let mut restored_ok = true;
+        for &(_, _, inst) in channels {
+            if inst != 0
+                && (!self.pramin_write32_checked(inst + 0x200, old_word_200)
+                    || !self.pramin_write32_checked(inst + 0x204, old_word_204)
+                    || !self.pramin_write64_checked(inst + 0x208, old_va_limit_208))
+            {
+                restored_ok = false;
+            }
+        }
+        self.flush_bus();
+        let rollback_flushed = restored_ok
+            && self.flush_tlb_aperture(new_pde3, false)
+            && self.flush_tlb_aperture(old_pde3, false);
+        if rollback_flushed {
+            for &(_, hw_chid, inst) in channels {
+                if inst != 0 {
+                    self.clear_pdb_unconfirmed(hw_chid);
+                }
+            }
+            if self.resume_confirmed_channels(channels) {
+                return SetPageDirOutcome::FailedRolledBack;
+            }
+        }
+        SetPageDirOutcome::FailedUnconfirmed
+    }
+
     /// Migrates a UVM VA space's root page directory (`nvUvmInterfaceSetPageDirectory`):
-    /// - Maxwell MMU v1: requires a VRAM root (so existing non-zero PDEs across the entire
-    ///   v1 root directory can be copied via PRAMIN without losing mappings), programs the
-    ///   Maxwell PDB encoding (`_nv040835rm`/`_nv040836rm`), and checks TLB invalidation.
+    /// - Maxwell MMU v1: requires a VRAM root with at least `maxwell_v1_root_bytes()` bytes
+    ///   (so existing non-zero PDEs across the entire v1 root directory can be copied via PRAMIN
+    ///   without overrunning the destination or losing mappings), programs the Maxwell PDB
+    ///   encoding (`_nv040835rm`/`_nv040836rm`), checks TLB invalidation, tracks unconfirmed
+    ///   channel PDBs across retries, and verifies CCSR resume before reporting success.
     /// - Pascal/Volta MMU v2: copies `old_pde3[0]` into `new_pde3[0]`, updates the v2 PDB +
     ///   subcontext 0 in every channel instance block, and invalidates the MMU TLB.
     #[inline(never)]
@@ -2255,6 +2564,7 @@ impl LiveEngine {
         &mut self,
         old_pde3: u64,
         new_pde3: u64,
+        num_entries: u32,
         vidmem: bool,
         channels: &[(u32, u32, u64)],
     ) -> SetPageDirOutcome {
@@ -2267,57 +2577,69 @@ impl LiveEngine {
                 // since existing VRAM PDEs cannot be copied into an unmapped sysmem root here.
                 return SetPageDirOutcome::Unsupported;
             }
+            let root_bytes = self.maxwell_v1_root_bytes();
+            if u64::from(num_entries).saturating_mul(8) < root_bytes {
+                // Reject undersized destination roots BEFORE quiescing channels or writing VRAM.
+                return SetPageDirOutcome::InvalidArg;
+            }
             let gpu_id = self.gpu_id;
+            let any_prior_unconfirmed = channels
+                .iter()
+                .any(|&(_, ch, inst)| inst != 0 && self.is_pdb_unconfirmed(ch));
             // 1. Quiesce all affected channels BEFORE modifying live PDBs.
-            let mut disabled_count = 0usize;
-            for &(hw_tsg_id, hw_chid, inst) in channels {
+            let mut disabled_any = false;
+            for (i, &(hw_tsg_id, hw_chid, inst)) in channels.iter().enumerate() {
                 if inst == 0 {
                     continue;
                 }
-                if self.disable(gpu_id, hw_chid) != status::OK {
-                    for &(prev_tsg, prev_ch, prev_inst) in &channels[..disabled_count] {
-                        let _ = prev_tsg;
-                        if prev_inst != 0 {
-                            let _ = self.enable(gpu_id, prev_ch);
+                if !self.disable_channel_checked(hw_chid) {
+                    let resumed = self.resume_confirmed_channels(&channels[..i]);
+                    return if !any_prior_unconfirmed && resumed {
+                        SetPageDirOutcome::FailedRolledBack
+                    } else {
+                        SetPageDirOutcome::FailedUnconfirmed
+                    };
+                }
+                disabled_any = true;
+                if self.preempt_group(gpu_id, hw_tsg_id, true, None) != status::OK {
+                    // Leave affected channels disabled and marked unconfirmed until a later
+                    // switch or rollback confirms a known PDB + TLB flush.
+                    for &(_, ch, ch_inst) in &channels[..=i] {
+                        if ch_inst != 0 {
+                            self.mark_pdb_unconfirmed(ch);
                         }
                     }
-                    return SetPageDirOutcome::FailedRolledBack;
-                }
-                disabled_count += 1;
-                if self.preempt_group(gpu_id, hw_tsg_id, true, None) != status::OK {
-                    // Leave affected channels disabled out of service if preemption timed out.
                     self.flush_bus();
                     return SetPageDirOutcome::FailedUnconfirmed;
                 }
             }
-            if disabled_count > 0 {
+            if disabled_any {
                 self.flush_bus();
             }
             // 2. Copy all non-zero PDEs from `old_pde3` to `new_pde3` using checked PRAMIN ops.
-            let root_bytes = self.maxwell_v1_root_bytes();
             let mut off = 0u64;
             while off < root_bytes {
                 let (Some(lo), Some(hi)) = (
                     self.pramin_read32_checked(old_pde3 + off),
                     self.pramin_read32_checked(old_pde3 + off + 4),
                 ) else {
-                    for &(_, hw_chid, inst) in channels {
-                        if inst != 0 {
-                            let _ = self.enable(gpu_id, hw_chid);
-                        }
-                    }
-                    return SetPageDirOutcome::FailedRolledBack;
+                    let resumed = self.resume_confirmed_channels(channels);
+                    return if !any_prior_unconfirmed && resumed {
+                        SetPageDirOutcome::FailedRolledBack
+                    } else {
+                        SetPageDirOutcome::FailedUnconfirmed
+                    };
                 };
                 if (lo != 0 || hi != 0)
                     && (!self.pramin_write32_checked(new_pde3 + off, lo)
                         || !self.pramin_write32_checked(new_pde3 + off + 4, hi))
                 {
-                    for &(_, hw_chid, inst) in channels {
-                        if inst != 0 {
-                            let _ = self.enable(gpu_id, hw_chid);
-                        }
-                    }
-                    return SetPageDirOutcome::FailedRolledBack;
+                    let resumed = self.resume_confirmed_channels(channels);
+                    return if !any_prior_unconfirmed && resumed {
+                        SetPageDirOutcome::FailedRolledBack
+                    } else {
+                        SetPageDirOutcome::FailedUnconfirmed
+                    };
                 }
                 off += 8;
             }
@@ -2340,6 +2662,11 @@ impl LiveEngine {
                 0,
                 (1u64 << 40) - 1,
             );
+            for &(_, hw_chid, inst) in channels {
+                if inst != 0 {
+                    self.mark_pdb_unconfirmed(hw_chid);
+                }
+            }
             let mut updated_ok = true;
             for &(_, _, inst) in channels {
                 if inst != 0
@@ -2356,36 +2683,54 @@ impl LiveEngine {
                 && self.flush_tlb_aperture(old_pde3, false)
                 && self.flush_tlb_aperture(new_pde3, false);
             if !switched {
-                // Restore `old_pdb` into every channel instance block and confirm rollback
-                // invalidation; if rollback cannot be confirmed, keep channels disabled so
-                // software registry and active hardware cannot diverge.
-                let mut restored_ok = true;
-                for &(_, _, inst) in channels {
-                    if inst != 0
-                        && (!self.pramin_write32_checked(inst + 0x200, old_pdb.word_200)
-                            || !self.pramin_write32_checked(inst + 0x204, old_pdb.word_204)
-                            || !self.pramin_write64_checked(inst + 0x208, old_pdb.va_limit_208))
-                    {
-                        restored_ok = false;
-                    }
-                }
-                self.flush_bus();
-                let rollback_flushed = restored_ok
-                    && self.flush_tlb_aperture(new_pde3, false)
-                    && self.flush_tlb_aperture(old_pde3, false);
-                if rollback_flushed {
-                    for &(_, hw_chid, inst) in channels {
-                        if inst != 0 {
-                            let _ = self.enable(gpu_id, hw_chid);
-                        }
-                    }
-                    return SetPageDirOutcome::FailedRolledBack;
-                }
-                return SetPageDirOutcome::FailedUnconfirmed;
+                return self.maxwell_rollback_page_directory(
+                    old_pde3,
+                    new_pde3,
+                    old_pdb.word_200,
+                    old_pdb.word_204,
+                    old_pdb.va_limit_208,
+                    channels,
+                );
             }
+            // All channel PDBs and TLB invalidations are confirmed on `new_pde3`; verify
+            // every channel resumes via checked CCSR enable before returning `Ok`.
             for &(_, hw_chid, inst) in channels {
                 if inst != 0 {
-                    let _ = self.enable(gpu_id, hw_chid);
+                    self.clear_pdb_unconfirmed(hw_chid);
+                }
+            }
+            for (i, &(_, hw_chid, inst)) in channels.iter().enumerate() {
+                if inst == 0 {
+                    continue;
+                }
+                if !self.enable_channel_checked(hw_chid) {
+                    // Quiesce any channels we already resumed before attempting rollback.
+                    let mut quiesced = true;
+                    for &(prev_tsg, prev_ch, prev_inst) in &channels[..i] {
+                        if prev_inst != 0
+                            && (!self.disable_channel_checked(prev_ch)
+                                || self.preempt_group(gpu_id, prev_tsg, true, None) != status::OK)
+                        {
+                            quiesced = false;
+                        }
+                    }
+                    for &(_, ch, ch_inst) in channels {
+                        if ch_inst != 0 {
+                            self.mark_pdb_unconfirmed(ch);
+                        }
+                    }
+                    self.flush_bus();
+                    if !quiesced {
+                        return SetPageDirOutcome::FailedUnconfirmed;
+                    }
+                    return self.maxwell_rollback_page_directory(
+                        old_pde3,
+                        new_pde3,
+                        old_pdb.word_200,
+                        old_pdb.word_204,
+                        old_pdb.va_limit_208,
+                        channels,
+                    );
                 }
             }
             return SetPageDirOutcome::Ok;
@@ -2688,6 +3033,7 @@ impl LiveEngine {
         self.used_runlists = 0;
         self.tracked_tsgs.clear_and_free();
         self.tracked_channels.clear_and_free();
+        self.unconfirmed_pdb_channels.clear_and_free();
         for slot in self.p2p_peers.iter_mut() {
             unsafe { core::ptr::write_volatile(slot, P2pPeerSlot::empty()) };
         }
@@ -3490,7 +3836,7 @@ impl LiveEngine {
             // 2. Preempt all TSGs ever scheduled (`_nv040364rm` + `_nv028338rm`:
             //    write `0x2634 = 0x0100_0000 | tsg`, poll `0x2634 & (1 << 20) == 0`).
             for &entry in self.tracked_tsgs.as_slice() {
-                if entry.is_video {
+                if !entry.active || entry.is_video {
                     continue;
                 }
                 self.wr32(TSG_PREEMPT_REG, 0x0100_0000 | (entry.tsg_id & 0xfff));
@@ -4530,6 +4876,7 @@ impl LiveEngine {
         self.used_runlists = 0;
         self.tracked_tsgs.clear_and_free();
         self.tracked_channels.clear_and_free();
+        self.unconfirmed_pdb_channels.clear_and_free();
         if let Some(dummy) = self.alloc_vram(0x1000, 0x1000) {
             self.pramin_zero(dummy, 0x1000);
             self.dummy_page = dummy;
@@ -5190,6 +5537,7 @@ impl Engine for LiveEngine {
                 slot.active = false;
             }
         }
+        self.retire_tsg_track(group);
     }
 
     fn instance_alloc(&mut self, _gpu: u32, _channel: u32) -> Result<Instance, NvStatus> {
@@ -5365,6 +5713,7 @@ impl Engine for LiveEngine {
     fn channel_idle(&mut self, _gpu: u32, _channel: u32) {}
 
     fn unbind(&mut self, _gpu: u32, channel: u32) -> NvStatus {
+        self.clear_pdb_unconfirmed(channel);
         if self.arch_mode.is_legacy_8b_runlist() {
             self.exec_legacy_mmio(legacy_fifo::ccsr_unbind_mmio(channel));
         } else {
@@ -5767,7 +6116,6 @@ impl Engine for LiveEngine {
                 };
                 if let Some((pt_small, pte_idx, default_slot)) = walked {
                     let pte_addr = pt_small + u64::from(pte_idx) * 8;
-                    let prev_lo = self.pramin_read32_checked(pte_addr);
                     let pte = mmu_v1::encode_pte(mmu_v1::PteParams {
                         valid: true,
                         privilege: false,
@@ -5783,24 +6131,41 @@ impl Engine for LiveEngine {
                         read_disable: false,
                         write_disable: false,
                     });
-                    if prev_lo.is_some() && self.pramin_write64_checked(pte_addr, pte) {
-                        let added_new = prev_lo.is_some_and(|w| (w & 1) == 0);
-                        if added_new {
-                            if let Some(slot_idx) = default_slot {
-                                let s = &mut self.maxwell_default_pts.as_mut_slice()[slot_idx];
-                                s.active_ptes = s.active_ptes.saturating_add(1);
+                    if let Some(slot_idx) = default_slot {
+                        match self.write_maxwell_default_pte(
+                            slot_idx,
+                            pte_addr,
+                            pte_idx as u16,
+                            pte,
+                        ) {
+                            DefaultPteWriteRes::Written => {
+                                self.flush_bus();
+                                if self.flush_tlb_aperture(pde3, false) {
+                                    (((va as u32) & !0xfff) | 0x4, ((va >> 32) as u32) & 0xff)
+                                } else {
+                                    if self.pramin_write64_checked(pte_addr, 0) {
+                                        let s = &mut self.maxwell_default_pts.as_mut_slice()
+                                            [slot_idx];
+                                        let _ = s.remove_pending_clear(pte_idx as u16);
+                                        s.active_ptes = s.active_ptes.saturating_sub(1);
+                                    } else {
+                                        self.maxwell_default_pts.as_mut_slice()[slot_idx]
+                                            .record_pending_clear(pte_idx as u16);
+                                    }
+                                    ((ctx_phys as u32) & !0xfff, ((ctx_phys >> 32) as u32) & 0xff)
+                                }
+                            }
+                            DefaultPteWriteRes::ReadFailed
+                            | DefaultPteWriteRes::WriteFailed { .. } => {
+                                ((ctx_phys as u32) & !0xfff, ((ctx_phys >> 32) as u32) & 0xff)
                             }
                         }
+                    } else if self.pramin_write64_checked(pte_addr, pte) {
                         self.flush_bus();
                         if self.flush_tlb_aperture(pde3, false) {
                             (((va as u32) & !0xfff) | 0x4, ((va >> 32) as u32) & 0xff)
                         } else {
-                            if self.pramin_write64_checked(pte_addr, 0) && added_new {
-                                if let Some(slot_idx) = default_slot {
-                                    let s = &mut self.maxwell_default_pts.as_mut_slice()[slot_idx];
-                                    s.active_ptes = s.active_ptes.saturating_sub(1);
-                                }
-                            }
+                            let _ = self.pramin_write64_checked(pte_addr, 0);
                             ((ctx_phys as u32) & !0xfff, ((ctx_phys >> 32) as u32) & 0xff)
                         }
                     } else {

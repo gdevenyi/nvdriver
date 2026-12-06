@@ -2216,12 +2216,17 @@ pub(crate) unsafe fn deactivate_runtime(pci: *mut core::ffi::c_void) {
             let node_ptr = RMAPI_NODE_PTR;
             if !node_ptr.is_null() {
                 let node = &mut *node_ptr;
+                let mut os = KernelOs;
+                node.classes
+                    .memory
+                    .release_dma_quarantine_for_gpu(gpu_id, &mut os);
                 if let Some(facts) = node.gpus.facts_mut(gpu_id) {
                     facts.video = None;
                 }
             }
             nv_rs_rmapi_node_unlock();
             nv_rs_rm_api_lock();
+            crate::uvm_interface_ffi::reclaim_quarantined_allocs_for_gpu(gpu_id);
         }
     }
 }
@@ -2436,12 +2441,13 @@ pub(crate) unsafe fn uvm_hw_set_page_directory(
     gpu_id: u32,
     old_pde3: u64,
     new_pde3: u64,
+    num_entries: u32,
     vidmem: bool,
     channels: &[(u32, u32, u64)],
 ) -> crate::rmapi_engine::SetPageDirOutcome {
     unsafe {
         if let Some(eng) = (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).by_gpu_mut(gpu_id) {
-            eng.uvm_set_page_directory(old_pde3, new_pde3, vidmem, channels)
+            eng.uvm_set_page_directory(old_pde3, new_pde3, num_entries, vidmem, channels)
         } else {
             crate::rmapi_engine::SetPageDirOutcome::FailedRolledBack
         }
@@ -2453,10 +2459,26 @@ pub(crate) unsafe fn uvm_hw_set_page_directory(
     _gpu_id: u32,
     _old_pde3: u64,
     _new_pde3: u64,
+    _num_entries: u32,
     _vidmem: bool,
     _channels: &[(u32, u32, u64)],
 ) -> crate::rmapi_engine::SetPageDirOutcome {
     crate::rmapi_engine::SetPageDirOutcome::Ok
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn uvm_hw_flush_vas_tlb(gpu_id: u32, pde3: u64) -> bool {
+    unsafe {
+        match (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).by_gpu_mut(gpu_id) {
+            Some(eng) => eng.uvm_flush_vas_tlb(pde3),
+            None => true,
+        }
+    }
+}
+
+#[cfg(nv_rs_edu_guest)]
+pub(crate) unsafe fn uvm_hw_flush_vas_tlb(_gpu_id: u32, _pde3: u64) -> bool {
+    true
 }
 
 #[cfg(not(nv_rs_edu_guest))]

@@ -5975,6 +5975,64 @@ fn channel_teardown_defers_retirement_when_preempt_group_times_out() {
         "channel must not unbind or free its instance when TSG preempt timed out: {:?}",
         world.engine.log
     );
+
+    // Recovery while TSG preemption still fails must retry preempt and MUST NOT unbind/free.
+    world.engine.take();
+    world
+        .node
+        .classes
+        .channels
+        .recover_retired_channels(&mut world.engine, GPU);
+    assert!(
+        world
+            .engine
+            .log
+            .iter()
+            .any(|entry| entry.starts_with("preempt ")),
+        "recovery must retry TSG preempt before finalizing: {:?}",
+        world.engine.log
+    );
+    assert!(
+        !world
+            .engine
+            .log
+            .iter()
+            .any(|entry| entry.starts_with("unbind ") || entry.starts_with("instance-free ")),
+        "recovery must not unbind or free while TSG preempt still fails: {:?}",
+        world.engine.log
+    );
+
+    // Once TSG preemption succeeds, recovery confirms preemption and finalizes unbind/free.
+    world.engine.fail = None;
+    world.engine.take();
+    world
+        .node
+        .classes
+        .channels
+        .recover_retired_channels(&mut world.engine, GPU);
+    assert!(
+        world
+            .engine
+            .log
+            .iter()
+            .any(|entry| entry.starts_with("preempt ")),
+        "expected final preempt_group retry on recovery: {:?}",
+        world.engine.log
+    );
+    assert!(
+        world
+            .engine
+            .log
+            .iter()
+            .any(|entry| entry.starts_with("unbind "))
+            && world
+                .engine
+                .log
+                .iter()
+                .any(|entry| entry.starts_with("instance-free ")),
+        "recovery must finalize unbind and instance-free once TSG preempt succeeds: {:?}",
+        world.engine.log
+    );
 }
 
 #[test]
