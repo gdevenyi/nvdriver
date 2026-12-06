@@ -1904,6 +1904,8 @@ impl WhileLoaded for Inner<'_> {
         #[cfg(nv_rs_edu_guest)]
         let _ = used;
         let mut steps = 0;
+        #[cfg_attr(nv_rs_edu_guest, allow(unused_mut))]
+        let mut runtime_quiesce_failed = false;
         let graphics;
         let unloaded;
         {
@@ -1930,6 +1932,8 @@ impl WhileLoaded for Inner<'_> {
                 firmware: self.firmware.as_ref().ok(),
                 #[cfg(not(nv_rs_edu_guest))]
                 nvdec_wpr_addr,
+                #[cfg(not(nv_rs_edu_guest))]
+                runtime_quiesce_failed: false,
                 steps,
                 ran: false,
             };
@@ -1939,6 +1943,10 @@ impl WhileLoaded for Inner<'_> {
             level.while_loaded = Some(&mut start);
             graphics = gr_bringup::run(&mut level, registers, io.records);
             steps = start.steps;
+            #[cfg(not(nv_rs_edu_guest))]
+            {
+                runtime_quiesce_failed = start.runtime_quiesce_failed;
+            }
             self.falcons_started = start.ran;
             notes.note(
                 NOTE_GRAPHICS,
@@ -2009,7 +2017,7 @@ impl WhileLoaded for Inner<'_> {
         }
         notes.note(NOTE_STEPS, steps);
         log_registers(io.registers, &notes, &AFTER_UNLOAD, NOTE_AFTER_UNLOAD);
-        self.result = Some(if steps == STEPS_ALL {
+        self.result = Some(if steps == STEPS_ALL && !runtime_quiesce_failed {
             notes.note(NOTE_STAGE, STAGE_COMPLETED);
             Ok(())
         } else {
@@ -2103,6 +2111,8 @@ struct Start<'a, 'b> {
     firmware: Option<&'a LoadedPack>,
     #[cfg(not(nv_rs_edu_guest))]
     nvdec_wpr_addr: Option<u64>,
+    #[cfg(not(nv_rs_edu_guest))]
+    runtime_quiesce_failed: bool,
     steps: u32,
     /// A Falcon start was attempted.
     ran: bool,
@@ -3251,7 +3261,7 @@ impl gr_bringup::WhileLoaded for Start<'_, '_> {
                                             .notes
                                             .note(0x504d_0088, u32::from(pmu_stack.loaded_mask));
                                     }
-                                    crate::bar1_bringup::run_runtime_hold(
+                                    if !crate::bar1_bringup::run_runtime_hold(
                                         io.registers,
                                         plan,
                                         computed,
@@ -3262,7 +3272,9 @@ impl gr_bringup::WhileLoaded for Start<'_, '_> {
                                         &mut on_gr_reset,
                                         &mut on_tick,
                                         &mut on_hshub_update,
-                                    );
+                                    ) {
+                                        self.runtime_quiesce_failed = true;
+                                    }
                                 }
                                 if nvlink_ready {
                                     nv_rs_core::gpu::nvlink_gv100::restore_gv100_ce_pce2lce_default(

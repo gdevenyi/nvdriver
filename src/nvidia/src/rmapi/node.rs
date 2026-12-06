@@ -1537,13 +1537,25 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                     aligned_len,
                     dma_range.is_none(),
                 ) else {
-                    if self.classes.memory.has_quarantined_dma_va(
-                        gpu,
-                        hw_pdb,
-                        aligned_va,
-                        map_len_for_va,
-                    ) {
+                    if aligned_len > 0
+                        && self.classes.memory.has_quarantined_dma_va(
+                            gpu,
+                            hw_pdb,
+                            aligned_va,
+                            aligned_len,
+                        )
+                    {
                         return NvStatus(0x65);
+                    }
+                    if aligned_len > 0
+                        && self.classes.memory.has_conflicting_dma_overlap(
+                            gpu,
+                            hw_pdb,
+                            aligned_va,
+                            aligned_len,
+                        )
+                    {
+                        return status::IN_USE;
                     }
                     return status::NO_MEMORY;
                 };

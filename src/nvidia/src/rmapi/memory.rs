@@ -3084,7 +3084,8 @@ impl<A: RmAlloc> Table<A> {
             matches!(
                 *slot,
                 QuarantinePinSlot::Pinned(existing)
-                    if backing_shares_resource(existing.gpu, existing.backing, obj.gpu, obj.backing)
+                    if existing.gpu == obj.gpu
+                        && backing_shares_resource(existing.gpu, existing.backing, obj.gpu, obj.backing)
             )
         }) {
             return;
@@ -3167,10 +3168,37 @@ impl<A: RmAlloc> Table<A> {
             }
         }
     }
+    /// Returns `true` when any live DMA mapping on `(gpu, pdb)` with a different base address
+    /// overlaps `[base, base + mapped_size)`.
+    pub fn has_conflicting_dma_overlap(
+        &self,
+        gpu: u32,
+        pdb: u64,
+        base: u64,
+        mapped_size: u64,
+    ) -> bool {
+        if mapped_size == 0 {
+            return false;
+        }
+        let Some(map_last) = base.checked_add(mapped_size - 1) else {
+            return true;
+        };
+        self.dma_mappings.iter().flatten().any(|m| {
+            !m.quarantined
+                && m.gpu == gpu
+                && m.pdb == pdb
+                && m.base != base
+                && m.mapped_size > 0
+                && m.base
+                    .checked_add(m.mapped_size - 1)
+                    .is_some_and(|m_last| m.base <= map_last && base <= m_last)
+        })
+    }
+
     /// Transactionally records an explicit `in_va != 0` DMA mapping so `take_dma_va` knows
     /// its exact span, returning `(new_slot, previous_mapping)` so the caller can roll back
-    /// cleanly if hardware mapping fails. Refuses to replace or overlap any quarantined range
-    /// on the same hardware root `(gpu, pdb)`.
+    /// cleanly if hardware mapping fails. Refuses to overlap any quarantined range or any
+    /// separate live fixed mapping (`m.base != base`) on the same hardware root `(gpu, pdb)`.
     #[allow(clippy::too_many_arguments)]
     pub fn record_dma_va_transactional(
         &mut self,
@@ -3187,7 +3215,10 @@ impl<A: RmAlloc> Table<A> {
     ) -> Option<(usize, Option<DmaMapping>)> {
         let span = size.max(0x1000);
         let last = base.checked_add(span - 1)?;
-        if self.has_quarantined_dma_va(gpu, pdb, base, span) {
+        if mapped_size > 0
+            && (self.has_quarantined_dma_va(gpu, pdb, base, mapped_size)
+                || self.has_conflicting_dma_overlap(gpu, pdb, base, mapped_size))
+        {
             return None;
         }
         let key = dma_base_key(base);

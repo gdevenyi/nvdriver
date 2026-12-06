@@ -4951,6 +4951,448 @@ fn vulkan_rm_escapes_controls_and_usermode_bar0_parity() {
 }
 
 #[test]
+fn dma_map_second_quarantine_pin_alloc_fault_restores_and_returns_slot() {
+    use super::memory;
+    use super::slab::{RmAlloc, SlotStorage};
+    use core::cell::Cell;
+
+    std::thread_local! {
+        static SLOT_GROW_BUDGET: Cell<Option<usize>> = const { Cell::new(None) };
+    }
+    struct BudgetSlots<T>(Vec<Option<T>>);
+    impl<T> SlotStorage<T> for BudgetSlots<T> {
+        const EMPTY: Self = Self(Vec::new());
+        fn as_slice(&self) -> &[Option<T>] {
+            &self.0
+        }
+        fn as_mut_slice(&mut self) -> &mut [Option<T>] {
+            &mut self.0
+        }
+        fn push_none(&mut self) -> Option<usize> {
+            let allowed = SLOT_GROW_BUDGET.with(|b| match b.get() {
+                None => true,
+                Some(0) => false,
+                Some(n) => {
+                    b.set(Some(n - 1));
+                    true
+                }
+            });
+            if !allowed {
+                return None;
+            }
+            let idx = self.0.len();
+            self.0.push(None);
+            Some(idx)
+        }
+    }
+    struct FaultAlloc;
+    impl RmAlloc for FaultAlloc {
+        type Slots<T> = BudgetSlots<T>;
+        type Vec<T> = Vec<T>;
+    }
+    type FaultNode = ControlNode<8, 64, FaultAlloc>;
+
+    struct CountingEngine {
+        calls: Vec<(u64, u64, u64)>,
+    }
+    impl crate::rmapi::channel::Engine for CountingEngine {
+        fn present(&self, _: u32) -> bool {
+            false
+        }
+        fn kernel_ids(&mut self, _: u32) -> crate::rmapi::channel::KernelIds {
+            crate::rmapi::channel::KernelIds {
+                channel_blocks: 0,
+                groups: 0,
+                channels: 0,
+            }
+        }
+        fn engine_runlist(&mut self, _: u32, _: u32) -> Option<u32> {
+            None
+        }
+        fn ramfc_policy(&mut self, _: u32) -> crate::rmapi::channel::RamfcPolicy {
+            crate::rmapi::channel::RamfcPolicy {
+                flag_3f9: false,
+                engine_mode_84c: None,
+                subdevice: 0,
+            }
+        }
+        fn timestamp(&mut self, _: u32) -> [u32; 2] {
+            [0, 0]
+        }
+        fn dummy_page(&mut self, _: u32) -> Option<u64> {
+            None
+        }
+        fn method_buffers_alloc(
+            &mut self,
+            _: u32,
+            _: u32,
+        ) -> Result<[u64; crate::rmapi::channel::RUNQUEUES], nv_rs_abi::NvStatus> {
+            Err(status::NOT_SUPPORTED)
+        }
+        fn method_buffers_free(&mut self, _: u32, _: u32) {}
+        fn instance_alloc(
+            &mut self,
+            _: u32,
+            _: u32,
+        ) -> Result<crate::rmapi::channel::Instance, nv_rs_abi::NvStatus> {
+            Err(status::NOT_SUPPORTED)
+        }
+        fn instance_free(&mut self, _: u32, _: u32, _: crate::rmapi::channel::Instance) {}
+        fn instance_begin(
+            &mut self,
+            _: u32,
+            _: crate::rmapi::channel::Instance,
+            _: crate::rmapi::channel::Phase,
+        ) -> nv_rs_abi::NvStatus {
+            status::NOT_SUPPORTED
+        }
+        fn instance_end(
+            &mut self,
+            _: u32,
+            _: crate::rmapi::channel::Instance,
+            _: crate::rmapi::channel::Phase,
+        ) {
+        }
+        fn instance_flush(&mut self, _: u32, _: crate::rmapi::channel::Instance) {}
+        fn instance_write64(
+            &mut self,
+            _: u32,
+            _: crate::rmapi::channel::Instance,
+            _: u32,
+            _: u64,
+        ) -> nv_rs_abi::NvStatus {
+            status::NOT_SUPPORTED
+        }
+        fn instance_zero(
+            &mut self,
+            _: u32,
+            _: crate::rmapi::channel::Instance,
+            _: u32,
+            _: u32,
+        ) -> nv_rs_abi::NvStatus {
+            status::NOT_SUPPORTED
+        }
+        fn instance_write(
+            &mut self,
+            _: u32,
+            _: crate::rmapi::channel::Instance,
+            _: &[(u32, u32)],
+        ) -> nv_rs_abi::NvStatus {
+            status::NOT_SUPPORTED
+        }
+        fn instance_modify(
+            &mut self,
+            _: u32,
+            _: crate::rmapi::channel::Instance,
+            _: u32,
+            _: u32,
+            _: u32,
+        ) -> nv_rs_abi::NvStatus {
+            status::NOT_SUPPORTED
+        }
+        fn userd_clear(&mut self, _: u32, _: u64, _: u32) -> nv_rs_abi::NvStatus {
+            status::NOT_SUPPORTED
+        }
+        fn bind(&mut self, _: u32, _: u32, _: u32) -> nv_rs_abi::NvStatus {
+            status::NOT_SUPPORTED
+        }
+        fn enable(&mut self, _: u32, _: u32) -> nv_rs_abi::NvStatus {
+            status::NOT_SUPPORTED
+        }
+        fn disable(&mut self, _: u32, _: u32) -> nv_rs_abi::NvStatus {
+            status::NOT_SUPPORTED
+        }
+        fn channel_idle(&mut self, _: u32, _: u32) {}
+        fn unbind(&mut self, _: u32, _: u32) -> nv_rs_abi::NvStatus {
+            status::NOT_SUPPORTED
+        }
+        fn channel_status(&mut self, _: u32, _: u32) -> u32 {
+            0
+        }
+        fn bus_flush(&mut self, _: u32) {}
+        fn runlist_flush(&mut self, _: u32) {}
+        fn runlist_begin(&mut self, _: u32, _: u32) -> nv_rs_abi::NvStatus {
+            status::NOT_SUPPORTED
+        }
+        fn runlist_group(&mut self, _: u32, _: [u32; 4]) -> nv_rs_abi::NvStatus {
+            status::NOT_SUPPORTED
+        }
+        fn runlist_channel(&mut self, _: u32, _: [u32; 4]) -> nv_rs_abi::NvStatus {
+            status::NOT_SUPPORTED
+        }
+        fn runlist_submit(&mut self, _: u32, _: u32) -> nv_rs_abi::NvStatus {
+            status::NOT_SUPPORTED
+        }
+        fn timeslice_fields(&mut self, _: u32, _: u64) -> Result<(u8, u8), nv_rs_abi::NvStatus> {
+            Err(status::NOT_SUPPORTED)
+        }
+        fn set_timeslice(&mut self, _: u32, _: Option<u32>, _: u32, _: u64) -> nv_rs_abi::NvStatus {
+            status::NOT_SUPPORTED
+        }
+        fn preempt_group(
+            &mut self,
+            _: u32,
+            _: u32,
+            _: bool,
+            _: Option<u32>,
+        ) -> nv_rs_abi::NvStatus {
+            status::NOT_SUPPORTED
+        }
+        fn gr_object_alloc(
+            &mut self,
+            _: u32,
+            _: &crate::rmapi::channel::GrObject,
+        ) -> nv_rs_abi::NvStatus {
+            status::NOT_SUPPORTED
+        }
+        fn gr_object_free(&mut self, _: u32, _: &crate::rmapi::channel::GrObject) {}
+        fn gr_context_buffers(
+            &mut self,
+            _: u32,
+            _: u32,
+            _: &mut [crate::rmapi::channel::ContextBuffer; crate::rmapi::channel::CONTEXT_BUFFERS],
+        ) -> Result<usize, nv_rs_abi::NvStatus> {
+            Err(status::NOT_SUPPORTED)
+        }
+        fn map_default_vram(
+            &mut self,
+            _: u32,
+            va: u64,
+            vram_phys: u64,
+            size: u64,
+            _: u8,
+        ) -> crate::rmapi::channel::DmaMapOutcome {
+            self.calls.push((va, vram_phys, size));
+            crate::rmapi::channel::DmaMapOutcome::Ok
+        }
+        fn map_default_sysmem(
+            &mut self,
+            _: u32,
+            va: u64,
+            token: u64,
+            _: u64,
+            page_count: u64,
+        ) -> crate::rmapi::channel::DmaMapOutcome {
+            self.calls.push((va, token, page_count * 0x1000));
+            crate::rmapi::channel::DmaMapOutcome::Ok
+        }
+    }
+
+    SLOT_GROW_BUDGET.with(|b| b.set(None));
+    let mut node = FaultNode::new();
+    let mut g = v100(0);
+    let mut facts = GpuFacts::new(0x1400_00a1, 0x1db5_10de, 0x10de_1db5, 0xa1);
+    facts.video = Some(memory::VideoRegion {
+        base: 0x0100_0000,
+        last: 0x0fff_ffff,
+    });
+    g.facts = Some(facts);
+    node.gpus.add(g).unwrap();
+    node.gpus.open(0).unwrap();
+    let c = caller(0x9002, false, 1);
+    let mut writes = UserWrites::default();
+    let mut eng = CountingEngine { calls: Vec::new() };
+
+    let mut exec = |node: &mut FaultNode,
+                    eng: &mut CountingEngine,
+                    escape: u32,
+                    top: &mut [u8],
+                    params: &mut [u8]|
+     -> i32 {
+        let call = Call {
+            caller: c,
+            escape,
+            control_node: true,
+        };
+        node.execute_full(
+            &mut crate::rmapi::memory::NoOs,
+            eng,
+            &call,
+            top,
+            params,
+            &mut [],
+            &mut writes,
+        )
+    };
+
+    // Allocate client, device, subdevice, VA space, virtual range, and two VRAM objects.
+    let mut root_req = [0u8; 48];
+    root_req[12..16].copy_from_slice(&0x00u32.to_le_bytes()); // NV01_ROOT
+    assert_eq!(
+        exec(
+            &mut node,
+            &mut eng,
+            escape::RM_ALLOC,
+            &mut root_req,
+            &mut []
+        ),
+        0
+    );
+    assert_eq!(word(&root_req, 40), status::OK.0);
+    let cl = word(&root_req, 8);
+
+    let mut alloc_fn = |node: &mut FaultNode,
+                        eng: &mut CountingEngine,
+                        parent: u32,
+                        handle: u32,
+                        class: u32,
+                        params: &mut [u8]|
+     -> u32 {
+        let mut req = [0u8; 48];
+        req[0..4].copy_from_slice(&cl.to_le_bytes());
+        req[4..8].copy_from_slice(&parent.to_le_bytes());
+        req[8..12].copy_from_slice(&handle.to_le_bytes());
+        req[12..16].copy_from_slice(&class.to_le_bytes());
+        if !params.is_empty() {
+            req[16..24].copy_from_slice(&0x1000u64.to_le_bytes());
+            req[24..28].copy_from_slice(&(params.len() as u32).to_le_bytes());
+        }
+        assert_eq!(exec(node, eng, escape::RM_ALLOC, &mut req, params), 0);
+        word(&req, 40)
+    };
+
+    let dev = 0xbeef_1001u32;
+    let sub = 0xbeef_1002u32;
+    let vas = 0xbeef_1010u32;
+    let virt_h = 0xbeef_1020u32;
+    let prev_h = 0xbeef_1030u32;
+    let repl_h = 0xbeef_1031u32;
+    assert_eq!(
+        alloc_fn(&mut node, &mut eng, cl, dev, CLASS_DEVICE, &mut [0u8; 56]),
+        status::OK.0
+    );
+    assert_eq!(
+        alloc_fn(
+            &mut node,
+            &mut eng,
+            dev,
+            sub,
+            CLASS_SUBDEVICE,
+            &mut [0u8; 4]
+        ),
+        status::OK.0
+    );
+    let mut vas_p = [0u8; 56];
+    vas_p[8..16].copy_from_slice(&0x1000_0000u64.to_le_bytes());
+    vas_p[40..48].copy_from_slice(&0x0010_0000u64.to_le_bytes());
+    assert_eq!(
+        alloc_fn(&mut node, &mut eng, dev, vas, 0x90f1, &mut vas_p),
+        status::OK.0
+    );
+    let mut virt_p = [0u8; memory::PARAMS];
+    virt_p[0..4].copy_from_slice(&1u32.to_le_bytes());
+    virt_p[8..12].copy_from_slice(&0x0008_0400u32.to_le_bytes());
+    virt_p[64..72].copy_from_slice(&0x10_0000u64.to_le_bytes());
+    virt_p[108..112].copy_from_slice(&vas.to_le_bytes());
+    assert_eq!(
+        alloc_fn(
+            &mut node,
+            &mut eng,
+            dev,
+            virt_h,
+            memory::CLASS_VIRTUAL,
+            &mut virt_p
+        ),
+        status::OK.0
+    );
+    let virt_base = match node.classes.memory.find(cl, virt_h).unwrap().backing {
+        memory::Backing::Virtual { range: Some(r), .. } => r.base,
+        other => panic!("expected Virtual range, got {other:?}"),
+    };
+    for h in [prev_h, repl_h] {
+        let mut heap = [0u8; 0xb8];
+        heap[0x00..0x04].copy_from_slice(&cl.to_le_bytes());
+        heap[0x04..0x08].copy_from_slice(&dev.to_le_bytes());
+        heap[0x08..0x0c].copy_from_slice(&2u32.to_le_bytes()); // ALLOC_SIZE
+        heap[0x28..0x2c].copy_from_slice(&1u32.to_le_bytes());
+        heap[0x2c..0x30].copy_from_slice(&h.to_le_bytes());
+        heap[0x34..0x38].copy_from_slice(&0x0000_4000u32.to_le_bytes());
+        heap[0x58..0x60].copy_from_slice(&0x4000u64.to_le_bytes());
+        assert_eq!(
+            exec(
+                &mut node,
+                &mut eng,
+                escape::RM_VID_HEAP_CONTROL,
+                &mut heap,
+                &mut []
+            ),
+            0
+        );
+        assert_eq!(word(&heap, 0x14), status::OK.0);
+    }
+
+    // Install initial 2-page fixed mapping for `prev_h` at `fixed_va`.
+    let fixed_va = virt_base + 0x2000;
+    let mut map_req = [0u8; 64];
+    map_req[0x00..0x04].copy_from_slice(&cl.to_le_bytes());
+    map_req[0x04..0x08].copy_from_slice(&dev.to_le_bytes());
+    map_req[0x08..0x0c].copy_from_slice(&virt_h.to_le_bytes());
+    map_req[0x0c..0x10].copy_from_slice(&prev_h.to_le_bytes());
+    map_req[0x18..0x20].copy_from_slice(&0x2000u64.to_le_bytes());
+    map_req[0x20..0x24].copy_from_slice(&0x0000_8000u32.to_le_bytes()); // FLAG_DMA_OFFSET_FIXED
+    map_req[0x30..0x38].copy_from_slice(&fixed_va.to_le_bytes());
+    assert_eq!(exec(&mut node, &mut eng, 0x57, &mut map_req, &mut []), 0);
+    assert_eq!(word(&map_req, 0x38), status::OK.0);
+    assert_eq!(eng.calls.len(), 1);
+
+    // Conflicting fixed overlap at `fixed_va + 0x1000` must be rejected with IN_USE before PTE writes.
+    eng.calls.clear();
+    let mut overlap_req = map_req;
+    overlap_req[0x0c..0x10].copy_from_slice(&repl_h.to_le_bytes());
+    overlap_req[0x18..0x20].copy_from_slice(&0x1000u64.to_le_bytes());
+    overlap_req[0x30..0x38].copy_from_slice(&(fixed_va + 0x1000).to_le_bytes());
+    assert_eq!(
+        exec(&mut node, &mut eng, 0x57, &mut overlap_req, &mut []),
+        0
+    );
+    assert_eq!(word(&overlap_req, 0x38), status::IN_USE.0);
+    assert!(eng.calls.is_empty());
+
+    // Replacing `prev_h` with `repl_h` at `fixed_va` needs 2 quarantine-pin slots (`pin_needed == 2`).
+    // The initial mapping of `prev_h` left 1 free slot in `dma_quarantine_pins`, so `budget = 0`
+    // allows the 1st reservation (slot 0) and rejects the 2nd (growth refused):
+    // RM_MAP_MEMORY_DMA must return NO_MEMORY, make zero engine map calls, restore `prev_h`,
+    // and return the 1st reserved pin slot cleanly.
+    let mut repl_req = map_req;
+    repl_req[0x0c..0x10].copy_from_slice(&repl_h.to_le_bytes());
+    repl_req[0x30..0x38].copy_from_slice(&fixed_va.to_le_bytes());
+    SLOT_GROW_BUDGET.with(|b| b.set(Some(0)));
+    assert_eq!(exec(&mut node, &mut eng, 0x57, &mut repl_req, &mut []), 0);
+    assert_eq!(word(&repl_req, 0x38), status::NO_MEMORY.0);
+    assert!(
+        eng.calls.is_empty(),
+        "pin reservation failure must not invoke engine map"
+    );
+
+    // Confirm `prev_h` was restored (conflicting overlap at `fixed_va + 0x1000` is STILL IN_USE
+    // and `pin_needed` at `fixed_va` is still 2).
+    let mut still_overlap = map_req;
+    still_overlap[0x0c..0x10].copy_from_slice(&repl_h.to_le_bytes());
+    still_overlap[0x18..0x20].copy_from_slice(&0x1000u64.to_le_bytes());
+    still_overlap[0x30..0x38].copy_from_slice(&(fixed_va + 0x1000).to_le_bytes());
+    assert_eq!(
+        exec(&mut node, &mut eng, 0x57, &mut still_overlap, &mut []),
+        0
+    );
+    assert_eq!(word(&still_overlap, 0x38), status::IN_USE.0);
+    assert!(eng.calls.is_empty());
+
+    // Now allow exactly 1 more slot growth (`budget = 1`, NOT 2): succeeding proves the 1st
+    // reserved slot from the failed attempt was returned rather than leaked.
+    let mut repl_req_ok = map_req;
+    repl_req_ok[0x0c..0x10].copy_from_slice(&repl_h.to_le_bytes());
+    repl_req_ok[0x30..0x38].copy_from_slice(&fixed_va.to_le_bytes());
+    SLOT_GROW_BUDGET.with(|b| b.set(Some(1)));
+    assert_eq!(
+        exec(&mut node, &mut eng, 0x57, &mut repl_req_ok, &mut []),
+        0
+    );
+    assert_eq!(word(&repl_req_ok, 0x38), status::OK.0);
+    assert_eq!(eng.calls.len(), 1);
+    SLOT_GROW_BUDGET.with(|b| b.set(None));
+}
+
+#[test]
 fn wave8_wpr_info_three_tier_vram_pascal_uvm_and_ptop_discovery() {
     use crate::gpu::chip_arch::ArchFamily;
     use crate::gpu::legacy_hal::pre_gsp_boot;

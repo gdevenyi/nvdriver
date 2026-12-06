@@ -2531,7 +2531,9 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                     }
                 }
             }
-            crate::rmapi_node::deactivate_runtime(pci);
+            if !crate::rmapi_node::deactivate_runtime(pci) && restore_err.is_none() {
+                restore_err = Some(-5);
+            }
             return match restore_err {
                 Some(err) => Err(err),
                 None => Ok(()),

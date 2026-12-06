@@ -33,7 +33,7 @@ pub const MAX_UVM_CHANNELS: usize = 256;
 pub const MAX_UVM_PAGING_CHANNELS: usize = 32;
 pub const MAX_UVM_ALLOCS: usize = 1024;
 pub const MAX_UVM_QUARANTINED_ALLOCS: usize = 1024;
-const MAX_FREE_INTERNAL_VAS: usize = 32;
+const MAX_FREE_INTERNAL_VAS: usize = MAX_UVM_QUARANTINED_ALLOCS;
 pub const MAX_UVM_ACCESS_CNTRS: usize = 32;
 pub const MAX_UVM_ACCESS_BITS_BUFS: usize = 32;
 pub const MAX_UVM_DUPED_HANDLES: usize = 2048;
@@ -227,6 +227,7 @@ struct MemoryAllocSlot {
     gpu_va: u64,
     length: u64,
     is_vidmem: bool,
+    hw_mapped: bool,
     phys_handle: u32,
     quarantined: bool,
     quarantined_gpu_id: u32,
@@ -314,6 +315,8 @@ pub struct UvmInterfaceRegistry {
     allocs: [Option<MemoryAllocSlot>; MAX_UVM_ALLOCS],
     quarantined_allocs: [Option<QuarantinedAllocSlot>; MAX_UVM_QUARANTINED_ALLOCS],
     free_internal_vas: [Option<(u64, u64)>; MAX_FREE_INTERNAL_VAS],
+    reclaimed_vas_queue: [u64; MAX_UVM_ADDRESS_SPACES],
+    unconfirmed_vas_queue: [u64; MAX_UVM_ADDRESS_SPACES],
     access_cntrs: [Option<AccessCntrSlot>; MAX_UVM_ACCESS_CNTRS],
     access_bits_bufs: [Option<AccessBitsBufSlot>; MAX_UVM_ACCESS_BITS_BUFS],
     duped_handles: [Option<DupedHandleSlot>; MAX_UVM_DUPED_HANDLES],
@@ -350,6 +353,8 @@ impl UvmInterfaceRegistry {
             allocs: [None; MAX_UVM_ALLOCS],
             quarantined_allocs: [None; MAX_UVM_QUARANTINED_ALLOCS],
             free_internal_vas: [None; MAX_FREE_INTERNAL_VAS],
+            reclaimed_vas_queue: [0; MAX_UVM_ADDRESS_SPACES],
+            unconfirmed_vas_queue: [0; MAX_UVM_ADDRESS_SPACES],
             access_cntrs: [None; MAX_UVM_ACCESS_CNTRS],
             access_bits_bufs: [None; MAX_UVM_ACCESS_BITS_BUFS],
             duped_handles: [None; MAX_UVM_DUPED_HANDLES],
@@ -1240,44 +1245,35 @@ impl UvmInterfaceRegistry {
         if !align.is_power_of_two() {
             return Err(NvStatus::INVALID_ARGUMENT);
         }
+        let slot_idx = self
+            .allocs
+            .iter()
+            .position(Option::is_none)
+            .ok_or(NV_ERR_INSUFFICIENT_RESOURCES)?;
         let gpu_va = self
-            .next_gpu_va
-            .checked_add(align - 1)
-            .ok_or(NV_ERR_INSUFFICIENT_RESOURCES)?
-            & !(align - 1);
-        let aligned_len = length
-            .checked_add(0xfff)
-            .ok_or(NV_ERR_INSUFFICIENT_RESOURCES)?
-            & !0xfff;
-        let next = gpu_va
-            .checked_add(aligned_len)
+            .alloc_internal_gpu_va(length, align)
             .ok_or(NV_ERR_INSUFFICIENT_RESOURCES)?;
         let phys_handle = if alloc_info.h_phys_handle != 0 {
             alloc_info.h_phys_handle
         } else {
             self.alloc_handle() as u32
         };
-        for slot in self.allocs.iter_mut() {
-            if slot.is_none() {
-                *slot = Some(MemoryAllocSlot {
-                    va_space_handle: va_space,
-                    gpu_va,
-                    length,
-                    is_vidmem,
-                    phys_handle,
-                    quarantined: false,
-                    quarantined_gpu_id: 0,
-                    ptes_cleared: false,
-                });
-                self.next_gpu_va = next;
-                alloc_info.h_phys_handle = phys_handle;
-                if alloc_info.b_contiguous_phys_alloc != 0 {
-                    alloc_info.gpu_phys_offset = gpu_va & 0xffff_ffff;
-                }
-                return Ok(gpu_va);
-            }
+        self.allocs[slot_idx] = Some(MemoryAllocSlot {
+            va_space_handle: va_space,
+            gpu_va,
+            length,
+            is_vidmem,
+            hw_mapped: false,
+            phys_handle,
+            quarantined: false,
+            quarantined_gpu_id: 0,
+            ptes_cleared: false,
+        });
+        alloc_info.h_phys_handle = phys_handle;
+        if alloc_info.b_contiguous_phys_alloc != 0 {
+            alloc_info.gpu_phys_offset = gpu_va & 0xffff_ffff;
         }
-        Err(NV_ERR_INSUFFICIENT_RESOURCES)
+        Ok(gpu_va)
     }
 
     /// `nvUvmInterfaceMemoryAllocFB` (`nv_uvm_interface.c:333-353`).
@@ -1494,6 +1490,22 @@ impl UvmInterfaceRegistry {
         self.device_gpu(device).ok().map(|g| g.uuid)
     }
 
+    /// Returns the authoritative 16-byte GPU UUID for a live UVM VA space handle.
+    pub fn vas_gpu_uuid(&self, va_space: u64) -> Option<[u8; 16]> {
+        let vas = self
+            .address_spaces
+            .iter()
+            .flatten()
+            .find(|s| s.handle == va_space)?;
+        self.device_uuid(vas.device_handle)
+    }
+
+    /// Returns the authoritative 16-byte GPU UUID for a live UVM TSG handle.
+    pub fn tsg_gpu_uuid(&self, tsg: u64) -> Option<[u8; 16]> {
+        let t = self.tsgs.iter().flatten().find(|t| t.handle == tsg)?;
+        self.vas_gpu_uuid(t.va_space_handle)
+    }
+
     /// Returns the 16-byte GPU UUID for a registered `gpu_id`.
     pub fn gpu_uuid_by_id(&self, gpu_id: u32) -> Option<[u8; 16]> {
         self.gpus
@@ -1515,7 +1527,9 @@ impl UvmInterfaceRegistry {
             .allocs
             .iter()
             .flatten()
-            .find(|a| a.va_space_handle == src_va_space && a.gpu_va == src_address)
+            .find(|a| {
+                !a.quarantined && a.va_space_handle == src_va_space && a.gpu_va == src_address
+            })
             .copied()
             .ok_or(NV_ERR_INVALID_OBJECT_HANDLE)?;
         let mut info = UvmGpuAllocInfo {
@@ -1577,7 +1591,7 @@ impl UvmInterfaceRegistry {
             .allocs
             .iter()
             .flatten()
-            .find(|a| a.va_space_handle == va_space && a.gpu_va == gpu_va)
+            .find(|a| !a.quarantined && a.va_space_handle == va_space && a.gpu_va == gpu_va)
             .ok_or(NV_ERR_INVALID_OBJECT_HANDLE)?;
         if length > alloc.length {
             return Err(NvStatus::INVALID_ARGUMENT);
@@ -1930,18 +1944,129 @@ impl UvmInterfaceRegistry {
                 .all(|a| a.ptes_cleared)
     }
 
+    /// Marks a live allocation as having installed hardware PTEs in its VA space.
+    pub fn mark_alloc_hw_mapped(&mut self, va_space: u64, gpu_va: u64) {
+        for slot in self.allocs.iter_mut().flatten() {
+            if !slot.quarantined && slot.va_space_handle == va_space && slot.gpu_va == gpu_va {
+                slot.hw_mapped = true;
+                return;
+            }
+        }
+    }
+
+    /// Returns `(gpu_id, hw_pde3, hw_pde0, length, hw_mapped)` for a live allocation.
+    pub fn live_alloc_hw_info(
+        &self,
+        va_space: u64,
+        gpu_va: u64,
+    ) -> Option<(u32, u64, u64, u64, bool)> {
+        let alloc = self
+            .allocs
+            .iter()
+            .flatten()
+            .find(|a| !a.quarantined && a.va_space_handle == va_space && a.gpu_va == gpu_va)?;
+        let (gpu_id, _, pde3, pde0) = self.vas_hw_info(va_space).unwrap_or((0, 0, 0, 0));
+        Some((gpu_id, pde3, pde0, alloc.length, alloc.hw_mapped))
+    }
+
+    /// Returns the next live hardware-mapped allocation's GPU VA in `va_space`.
+    pub fn next_live_hw_mapped_alloc_in_vas(&self, va_space: u64) -> Option<u64> {
+        self.allocs
+            .iter()
+            .flatten()
+            .find(|a| !a.quarantined && a.hw_mapped && a.va_space_handle == va_space)
+            .map(|a| a.gpu_va)
+    }
+
+    /// Returns the next live VA space handle owned by `device`.
+    pub fn next_vas_in_device(&self, device: u64) -> Option<u64> {
+        self.address_spaces
+            .iter()
+            .flatten()
+            .find(|v| v.device_handle == device)
+            .map(|v| v.handle)
+    }
+
+    /// Returns the next live VA space handle owned by any device in `session`.
+    pub fn next_vas_in_session(&self, session: u64) -> Option<u64> {
+        for dev in self.devices.iter().flatten() {
+            if dev.session_handle == session {
+                if let Some(vas) = self.next_vas_in_device(dev.handle) {
+                    return Some(vas);
+                }
+            }
+        }
+        None
+    }
+
+    /// Queues a VA space handle whose cleanup/TLB invalidation was confirmed so the C bridge
+    /// can drain its quarantined and live host backing after parent device/session destroy.
+    pub fn push_reclaimed_vas(&mut self, va_space: u64) {
+        if va_space == 0 || self.reclaimed_vas_queue.contains(&va_space) {
+            return;
+        }
+        for slot in self.reclaimed_vas_queue.iter_mut() {
+            if *slot == 0 {
+                *slot = va_space;
+                return;
+            }
+        }
+    }
+
+    pub fn pop_reclaimed_vas(&mut self) -> u64 {
+        for slot in self.reclaimed_vas_queue.iter_mut() {
+            if *slot != 0 {
+                let vas = *slot;
+                *slot = 0;
+                return vas;
+            }
+        }
+        0
+    }
+
+    /// Queues a VA space handle whose cleanup was unconfirmed during parent destroy so the
+    /// C bridge moves its `g_bridge_mems` entries to quarantine without freeing live pages.
+    pub fn push_unconfirmed_vas(&mut self, va_space: u64) {
+        if va_space == 0 || self.unconfirmed_vas_queue.contains(&va_space) {
+            return;
+        }
+        for slot in self.unconfirmed_vas_queue.iter_mut() {
+            if *slot == 0 {
+                *slot = va_space;
+                return;
+            }
+        }
+    }
+
+    pub fn pop_unconfirmed_vas(&mut self) -> u64 {
+        for slot in self.unconfirmed_vas_queue.iter_mut() {
+            if *slot != 0 {
+                let vas = *slot;
+                *slot = 0;
+                return vas;
+            }
+        }
+        0
+    }
+
     pub fn reclaim_quarantined_allocs_for_vas(&mut self, va_space: u64) {
         if va_space == 0 {
             return;
         }
-        for slot in self.quarantined_allocs.iter_mut() {
-            if slot.is_some_and(|q| q.va_space_handle == va_space) {
-                *slot = None;
+        for idx in 0..MAX_UVM_QUARANTINED_ALLOCS {
+            if let Some(q) = self.quarantined_allocs[idx] {
+                if q.va_space_handle == va_space {
+                    self.release_internal_gpu_va(q.gpu_va, q.length);
+                    self.quarantined_allocs[idx] = None;
+                }
             }
         }
-        for slot in self.allocs.iter_mut() {
-            if slot.is_some_and(|a| a.quarantined && a.va_space_handle == va_space) {
-                *slot = None;
+        for idx in 0..MAX_UVM_ALLOCS {
+            if let Some(a) = self.allocs[idx] {
+                if a.quarantined && a.va_space_handle == va_space {
+                    self.release_internal_gpu_va(a.gpu_va, a.length);
+                    self.allocs[idx] = None;
+                }
             }
         }
         for vas in self.address_spaces.iter_mut().flatten() {
@@ -1973,16 +2098,23 @@ impl UvmInterfaceRegistry {
     }
 
     /// Reclaims quarantined UVM sysmem allocation records belonging strictly to `gpu_id`
-    /// (matching `gpu_id` exactly, including `0`, never treating `0` as an all-GPU wildcard).
+    /// (matching `gpu_id` exactly, including `0`, never treating `0` as an all-GPU wildcard)
+    /// and returns each saved VA range to the allocator before clearing its record.
     pub fn reclaim_quarantined_allocs_for_gpu(&mut self, gpu_id: u32) {
-        for slot in self.quarantined_allocs.iter_mut() {
-            if slot.is_some_and(|q| q.gpu_id == gpu_id) {
-                *slot = None;
+        for idx in 0..MAX_UVM_QUARANTINED_ALLOCS {
+            if let Some(q) = self.quarantined_allocs[idx] {
+                if q.gpu_id == gpu_id {
+                    self.release_internal_gpu_va(q.gpu_va, q.length);
+                    self.quarantined_allocs[idx] = None;
+                }
             }
         }
-        for slot in self.allocs.iter_mut() {
-            if slot.is_some_and(|a| a.quarantined && a.quarantined_gpu_id == gpu_id) {
-                *slot = None;
+        for idx in 0..MAX_UVM_ALLOCS {
+            if let Some(a) = self.allocs[idx] {
+                if a.quarantined && a.quarantined_gpu_id == gpu_id {
+                    self.release_internal_gpu_va(a.gpu_va, a.length);
+                    self.allocs[idx] = None;
+                }
             }
         }
     }
@@ -1990,12 +2122,18 @@ impl UvmInterfaceRegistry {
     /// Explicit all-GPU quarantine reclamation for full module teardown.
     #[allow(dead_code)]
     pub fn reclaim_all_quarantined_allocs(&mut self) {
-        for slot in self.quarantined_allocs.iter_mut() {
-            *slot = None;
+        for idx in 0..MAX_UVM_QUARANTINED_ALLOCS {
+            if let Some(q) = self.quarantined_allocs[idx] {
+                self.release_internal_gpu_va(q.gpu_va, q.length);
+                self.quarantined_allocs[idx] = None;
+            }
         }
-        for slot in self.allocs.iter_mut() {
-            if slot.is_some_and(|a| a.quarantined) {
-                *slot = None;
+        for idx in 0..MAX_UVM_ALLOCS {
+            if let Some(a) = self.allocs[idx] {
+                if a.quarantined {
+                    self.release_internal_gpu_va(a.gpu_va, a.length);
+                    self.allocs[idx] = None;
+                }
             }
         }
     }
@@ -2050,21 +2188,51 @@ impl UvmInterfaceRegistry {
     }
 
     /// Returns a previously reserved GPU VA back to the internal allocator after a confirmed
-    /// rollback (must NOT be called after an unconfirmed `0x65` rollback).
+    /// rollback or confirmed quarantine reclamation (must NOT be called after an unconfirmed
+    /// `0x65` rollback or detach).
     pub fn release_internal_gpu_va(&mut self, va: u64, bytes: u64) {
         let Some(aligned_bytes) = bytes.checked_add(0xfff).map(|b| b & !0xfff) else {
             return;
         };
-        if aligned_bytes == 0 {
+        if aligned_bytes == 0 || va == 0 {
             return;
         }
-        if va.checked_add(aligned_bytes) == Some(self.next_gpu_va) {
-            self.next_gpu_va = va;
+        let mut start = va;
+        let mut len = aligned_bytes;
+        // Coalesce with any already-free adjacent ranges in `free_internal_vas`.
+        loop {
+            let mut merged = false;
+            for slot in self.free_internal_vas.iter_mut() {
+                if let Some((fva, flen)) = *slot {
+                    if fva.checked_add(flen) == Some(start) {
+                        if let Some(total) = flen.checked_add(len) {
+                            start = fva;
+                            len = total;
+                            *slot = None;
+                            merged = true;
+                            break;
+                        }
+                    } else if start.checked_add(len) == Some(fva) {
+                        if let Some(total) = len.checked_add(flen) {
+                            len = total;
+                            *slot = None;
+                            merged = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            if !merged {
+                break;
+            }
+        }
+        if start.checked_add(len) == Some(self.next_gpu_va) {
+            self.next_gpu_va = start;
             return;
         }
         for slot in self.free_internal_vas.iter_mut() {
             if slot.is_none() {
-                *slot = Some((va, aligned_bytes));
+                *slot = Some((start, len));
                 return;
             }
         }
@@ -3431,13 +3599,36 @@ mod tests {
         reg.reclaim_quarantined_allocs_for_gpu(0);
         assert_eq!(reg.quarantined_allocs.iter().flatten().count(), 2);
 
-        // Detaching on unconfirmed VAS teardown keeps GPU-owned quarantine until GPU quiescence.
+        // Detaching on unconfirmed VAS teardown keeps GPU-owned quarantine AND preserves
+        // the quarantined VA ranges until GPU quiescence.
         reg.detach_quarantined_allocs_for_vas(vas);
         assert!(!reg.has_quarantined_allocs_for_vas(vas));
         assert_eq!(reg.quarantined_allocs.iter().flatten().count(), 2);
+        let probe_va = reg.memory_alloc_sys(vas, 0x2000, &mut info).unwrap();
+        assert_ne!(probe_va, sys_va);
+        assert_ne!(probe_va, sys_va2);
+        assert_eq!(reg.memory_free(vas, probe_va), NvStatus::OK);
+
+        // Confirmed VA-space quarantine reclaim returns its saved VA range to the allocator.
+        let (vas_reclaim, _) = reg.address_space_create(dev, 0, 1u64 << 49, false).unwrap();
+        let rec_va = reg
+            .memory_alloc_sys(vas_reclaim, 0x2000, &mut info)
+            .unwrap();
+        assert!(reg.quarantine_memory_alloc(vas_reclaim, rec_va, 42, true));
+        reg.reclaim_quarantined_allocs_for_vas(vas_reclaim);
+        let reused_after_vas_reclaim = reg
+            .memory_alloc_sys(vas_reclaim, 0x2000, &mut info)
+            .unwrap();
+        assert_eq!(reused_after_vas_reclaim, rec_va);
+        assert_eq!(
+            reg.memory_free(vas_reclaim, reused_after_vas_reclaim),
+            NvStatus::OK
+        );
+        assert_eq!(reg.address_space_destroy(vas_reclaim), NvStatus::OK);
 
         // 3. Full quarantine table retains failed mappings in-place inside `allocs` so they
-        //    remain discoverable for teardown and are never dropped untracked.
+        //    remain discoverable for teardown and are never dropped untracked, while live
+        //    lookups (`memory_free`, `dup_allocation`, `memory_cpu_map`) exclude them.
         for slot in reg.quarantined_allocs.iter_mut() {
             if slot.is_none() {
                 *slot = Some(QuarantinedAllocSlot {
@@ -3458,6 +3649,14 @@ mod tests {
             reg.memory_free(vas, overflow_va),
             NV_ERR_INVALID_OBJECT_HANDLE
         );
+        assert_eq!(
+            reg.dup_allocation(vas, overflow_va, vas, 4096),
+            Err(NV_ERR_INVALID_OBJECT_HANDLE)
+        );
+        assert_eq!(
+            reg.memory_cpu_map(vas, overflow_va, 0x1000),
+            Err(NV_ERR_INVALID_OBJECT_HANDLE)
+        );
         reg.detach_quarantined_allocs_for_vas(vas);
         assert_eq!(reg.allocs.iter().flatten().count(), 1);
         reg.reclaim_quarantined_allocs_for_gpu(42);
@@ -3467,6 +3666,14 @@ mod tests {
             .iter()
             .flatten()
             .all(|q| q.gpu_id == 99));
+        // Confirmed GPU-quiescence reclaim returned GPU 42's quarantined VA ranges for reuse.
+        let reused_after_gpu_reclaim = reg.memory_alloc_sys(vas, 0x2000, &mut info).unwrap();
+        assert!(
+            reused_after_gpu_reclaim == sys_va
+                || reused_after_gpu_reclaim == sys_va2
+                || reused_after_gpu_reclaim == overflow_va
+        );
+        assert_eq!(reg.memory_free(vas, reused_after_gpu_reclaim), NvStatus::OK);
         reg.reclaim_all_quarantined_allocs();
         assert_eq!(reg.quarantined_allocs.iter().flatten().count(), 0);
     }
