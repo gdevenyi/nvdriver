@@ -76,6 +76,7 @@ static NVOS61_VBLANK_INFLIGHT: [AtomicU32; MAX_NVOS61_VBLANK_CBS] =
 fn arch_family_from_boot0(boot0: u32) -> nv_rs_core::gpu::chip_arch::ArchFamily {
     use nv_rs_core::gpu::chip_arch::ArchFamily;
     match (boot0 >> 20) & 0x1ff {
+        0x0c0..=0x0df => ArchFamily::Fermi,
         0x110..=0x11f => ArchFamily::Maxwell1,
         0x120..=0x12f => ArchFamily::Maxwell2,
         0x130..=0x13f => ArchFamily::Pascal,

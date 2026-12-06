@@ -96,7 +96,7 @@ static int nv_rs_probe(struct pci_dev *pdev, const struct pci_device_id *id)
     if (error) goto fail_lease;
     error = nv_rs_pci_read32(lease, 0xa00, &info.boot42);
     if (error) goto fail_lease;
-    if (info.boot0 == U32_MAX || info.boot42 == U32_MAX) {
+    if (info.boot0 == U32_MAX || (info.boot42 == U32_MAX && !nv_rs_allow_legacy_fermi())) {
         error = -ENODEV; goto fail_lease;
     }
     info.vendor = pdev->vendor; info.device = pdev->device;

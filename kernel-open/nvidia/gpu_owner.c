@@ -76,6 +76,10 @@ static bool runtime_engines = true;
 module_param(runtime_engines, bool, 0400);
 MODULE_PARM_DESC(runtime_engines, "Run faithful first-open stages through Level 9 + BAR1 and keep engines live across RM API / UVM sessions (default: 1); tears down on remove");
 bool nv_rs_runtime_engines(void) { return runtime_engines; }
+static bool allow_legacy_fermi;
+module_param(allow_legacy_fermi, bool, 0400);
+MODULE_PARM_DESC(allow_legacy_fermi, "Opt-in admission of legacy Fermi GPUs (e.g. GF106 0x0dc4) for read-only bring-up, VRAM sizing, and thermal/hwmon telemetry (default: 0)");
+bool nv_rs_allow_legacy_fermi(void) { return allow_legacy_fermi; }
 static bool live_pci_irq = true;
 module_param(live_pci_irq, bool, 0444);
 MODULE_PARM_DESC(live_pci_irq, "Storm-guarded PCI IRQ arming in LiveEngine (default on; pass 0 to disable)");

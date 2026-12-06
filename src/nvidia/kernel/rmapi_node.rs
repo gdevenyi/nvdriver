@@ -2052,6 +2052,66 @@ pub(crate) unsafe fn update_live_telemetry(
     }
 }
 
+/// Populates RMAPI `GpuFacts` for an opt-in legacy Fermi (`GF10x`/`GF11x`) GPU in
+/// read-only telemetry mode (VRAM size from R390.157 `_nv018827rm` + `_nv015518rm`,
+/// PROM VBIOS version, fuse UUID, and cache flush) without activating unsupported
+/// Maxwell/Pascal/Volta channel execution engines.
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+pub(crate) unsafe fn activate_fermi_telemetry_runtime(
+    pci: *mut core::ffi::c_void,
+    vram_bytes: u64,
+) -> Result<(), i32> {
+    unsafe {
+        unsafe extern "C" {
+            fn nv_rs_pci_gpu_id(pci: *mut core::ffi::c_void) -> u32;
+            fn nv_rs_pci_read32(pci: *mut core::ffi::c_void, offset: u64, value: *mut u32) -> i32;
+        }
+        let node_ptr = RMAPI_NODE_PTR;
+        if node_ptr.is_null() {
+            return Err(-19);
+        }
+        let node = &mut *node_ptr;
+        let gpu_id = nv_rs_pci_gpu_id(pci);
+        if gpu_id == u32::MAX {
+            return Err(-19);
+        }
+        if let Some(facts) = node.gpus.facts_mut(gpu_id) {
+            let rd = |off: u64| -> u32 {
+                let mut v = 0u32;
+                let _ = nv_rs_pci_read32(pci, off, &mut v);
+                v
+            };
+            let try_rd = |off: u64| -> Option<u32> {
+                let mut v = 0u32;
+                if nv_rs_pci_read32(pci, off, &mut v) != 0 {
+                    return None;
+                }
+                Some(v)
+            };
+            if vram_bytes >= 64 * 1024 * 1024 {
+                facts.vram_total_bytes = vram_bytes;
+            }
+            facts.uuid = nv_rs_core::rmapi::gpu::try_compute_gpu_uuid_from_fuses(try_rd)
+                .unwrap_or([core::hint::black_box(0u8); 16]);
+            if let Some((bver, oem)) = nv_rs_core::rmapi::nvml_ctrl::read_prom_bios_version(&rd) {
+                facts.bios_version = bver;
+                facts.bios_oem_version = oem;
+            }
+            // Clear GV100-shaped default clocks/voltage so /sys/class/hwmon only publishes
+            // live Fermi hardware readings (PTHERM 0x20400) rather than synthetic defaults.
+            facts.live_gpc_khz = 0;
+            facts.live_mclk_khz = 0;
+            facts.live_volt_uv = 0;
+            facts.gpu_initialized = true;
+        }
+        if let Some(instance) = node.gpus.instance_of(gpu_id) {
+            node.cache.flush(instance as u8);
+        }
+        Ok(())
+    }
+}
+
 /// Activates a Maxwell (`GM107`–`GM206`) or Pascal (`GP100`–`GP108`) pre-GSP live engine
 /// using real hardware-probed `vram_bytes` (`_nv041678rm`: `0x1183a4 << 20`).
 #[cfg(not(nv_rs_edu_guest))]

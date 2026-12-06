@@ -1702,6 +1702,11 @@ const NOTE_LEGACY_FW: u32 = 0x4c47_0005;
 const NOTE_LEGACY_ACR_MB0: u32 = 0x4c47_0006;
 const NOTE_LEGACY_HBM_RESTORE_FAIL: u32 = 0x4c47_0007;
 const NOTE_LEGACY_HBM_LOCK_FAIL: u32 = 0x4c47_0008;
+const NOTE_FERMI_BOOT0: u32 = 0x4645_0001;
+const NOTE_FERMI_STAGE: u32 = 0x4645_0002;
+const NOTE_FERMI_FBPA_MASK: u32 = 0x4645_0003;
+const NOTE_FERMI_VRAM_MB: u32 = 0x4645_0004;
+const NOTE_FERMI_TEMP_C: u32 = 0x4645_0005;
 
 const LEGACY_ACR_MAX_IMAGE: usize = 24_576;
 
@@ -2840,6 +2845,87 @@ fn apply_opt_in_gddr5x_timings(
     }
 }
 
+/// Read-only opt-in bring-up and live thermal/inventory runtime for legacy Fermi
+/// (`GF10x`/`GF11x`, R390.157) GPUs. Performs zero destructive register writes so the
+/// card returns cleanly to stock drivers (`nouveau` / R390) on unload.
+#[inline(never)]
+fn boot_fermi_pre_gsp(
+    lease: &GpuLease,
+    boot0: u32,
+    level: u32,
+    runtime: bool,
+) -> Result<(), i32> {
+    let pci = lease.pci_token();
+    unsafe {
+        nv_rs_bringup_note(pci, NOTE_FERMI_BOOT0, boot0);
+        nv_rs_bringup_note(pci, NOTE_FERMI_STAGE, 1);
+    }
+    if level == 0 {
+        return Err(-95);
+    }
+    let mut guard = unsafe { lease.lock_register_io() }?;
+    let alive = guard.read(0)?;
+    if alive == u32::MAX {
+        return Err(-5);
+    }
+    let num_fbpas = guard.read(0x0002_2438).unwrap_or(0) & 0x1f;
+    let opt_fbpa = guard.read(0x0002_2554).unwrap_or(u32::MAX);
+    let active_fbpa_mask = if (1..=16).contains(&num_fbpas) {
+        (!opt_fbpa) & ((1u32 << num_fbpas) - 1)
+    } else {
+        0
+    };
+    let vram_bytes = nv_rs_core::mmu::vram::read_vram_bytes_for_family(
+        nv_rs_core::gpu::chip_arch::ArchFamily::Fermi,
+        |reg| guard.read(reg).ok(),
+    )
+    .unwrap_or(0);
+    // R390.157 `_nv033221rm`: `NV_THERM_I2CS_SENSOR_00` (0x20400) low byte = integer °C.
+    let raw_temp = guard.read(0x0002_0400).unwrap_or(0);
+    let temp_c = if (raw_temp >> 20) != 0xbad && raw_temp != u32::MAX {
+        raw_temp & 0xff
+    } else {
+        0
+    };
+    let _pmc_enable = guard.read(0x0000_0200).unwrap_or(0);
+    let _ptimer_lo = guard.read(0x0000_9400).unwrap_or(0);
+    unsafe {
+        nv_rs_bringup_note(pci, NOTE_FERMI_FBPA_MASK, active_fbpa_mask);
+        nv_rs_bringup_note(pci, NOTE_FERMI_VRAM_MB, (vram_bytes >> 20) as u32);
+        nv_rs_bringup_note(pci, NOTE_FERMI_TEMP_C, temp_c);
+        nv_rs_bringup_note(pci, NOTE_FERMI_STAGE, 2);
+    }
+    drop(guard);
+
+    #[cfg(nv_rs_edu_guest)]
+    let _ = runtime;
+    #[cfg(not(nv_rs_edu_guest))]
+    if runtime {
+        unsafe extern "C" {
+            fn nv_rs_runtime_park_wait(pci: *mut core::ffi::c_void) -> i32;
+            fn nv_rs_runtime_gr_reset_complete(pci: *mut core::ffi::c_void, rc: i32);
+            fn nv_rs_runtime_hshub_complete(pci: *mut core::ffi::c_void, rc: i32);
+        }
+        unsafe {
+            let _api = ApiGuard::acquire();
+            crate::rmapi_node::activate_fermi_telemetry_runtime(pci, vram_bytes)?;
+            crate::rmapi_node::update_live_telemetry(pci, 0, None, None, None);
+            nv_rs_bringup_note(pci, NOTE_FERMI_STAGE, 3);
+            loop {
+                match nv_rs_runtime_park_wait(pci) {
+                    0 => break,
+                    1 => nv_rs_runtime_gr_reset_complete(pci, -95),
+                    2 => crate::rmapi_node::update_live_telemetry(pci, 0, None, None, None),
+                    3 => nv_rs_runtime_hshub_complete(pci, -95),
+                    _ => break,
+                }
+            }
+            return Ok(());
+        }
+    }
+    Err(-95)
+}
+
 /// Resolves `(runtime_engines, bringup_level)` uniformly across GSP-RM, Maxwell/Pascal,
 /// and GV100 bring-up: an explicit `bringup=N` (`N > 0`) diagnostic staging request always
 /// takes precedence over the default `runtime_engines=1` runtime mode.
@@ -2895,6 +2981,10 @@ pub unsafe extern "C" fn nv_rs_gpu_first_open(key: *const gpu_registry::Key) -> 
                 {
                     let (runtime, level) = resolve_bringup_mode();
                     return boot_maxwell_pascal_pre_gsp(&lease, legacy_profile, level, runtime);
+                }
+                if boot_id.arch_family() == Some(nv_rs_core::gpu::chip_arch::ArchFamily::Fermi) {
+                    let (runtime, level) = resolve_bringup_mode();
+                    return boot_fermi_pre_gsp(&lease, boot.boot0, level, runtime);
                 }
                 let (pci_token, _irq) = {
                     let mut guard = lease.lock_register_io()?;

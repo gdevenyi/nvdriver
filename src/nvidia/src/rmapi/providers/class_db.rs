@@ -101,7 +101,11 @@ pub const fn map_class_for_arch(arch: [u32; 3], class: u32) -> Option<u32> {
     if (arch[0] & 0xf) != 0 {
         return Some(class);
     }
-    let Some(family) = ArchFamily::from_boot42_arch(arch[0] >> 4) else {
+    let family = if let Some(f) = ArchFamily::from_boot42_arch(arch[0] >> 4) {
+        f
+    } else if let Some(f) = ArchFamily::from_boot0_arch(arch[0]) {
+        f
+    } else {
         return Some(class);
     };
     let (compute, three_d, gpfifo, copy) = arch_classes(family, arch[1]);
@@ -111,11 +115,14 @@ pub const fn map_class_for_arch(arch: [u32; 3], class: u32) -> Option<u32> {
         0xc397 => Some(three_d as u32),
         0xc3b5 => Some(copy as u32),
         0xc361 => match family {
-            ArchFamily::Maxwell1 | ArchFamily::Maxwell2 | ArchFamily::Pascal => None,
+            ArchFamily::Fermi
+            | ArchFamily::Maxwell1
+            | ArchFamily::Maxwell2
+            | ArchFamily::Pascal => None,
             _ => Some(class),
         },
         0xc369 => match family {
-            ArchFamily::Maxwell1 | ArchFamily::Maxwell2 => None,
+            ArchFamily::Fermi | ArchFamily::Maxwell1 | ArchFamily::Maxwell2 => None,
             ArchFamily::Pascal => Some(0xb069),
             _ => Some(class),
         },

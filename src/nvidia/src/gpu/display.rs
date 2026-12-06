@@ -54,6 +54,21 @@ impl DisplayProfile {
     /// `nv-kernel.o_binary` `.rodata` per-chip `class_db` tables (`ENGINE_KERNEL_DISPLAY`).
     pub const fn for_family(family: ArchFamily) -> Self {
         match family {
+            ArchFamily::Fermi => Self {
+                family,
+                disp_class: 0x9070,
+                sf_user_class: 0,
+                capabilities_class: 0,
+                core_channel_class: 0x907d,
+                window_channel_class: 0x907c,
+                window_imm_channel_class: 0x907b,
+                cursor_channel_class: 0x907a,
+                overlay_channel_class: 0x907e,
+                max_heads: 2,
+                max_sors: 2,
+                max_windows: 0,
+                is_nvdisplay: false,
+            },
             ArchFamily::Maxwell1 => Self {
                 family,
                 disp_class: 0x9470,
@@ -236,7 +251,8 @@ impl DisplayProfile {
     /// `0x21c04` on Maxwell–Turing (`_nv030374rm`) and `0x820c04` on Ampere+ (`_nv030373rm`).
     pub const fn opt_display_fuse_reg(family: ArchFamily) -> u32 {
         match family {
-            ArchFamily::Maxwell1
+            ArchFamily::Fermi
+            | ArchFamily::Maxwell1
             | ArchFamily::Maxwell2
             | ArchFamily::Pascal
             | ArchFamily::Volta
@@ -347,6 +363,13 @@ pub struct MediaEngineProfile {
 impl MediaEngineProfile {
     pub const fn for_chip(family: ArchFamily, boot42_impl: u32) -> Self {
         match (family, boot42_impl) {
+            (ArchFamily::Fermi, _) => Self {
+                family,
+                nvdec_class: 0x90b0,
+                nvenc_class: None,
+                nvjpg_class: None,
+                ofa_class: None,
+            },
             (ArchFamily::Maxwell1, _) => Self {
                 family,
                 nvdec_class: 0xb0b0,

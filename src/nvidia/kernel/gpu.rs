@@ -840,27 +840,54 @@ unsafe fn finish_removed(storage: *mut KernelGpu) {
         }
     }
 }
+#[inline]
+pub(crate) fn allow_legacy_fermi_enabled() -> bool {
+    #[cfg(not(test))]
+    {
+        unsafe extern "C" {
+            fn nv_rs_allow_legacy_fermi() -> bool;
+        }
+        unsafe { nv_rs_allow_legacy_fermi() }
+    }
+    #[cfg(test)]
+    {
+        false
+    }
+}
+
 impl KernelGpu {
     /// # Safety
     /// pci is an owning Linux nv_rs_pci lease for the device described by info.
     /// The caller serializes probe/remove and has not enabled engine DMA/IRQs.
     pub unsafe fn prepare(pci: *mut c_void, info: ProbeInfo) -> Result<Self, i32> {
         unsafe {
+            let allow_fermi = allow_legacy_fermi_enabled();
             if pci.is_null()
                 || info.vendor != 0x10de
-                || hardware::product(info.device, info.subvendor, info.subdevice).is_none()
+                || hardware::product_with_legacy(
+                    info.device,
+                    info.subvendor,
+                    info.subdevice,
+                    allow_fermi,
+                )
+                .is_none()
             {
                 return Err(-19);
             }
-            if info.boot0 & info.boot42 == u32::MAX {
+            if info.boot0 == u32::MAX || (info.boot0 & info.boot42 == u32::MAX) {
                 return Err(-19);
             }
-            let architecture = (info.boot42 >> 24) & 63;
-            let implementation = (info.boot42 >> 20) & 15;
+            let mut architecture = (info.boot42 >> 24) & 63;
+            let mut implementation = (info.boot42 >> 20) & 15;
             let soc = hardware::soc_key(info.boot0);
+            let boot_id = nv_rs_core::gpu::chip_arch::BootId::decode(info.boot0, info.boot42);
+            let fermi_admitted = allow_fermi
+                && boot_id.arch_family() == Some(nv_rs_core::gpu::chip_arch::ArchFamily::Fermi)
+                && hardware::fermi_legacy_product(info.device, info.subvendor, info.subdevice)
+                    .is_some();
             // Tuple admission does not establish a live HAL factory or hardware
             // state. Never fabricate factory slots/readiness from this match.
-            if !hardware::CHIPS.iter().any(|t| {
+            let tuple_admitted = hardware::CHIPS.iter().any(|t| {
                 if t.soc == 0 {
                     info.boot42 != 0
                         && t.architecture != 0
@@ -869,8 +896,13 @@ impl KernelGpu {
                 } else {
                     t.soc == soc
                 }
-            }) {
+            });
+            if !tuple_admitted && !fermi_admitted {
                 return Err(-95);
+            }
+            if !tuple_admitted && fermi_admitted {
+                architecture = boot_id.boot0_arch >> 4;
+                implementation = boot_id.boot0_impl;
             }
             // Original PCI probe begins with a conservative 32-bit DMA mask. A
             // verified chip/platform capability must widen it before wider use.

@@ -137,6 +137,75 @@ pub const CMP_UNLOCK_PRODUCTS: &[Product] = &[
     },
 ];
 
+/// Opt-in legacy Fermi (`GF10x`/`GF11x`, R390 branch) products admitted only when
+/// `allow_legacy_fermi=1` is explicitly enabled. Kept separate from the pinned
+/// 580.178.04 `PRODUCTS`/`LEGACY` tables so default admission parity stays exact.
+pub const FERMI_LEGACY_PRODUCTS: &[Product] = &[Product {
+    device: 0x0dc4,
+    subvendor: None,
+    subdevice: None,
+    name: "NVIDIA GeForce GTS 450",
+    route: Route::Proprietary,
+}];
+
+/// Looks up an opt-in legacy Fermi product entry outside the pinned 580.178.04 matrix.
+pub fn fermi_legacy_product(
+    device: u16,
+    subvendor: u16,
+    subdevice: u16,
+) -> Option<&'static Product> {
+    let mut generic = None;
+    for p in FERMI_LEGACY_PRODUCTS {
+        if p.device != device {
+            continue;
+        }
+        if p.subvendor.is_none() && p.subdevice.is_none() {
+            generic = Some(p);
+        } else if p.subvendor.is_none_or(|v| v == subvendor)
+            && p.subdevice.is_none_or(|v| v == subdevice)
+        {
+            return Some(p);
+        }
+    }
+    generic
+}
+
+/// Product lookup honoring optional opt-in legacy Fermi admission.
+pub fn product_with_legacy(
+    device: u16,
+    subvendor: u16,
+    subdevice: u16,
+    allow_legacy_fermi: bool,
+) -> Option<&'static Product> {
+    product(device, subvendor, subdevice).or_else(|| {
+        if allow_legacy_fermi {
+            fermi_legacy_product(device, subvendor, subdevice)
+        } else {
+            None
+        }
+    })
+}
+
+/// PCI admission matching [`pci_admitted`], plus opt-in `FERMI_LEGACY_PRODUCTS` when
+/// `allow_legacy_fermi` is true.
+pub fn pci_admitted_with_legacy(
+    class: u8,
+    subclass: u32,
+    vendor: u16,
+    device: u16,
+    subvendor: u16,
+    subdevice: u16,
+    allow_legacy_fermi: bool,
+) -> bool {
+    if class != 3 || subclass & 0xfd != 0 || vendor != 0x10de || device <= 0x1f {
+        return false;
+    }
+    if allow_legacy_fermi && fermi_legacy_product(device, subvendor, subdevice).is_some() {
+        return true;
+    }
+    pci_admitted(class, subclass, vendor, device, subvendor, subdevice)
+}
+
 /// Product listing is scope metadata, not proof the replacement can drive this GPU.
 pub fn product(device: u16, subvendor: u16, subdevice: u16) -> Option<&'static Product> {
     let mut generic = None;
@@ -586,5 +655,29 @@ mod tests {
                 1
             );
         }
+    }
+    #[test]
+    fn fermi_gf106_requires_opt_in_without_touching_580_fixtures() {
+        // 0x0dc4 (GF106, GeForce GTS 450) lives in the pinned 580.178.04 LEGACY table (branch 7).
+        assert!(LEGACY.iter().any(|r| r.device == 0x0dc4 && r.branch == 7));
+        assert!(!PRODUCTS.iter().any(|p| p.device == 0x0dc4));
+        // Default 580.178.04 admission rejects it.
+        assert!(!pci_admitted(3, 0, 0x10de, 0x0dc4, 0x3842, 0x1351));
+        assert!(!pci_admitted_with_legacy(
+            3, 0, 0x10de, 0x0dc4, 0x3842, 0x1351, false
+        ));
+        assert!(product_with_legacy(0x0dc4, 0x3842, 0x1351, false).is_none());
+        // Opt-in admission accepts VGA (0) and 3D (2) while keeping unrelated blacklisted IDs blocked.
+        assert!(pci_admitted_with_legacy(
+            3, 0, 0x10de, 0x0dc4, 0x3842, 0x1351, true
+        ));
+        assert!(pci_admitted_with_legacy(
+            3, 2, 0x10de, 0x0dc4, 0x3842, 0x1351, true
+        ));
+        assert!(!pci_admitted_with_legacy(3, 1, 0x10de, 0x0dc4, 0, 0, true));
+        assert!(!pci_admitted_with_legacy(3, 0, 0x10de, 0x0020, 0, 0, true));
+        let card = product_with_legacy(0x0dc4, 0x3842, 0x1351, true).expect("GF106 product entry");
+        assert_eq!(card.name, "NVIDIA GeForce GTS 450");
+        assert_eq!(card.route, Route::Proprietary);
     }
 }

@@ -241,7 +241,7 @@ pub const fn nvdisp_user_area(class: DispChannelClass, channel_num: u32) -> Disp
 /// at `0x6f0000`.
 pub const fn disp_sf_user_area(family: ArchFamily) -> DispUserArea {
     let offset = match family {
-        ArchFamily::Maxwell1 | ArchFamily::Maxwell2 | ArchFamily::Pascal => {
+        ArchFamily::Fermi | ArchFamily::Maxwell1 | ArchFamily::Maxwell2 | ArchFamily::Pascal => {
             regs::NV_UDISP_EVO_SFUSER_BASE
         }
         ArchFamily::Volta
@@ -1683,7 +1683,10 @@ impl DisplayEngineState {
         let (ch_num, area) = if let Ok(cls) = DispChannelClass::from_rm_class(rm_class) {
             let is_nvdisp = !matches!(
                 self.family,
-                ArchFamily::Maxwell1 | ArchFamily::Maxwell2 | ArchFamily::Pascal
+                ArchFamily::Fermi
+                    | ArchFamily::Maxwell1
+                    | ArchFamily::Maxwell2
+                    | ArchFamily::Pascal
             );
             if is_nvdisp {
                 let hmask = if self.active_head_mask != 0 {

@@ -362,7 +362,15 @@ pub extern "C" fn nv_rs_pci_admitted(
     subvendor: u16,
     subdevice: u16,
 ) -> bool {
-    nv_rs_core::hardware::pci_admitted(class, subclass, vendor, device, subvendor, subdevice)
+    nv_rs_core::hardware::pci_admitted_with_legacy(
+        class,
+        subclass,
+        vendor,
+        device,
+        subvendor,
+        subdevice,
+        gpu::allow_legacy_fermi_enabled(),
+    )
 }
 
 /// CPU manager startup precedes PCI registration; shutdown follows all owner

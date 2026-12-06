@@ -75,7 +75,41 @@ impl Discovered {
         self
     }
 }
-/// 3-tier VRAM sizing across Maxwell–Blackwell (`_nv005925rm`):
+/// Legacy Fermi (`GF10x`/`GF11x`, R390.157 `_nv018827rm` + `_nv015518rm`) per-FBPA VRAM sizing:
+/// - `NV_PTOP_SCAL_NUM_FBPAS` (`0x22438`, bits `[4:0]`) gives total FBPA count.
+/// - `NV_FUSE_STATUS_OPT_FBPA` (`0x22554`) floorsweeping mask (`active = !opt & ((1 << n) - 1)`).
+/// - For each active FBPA `i`, read `NV_PFB_FBPA_i_CSTATUS` (`0x11020c + i * 0x1000`),
+///   mask bits `[16:0]` (`0x1_ffff`, MiB), sum across active FBPAs, and shift `<< 20`.
+pub fn read_fermi_vram_bytes(mut read32: impl FnMut(u32) -> Option<u32>) -> Option<u64> {
+    let valid = |v: u32| v != 0xffff_ffff && (v >> 20) != 0xbad;
+    let num_fbpas = read32(0x0002_2438).filter(|&v| valid(v))? & 0x1f;
+    if num_fbpas == 0 || num_fbpas > 16 {
+        return None;
+    }
+    let opt_fbpa = read32(0x0002_2554).filter(|&v| valid(v))?;
+    let active_mask = (!opt_fbpa) & ((1u32 << num_fbpas) - 1);
+    if active_mask == 0 {
+        return None;
+    }
+    let mut total_mb = 0u64;
+    for i in 0..num_fbpas {
+        if (active_mask & (1u32 << i)) == 0 {
+            continue;
+        }
+        let raw = read32(0x0011_020c + i * 0x1000).filter(|&v| valid(v))?;
+        let mb = u64::from(raw & 0x0001_ffff);
+        total_mb = total_mb.saturating_add(mb);
+    }
+    let bytes = total_mb << 20;
+    if (0x0400_0000..=(1u64 << 42)).contains(&bytes) {
+        Some(bytes)
+    } else {
+        None
+    }
+}
+
+/// 4-tier VRAM sizing across Fermi–Blackwell (`390.157 _nv015518rm` + `580.178.04 _nv005925rm`):
+/// - Fermi (`GF10x`/`GF11x`, `_nv018827rm` + `_nv015518rm`): sum `NV_PFB_FBPA_i_CSTATUS` (`0x11020c + i*0x1000`, `[16:0]` MiB) over active FBPAs.
 /// - Maxwell (`GM10x`/`GM20x`, `_nv041677rm`): `NV_PFB_FBPA_CSTATUS` (`0x10f20c`, MB in `[19:0]`).
 /// - Pascal/Volta/Turing (`GP10x`/`GV100`/`TU10x`, `_nv041679rm`): `0x100ce0` bitfield (`usable_bytes`).
 /// - Ampere+ (`GA100+`, `_nv041678rm`): `0x1183a4` (MB in `[19:0]` `<< 20`).
@@ -86,6 +120,7 @@ pub fn read_vram_bytes_for_family(
     use crate::gpu::chip_arch::ArchFamily;
     let valid = |v: u32| v != 0 && v != 0xffff_ffff && (v >> 20) != 0xbad;
     let bytes = match family {
+        ArchFamily::Fermi => return read_fermi_vram_bytes(&mut read32),
         ArchFamily::Maxwell1 | ArchFamily::Maxwell2 => {
             if let Some(raw) = read32(0x0010_f20c).filter(|&v| valid(v)) {
                 let mb = u64::from(raw & 0x000f_ffff);
@@ -686,6 +721,30 @@ mod tests {
                 Some(expected)
             );
         }
+
+        // Fermi GF106 (R390.157 _nv018827rm + _nv015518rm): 3 total FBPAs, FBPA 1 floorswept
+        // (opt_fbpa = 0x2 -> active_mask = 0x5 -> FBPA0=512 MiB + FBPA2=512 MiB = 1024 MiB).
+        assert_eq!(
+            read_vram_bytes_for_family(ArchFamily::Fermi, |r| match r {
+                0x2_2438 => Some(3),
+                0x2_2554 => Some(0x2),
+                0x11_020c => Some(512),
+                0x11_120c => Some(0xbad0_0000),
+                0x11_220c => Some(512),
+                _ => None,
+            }),
+            Some(1024u64 << 20)
+        );
+        // Zero active FBPAs or invalid count returns None.
+        assert_eq!(
+            read_fermi_vram_bytes(|r| match r {
+                0x2_2438 => Some(2),
+                0x2_2554 => Some(0x3),
+                _ => None,
+            }),
+            None
+        );
+        assert_eq!(read_fermi_vram_bytes(|_| Some(0)), None);
 
         // Per-BDF vram_limit_mb_map overrides global ceiling and supports explicit =0 unclamped.
         let map = b"0000:41:00.0=40960,42:00.0=0,43:00.0=11264";

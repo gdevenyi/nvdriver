@@ -3042,9 +3042,13 @@ impl GpuFacts {
         let [architecture, implementation, _] = self.arch();
         (architecture, implementation) == (0x140, 0)
     }
-    /// Any pre-GSP GPU (Maxwell GM10x/GM20x, Pascal GP100..GP108, Volta GV100, Xavier GV11B).
+    /// Legacy Fermi (`GF10x`/`GF11x`, `PMC_BOOT_0` architecture `0xc0` or `0xd0`).
+    pub fn is_fermi(&self) -> bool {
+        matches!(self.arch()[0], 0xc0 | 0xd0)
+    }
+    /// Any pre-GSP GPU (Fermi GF10x/GF11x, Maxwell GM10x/GM20x, Pascal GP100..GP108, Volta GV100, Xavier GV11B).
     pub fn is_pre_gsp(&self) -> bool {
-        matches!(self.arch()[0], 0x110 | 0x120 | 0x130 | 0x140) || self.is_gv11b()
+        matches!(self.arch()[0], 0xc0 | 0xd0 | 0x110 | 0x120 | 0x130 | 0x140) || self.is_gv11b()
     }
     /// An Ampere GA10x GPU (GA102..GA107), driven through GSP-RM.
     pub fn is_ga10x(&self) -> bool {
@@ -3266,7 +3270,9 @@ pub fn gpu_name_string(gpu: &GpuFacts, params: &mut [u8]) -> NvStatus {
     let subvendor = (gpu.pci_subsystem_id & 0xffff) as u16;
     let subdevice = (gpu.pci_subsystem_id >> 16) as u16;
     let product_name = if device != 0 && (vendor == 0x10de || vendor == 0) {
-        crate::hardware::product(device, subvendor, subdevice).map(|p| p.name.as_bytes())
+        crate::hardware::product(device, subvendor, subdevice)
+            .or_else(|| crate::hardware::fermi_legacy_product(device, subvendor, subdevice))
+            .map(|p| p.name.as_bytes())
     } else {
         None
     };
@@ -3275,6 +3281,7 @@ pub fn gpu_name_string(gpu: &GpuFacts, params: &mut [u8]) -> NvStatus {
     } else {
         let arch = (gpu.boot0 >> 20) & 0x1ff;
         match arch {
+            0x0c0..=0x0df => b"NVIDIA Fermi GPU",
             0x110..=0x11f => b"NVIDIA Maxwell GM10x",
             0x120..=0x12f => b"NVIDIA Maxwell GM20x",
             0x130 => b"Tesla P100",

@@ -60,19 +60,36 @@ impl BootId {
     }
 
     /// Resolves the [`ArchFamily`] directly from this decoded `BootId`.
+    ///
+    /// Pre-`PMC_BOOT_42` legacy Fermi GPUs (`boot42 == 0`, `boot0_arch` `0xc0`/`0xd0`)
+    /// fall back to [`ArchFamily::from_boot0_arch`].
     pub const fn arch_family(&self) -> Option<ArchFamily> {
-        ArchFamily::from_boot42_arch(self.boot42_arch())
+        if let Some(family) = ArchFamily::from_boot42_arch(self.boot42_arch()) {
+            Some(family)
+        } else if self.architecture == 0 {
+            ArchFamily::from_boot0_arch(self.boot0_arch)
+        } else {
+            None
+        }
     }
 
     /// Resolves the static [`ChipProfile`] for this decoded `BootId`.
     pub fn profile(&self) -> Option<ChipProfile> {
-        profile_for(self.boot42_arch(), self.implementation)
+        if let Some(profile) = profile_for(self.boot42_arch(), self.implementation) {
+            Some(profile)
+        } else if self.architecture == 0 {
+            profile_for(self.boot0_arch >> 4, self.boot0_impl)
+        } else {
+            None
+        }
     }
 }
 
-/// GPU architecture families supported by `nvdriver` (Maxwell–Blackwell + 620.70.06 Rubin).
+/// GPU architecture families supported by `nvdriver` (opt-in Fermi + Maxwell–Blackwell + 620.70.06 Rubin).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ArchFamily {
+    /// Legacy Fermi (`GF10x`/`GF11x`, `PMC_BOOT_42` arch `0x0c`/`0x0d`, R390.157).
+    Fermi,
     Maxwell1,
     Maxwell2,
     Pascal,
@@ -88,9 +105,11 @@ pub enum ArchFamily {
 }
 
 impl ArchFamily {
-    /// Maps the 6-bit `PMC_BOOT_42` architecture field (`0x11..=0x1c`) to its family.
+    /// Maps the 6-bit `PMC_BOOT_42` architecture field (`0x0c..=0x0d` Fermi, `0x11..=0x1c` Maxwell–Rubin)
+    /// to its family.
     pub const fn from_boot42_arch(arch: u32) -> Option<Self> {
         match arch {
+            0x0c | 0x0d => Some(Self::Fermi),
             0x11 => Some(Self::Maxwell1),
             0x12 => Some(Self::Maxwell2),
             0x13 => Some(Self::Pascal),
@@ -106,20 +125,29 @@ impl ArchFamily {
         }
     }
 
+    /// Maps legacy `PMC_BOOT_0` architecture (`BootId::boot0_arch`) for pre-`PMC_BOOT_42`
+    /// Fermi GPUs (`0xc0` = `GF10x`/`GF110`/`GF114`/`GF116`, `0xd0` = `GF117`/`GF119`).
+    pub const fn from_boot0_arch(boot0_arch: u32) -> Option<Self> {
+        match boot0_arch {
+            0xc0 | 0xd0 => Some(Self::Fermi),
+            _ => None,
+        }
+    }
+
     /// GMMU page-table format version for this architecture family.
     pub const fn mmu_format(self) -> MmuFormat {
         match self {
-            Self::Maxwell1 | Self::Maxwell2 => MmuFormat::Ver1,
+            Self::Fermi | Self::Maxwell1 | Self::Maxwell2 => MmuFormat::Ver1,
             Self::Pascal | Self::Volta | Self::Turing | Self::Ampere | Self::Ada => MmuFormat::Ver2,
             Self::Hopper | Self::Blackwell1 | Self::Blackwell2 | Self::Rubin => MmuFormat::Ver3,
         }
     }
 
-    /// Returns `true` for pre-GSP architectures (Maxwell, Pascal, Volta).
+    /// Returns `true` for pre-GSP architectures (Fermi, Maxwell, Pascal, Volta).
     pub const fn is_pre_gsp(self) -> bool {
         matches!(
             self,
-            Self::Maxwell1 | Self::Maxwell2 | Self::Pascal | Self::Volta
+            Self::Fermi | Self::Maxwell1 | Self::Maxwell2 | Self::Pascal | Self::Volta
         )
     }
 
@@ -195,6 +223,7 @@ pub const fn is_copy_engine_class(class_id: u16) -> bool {
 /// `rmapi::providers::class_db::map_class_for_arch()` so architecture class tables stay in sync.
 pub const fn arch_classes(family: ArchFamily, boot42_impl: u32) -> (u16, u16, u16, u16) {
     match (family, boot42_impl) {
+        (ArchFamily::Fermi, _) => (0x90c0, 0x9097, 0x906f, 0x90b5),
         (ArchFamily::Maxwell1, _) => (0xb0c0, 0xb097, 0xb06f, 0xb0b5),
         (ArchFamily::Maxwell2, _) => (0xb1c0, 0xb197, 0xb06f, 0xb0b5),
         (ArchFamily::Pascal, 0) => (0xc0c0, 0xc097, 0xc06f, 0xc0b5),
@@ -212,13 +241,15 @@ pub const fn arch_classes(family: ArchFamily, boot42_impl: u32) -> (u16, u16, u1
 }
 
 /// Resolves the static HAL profile for any discrete `(boot42_arch, boot42_impl)` pair
-/// supported by NVIDIA 580.178.04.
+/// supported by `nvdriver` (opt-in Fermi + NVIDIA 580.178.04 Maxwell–Rubin).
 pub fn profile_for(boot42_arch: u32, boot42_impl: u32) -> Option<ChipProfile> {
     let family = ArchFamily::from_boot42_arch(boot42_arch)?;
     let (compute_class, three_d_class, channel_class, copy_engine_class) =
         arch_classes(family, boot42_impl);
     let usermode_class = match family {
-        ArchFamily::Maxwell1 | ArchFamily::Maxwell2 | ArchFamily::Pascal => None,
+        ArchFamily::Fermi | ArchFamily::Maxwell1 | ArchFamily::Maxwell2 | ArchFamily::Pascal => {
+            None
+        }
         ArchFamily::Volta => Some(0xc361),
         ArchFamily::Turing | ArchFamily::Ampere | ArchFamily::Ada => Some(0xc461),
         ArchFamily::Hopper | ArchFamily::Blackwell1 => Some(0xc661),
@@ -561,5 +592,40 @@ mod tests {
         assert_eq!(t264.mmu_format, MmuFormat::Ver3);
         assert!(!t264.gsp_default);
         assert!(tegra_soc_profile_for_boot0(0x0000_0000).is_none());
+    }
+
+    #[test]
+    fn fermi_gf106_boot_decodes_with_and_without_boot42() {
+        // Observed physical GF106 (GeForce GTS 450, 10de:0dc4):
+        // PMC_BOOT_0 = 0x0c3200a1, PMC_BOOT_42 = 0x0c3a1004.
+        let id = BootId::decode(0x0c32_00a1, 0x0c3a_1004);
+        assert_eq!(id.architecture, 0x0c0);
+        assert_eq!(id.implementation, 0x3);
+        assert_eq!(id.major_rev, 0xa);
+        assert_eq!(id.minor_rev, 0x1);
+        assert_eq!(id.boot42_arch(), 0x0c);
+        assert_eq!(id.boot0_arch, 0xc0);
+        assert_eq!(id.boot0_impl, 0x3);
+        assert_eq!(id.arch_family(), Some(ArchFamily::Fermi));
+        assert!(ArchFamily::Fermi.is_pre_gsp());
+        assert!(!ArchFamily::Fermi.uses_gsp_rm());
+        assert_eq!(ArchFamily::Fermi.mmu_format(), MmuFormat::Ver1);
+        let prof = id.profile().expect("GF106 Fermi profile");
+        assert_eq!(prof.family, ArchFamily::Fermi);
+        assert_eq!(prof.boot42_arch, 0x0c);
+        assert_eq!(prof.boot42_impl, 0x3);
+        assert_eq!(prof.compute_class, 0x90c0);
+        assert_eq!(prof.three_d_class, 0x9097);
+        assert_eq!(prof.channel_class, 0x906f);
+        assert_eq!(prof.copy_engine_class, 0x90b5);
+        assert_eq!(prof.usermode_class, None);
+        assert!(!prof.gsp_supported);
+        assert!(!prof.gsp_default);
+        // Zero boot42 fallback and GF119 (arch 0x0d) also decode cleanly to ArchFamily::Fermi.
+        let zero_b42 = BootId::decode(0x0c32_00a1, 0);
+        assert_eq!(zero_b42.arch_family(), Some(ArchFamily::Fermi));
+        assert_eq!(zero_b42.profile(), Some(prof));
+        let gf119 = BootId::decode(0x0d90_00a1, 0x0d9a_1000);
+        assert_eq!(gf119.arch_family(), Some(ArchFamily::Fermi));
     }
 }

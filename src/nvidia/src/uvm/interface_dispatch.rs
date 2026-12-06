@@ -754,7 +754,10 @@ impl UvmInterfaceRegistry {
                     time0_offset,
                     time1_offset,
                     max_subctx_count: match g.family {
-                        ArchFamily::Maxwell1 | ArchFamily::Maxwell2 | ArchFamily::Pascal => 1,
+                        ArchFamily::Fermi
+                        | ArchFamily::Maxwell1
+                        | ArchFamily::Maxwell2
+                        | ArchFamily::Pascal => 1,
                         _ => 64,
                     },
                     smc_enabled: 0,
@@ -1090,6 +1093,7 @@ impl UvmInterfaceRegistry {
             Err(st) => return st,
         };
         let num_ces = match g.family {
+            ArchFamily::Fermi => 2,
             ArchFamily::Maxwell1 | ArchFamily::Maxwell2 => 3,
             ArchFamily::Pascal => 6,
             ArchFamily::Volta => 9,
@@ -1684,7 +1688,10 @@ impl UvmInterfaceRegistry {
     /// `nvUvmInterfaceInitFaultInfo` (`nv_uvm_interface.c:849-910`).
     pub fn init_fault_info(&mut self, device: u64) -> Result<(u32, u32), NvStatus> {
         let g = *self.device_gpu(device)?;
-        if matches!(g.family, ArchFamily::Maxwell1 | ArchFamily::Maxwell2) {
+        if matches!(
+            g.family,
+            ArchFamily::Fermi | ArchFamily::Maxwell1 | ArchFamily::Maxwell2
+        ) {
             return Err(NV_ERR_NOT_SUPPORTED);
         }
         if self
@@ -2322,7 +2329,9 @@ impl UvmInterfaceRegistry {
 ///   `(0x00bb_0080, 0x00bb_0084)` (`NV_VIRTUAL_FUNCTION_FULL_PHYS_OFFSET (0xb8_0000) + 0x30080/0x30084`).
 pub const fn usermode_time_bar0_offsets(family: ArchFamily) -> (u64, u64) {
     match family {
-        ArchFamily::Maxwell1 | ArchFamily::Maxwell2 | ArchFamily::Pascal => (0x9400, 0x9410),
+        ArchFamily::Fermi | ArchFamily::Maxwell1 | ArchFamily::Maxwell2 | ArchFamily::Pascal => {
+            (0x9400, 0x9410)
+        }
         ArchFamily::Volta => (0x0081_0080, 0x0081_0084),
         ArchFamily::Turing
         | ArchFamily::Ampere
