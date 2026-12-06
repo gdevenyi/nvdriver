@@ -13,8 +13,10 @@ bool nv_rs_gpu_module_get(void);
 void nv_rs_gpu_module_put(void);
 bool nv_rs_is_runtime_kthread(void);
 int nv_rs_gpu_owner_queue_init(void);
+void nv_rs_gpu_owner_set_unloading(bool unloading);
+bool nv_rs_gpu_owner_is_unloading(void);
 /* Stop new owner creation first. Waits retained cleanup owners/timers, then
- * joins workers. Persistent cleanup errors deliberately prevent teardown. */
+ * joins workers. Detached cleanup retries are bounded during module unload. */
 void nv_rs_gpu_owner_queue_destroy(void);
 /* Takes the caller's PCI lease only on success; engine/IRQ state is quiescent. */
 int nv_rs_gpu_owner_create(struct nv_rs_pci *, const struct nv_rs_probe_info *, struct nv_rs_gpu_owner **);

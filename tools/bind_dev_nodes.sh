@@ -6,7 +6,28 @@
 # Refuses to run while stock nvidia.ko is loaded (safe for Dual-GPU hosts).
 set -euo pipefail
 
-MODE="${1:---bind}"
+usage() {
+    echo "Usage: $0 [--bind|--unbind|-h|--help]"
+    echo "Default: --bind."
+}
+
+if [ "$#" -gt 1 ]; then
+    usage >&2
+    exit 2
+fi
+
+MODE="${1---bind}"
+case "$MODE" in
+    --bind|--unbind) ;;
+    -h|--help)
+        usage
+        exit 0
+        ;;
+    *)
+        usage >&2
+        exit 2
+        ;;
+esac
 
 bind_one() {
     local src="$1"
@@ -134,9 +155,5 @@ case "$MODE" in
             done
             rmdir /dev/nvidia-caps 2>/dev/null || true
         fi
-        ;;
-    *)
-        echo "Usage: $0 [--bind|--unbind]" >&2
-        exit 2
         ;;
 esac

@@ -1,16 +1,19 @@
 #!/usr/bin/env python3
-"""Offline tests for dev_mode.sh, dev_health.sh, dev_reload.sh, and extract_gv100_firmware.py."""
+"""Offline tests for development scripts and the GV100 firmware extractor."""
 from __future__ import annotations
 
 import importlib.util
 import os
 from pathlib import Path
+import shutil
 import stat
+import struct
 import subprocess
 import sys
 import tempfile
 import unittest
 from unittest import mock
+import zlib
 
 REPO = Path(__file__).resolve().parents[2]
 STOCK_OBJ = Path("/usr/src/nvidia-580.178.04/nvidia/nv-kernel.o_binary")
@@ -43,6 +46,70 @@ class TestDevLoopScripts(unittest.TestCase):
                 text=True,
             )
             self.assertEqual(proc.returncode, 2, f"expected exit 2 for BDF={bad_bdf!r}")
+
+
+class TestBindDevNodesArguments(unittest.TestCase):
+    def run_script(self, args):
+        bash = shutil.which("bash")
+        if bash is None:
+            self.skipTest("bash not available")
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            for name in ("dev", "sys", "proc", "bin"):
+                (root / name).mkdir()
+            # Redirect fixed device paths and trap commands so regressions cannot
+            # touch host devices. The stub makes an accidental --unbind observable.
+            source = (REPO / "tools/bind_dev_nodes.sh").read_text()
+            for name in ("dev", "sys", "proc"):
+                source = source.replace(f"/{name}/", f"{root}/{name}/")
+            script = root / "bind_dev_nodes.sh"
+            script.write_text(source)
+            (root / "dev/nvidiactl").touch()
+            log = root / "commands.log"
+            for name in ("mountpoint", "mount", "umount", "mknod", "rm", "rmdir",
+                         "mkdir", "touch", "stat", "grep", "awk", "cat"):
+                command = root / "bin" / name
+                command.write_text(
+                    '#!/bin/sh\n'
+                    'printf "%s\\n" "${0##*/} $*" >> "$NODE_COMMAND_LOG"\n'
+                    'exit 97\n'
+                )
+                command.chmod(0o755)
+            env = os.environ.copy()
+            env.update(PATH=str(root / "bin"), NODE_COMMAND_LOG=str(log))
+            proc = subprocess.run(
+                [bash, str(script), *args],
+                env=env, capture_output=True, text=True, timeout=5,
+            )
+            return proc, log.read_text() if log.exists() else ""
+
+    def test_rejects_invalid_arguments_before_device_operations(self):
+        for args in (
+            ["--bind", "extra"], ["--unbind", "--help"], ["--unbind", "extra"],
+            ["--help", "extra"], ["-h", "extra"], ["--bogus"], [""],
+        ):
+            with self.subTest(args=args):
+                proc, calls = self.run_script(args)
+                self.assertEqual(proc.returncode, 2, proc.stderr)
+                self.assertIn("Usage:", proc.stderr)
+                self.assertEqual(calls, "")
+
+    def test_help_exits_before_device_checks(self):
+        for args in (["--help"], ["-h"]):
+            with self.subTest(args=args):
+                proc, calls = self.run_script(args)
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                self.assertIn("Usage:", proc.stdout)
+                self.assertEqual(proc.stderr, "")
+                self.assertEqual(calls, "")
+
+    def test_default_mode_remains_bind(self):
+        for args in ([], ["--bind"]):
+            with self.subTest(args=args):
+                proc, calls = self.run_script(args)
+                self.assertEqual(proc.returncode, 1, proc.stderr)
+                self.assertIn("nvidia-rs-rmapi-ctl not found", proc.stderr)
+                self.assertEqual(calls, "")
 
 
 class TestExtractGv100Firmware(unittest.TestCase):
@@ -130,6 +197,114 @@ class TestExtractGv100Firmware(unittest.TestCase):
                 text=True,
             )
             self.assertNotEqual(proc.returncode, 0)
+
+    def test_validate_gm107_netlist_matches_kernel_layout_checks(self):
+        spec = importlib.util.spec_from_file_location(
+            "extract_gv100_firmware", REPO / "tools/extract_gv100_firmware.py"
+        )
+        assert spec is not None and spec.loader is not None
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+
+        def build_netlist(region_specs):
+            hdr = bytearray(struct.pack("<II", 0, len(region_specs)))
+            data = bytearray()
+            base = 8 + 12 * len(region_specs)
+            for rid, payload, explicit_offset in region_specs:
+                off = base + len(data) if explicit_offset is None else explicit_offset
+                hdr += struct.pack("<III", rid, len(payload), off)
+                if explicit_offset is None:
+                    data += payload
+            return bytes(hdr + data)
+
+        def valid_specs():
+            return [
+                (0, b"\x11" * 4, None),
+                (1, b"\x22" * 4, None),
+                (2, b"\x33" * 4, None),
+                (3, b"\x44" * 4, None),
+                (4, b"\x55" * 8, None),
+                (5, b"\x66" * 12, None),
+                (6, b"\x77" * 8, None),
+                (7, b"\x88" * 8, None),
+            ]
+
+        def write_pack(td: Path, name: str, payload: bytes, compressed: bool = False) -> Path:
+            if compressed:
+                comp = zlib.compressobj(level=6, method=zlib.DEFLATED, wbits=-15)
+                stored = comp.compress(payload) + comp.flush()
+                flags = 1
+            else:
+                stored = payload
+                flags = 0
+            blob = mod.pack_container([{
+                "descriptor": mod.GM107_NETLIST_DESCRIPTOR,
+                "bundle": 0,
+                "tag": 0,
+                "decoded_size": len(payload),
+                "stored_bytes": len(stored),
+                "flags": flags,
+                "stored": stored,
+            }])
+            p = td / name
+            p.write_bytes(blob)
+            return p
+
+        valid_payload = build_netlist(valid_specs())
+        with tempfile.TemporaryDirectory() as td_str:
+            td = Path(td_str)
+            # Valid uncompressed and compressed netlists pass both helper and CLI flags.
+            p_raw = write_pack(td, "valid_raw.fw", valid_payload, compressed=False)
+            p_cmp = write_pack(td, "valid_cmp.fw", valid_payload, compressed=True)
+            self.assertTrue(mod.pack_has_valid_gm107_netlist(p_raw))
+            self.assertTrue(mod.pack_has_valid_gm107_netlist(p_cmp))
+            for p in (p_raw, p_cmp):
+                proc = subprocess.run(
+                    [sys.executable, str(REPO / "tools/extract_gv100_firmware.py"),
+                     "--validate-gm107-netlist", str(p)],
+                    capture_output=True, text=True,
+                )
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+
+            # < 8 bytes fails.
+            p_short = write_pack(td, "short.fw", b"\x00" * 7)
+            self.assertFalse(mod.pack_has_valid_gm107_netlist(p_short))
+
+            # region_count > 256 fails (even if payload is large enough to hold table).
+            too_many = struct.pack("<II", 0, 257) + b"\x00" * (257 * 12)
+            p_many = write_pack(td, "many.fw", too_many)
+            self.assertFalse(mod.pack_has_valid_gm107_netlist(p_many))
+
+            # Out-of-bounds region fails (uncompressed and compressed).
+            oob_specs = valid_specs()
+            oob_specs[0] = (0, b"\x11" * 4, 0x10000)
+            oob_payload = build_netlist(oob_specs)
+            self.assertFalse(mod.pack_has_valid_gm107_netlist(write_pack(td, "oob_raw.fw", oob_payload, False)))
+            self.assertFalse(mod.pack_has_valid_gm107_netlist(write_pack(td, "oob_cmp.fw", oob_payload, True)))
+
+            # Missing any required region (0..7) fails.
+            for drop_id in range(8):
+                missing_specs = [s for s in valid_specs() if s[0] != drop_id]
+                p_miss = write_pack(td, f"miss_{drop_id}.fw", build_netlist(missing_specs))
+                self.assertFalse(mod.pack_has_valid_gm107_netlist(p_miss), f"missing region {drop_id} should fail")
+
+            # Misaligned required region (sw_ctx_load not multiple of 12) fails, including compressed.
+            bad_align = valid_specs()
+            bad_align[5] = (5, b"\x66" * 8, None)
+            bad_align_payload = build_netlist(bad_align)
+            self.assertFalse(mod.pack_has_valid_gm107_netlist(write_pack(td, "align_raw.fw", bad_align_payload, False)))
+            p_align_cmp = write_pack(td, "align_cmp.fw", bad_align_payload, True)
+            self.assertFalse(mod.pack_has_valid_gm107_netlist(p_align_cmp))
+            proc = subprocess.run(
+                [sys.executable, str(REPO / "tools/extract_gv100_firmware.py"),
+                 "--validate-gm107-netlist", str(p_align_cmp)],
+                capture_output=True, text=True,
+            )
+            self.assertNotEqual(proc.returncode, 0)
+
+            # Empty/non-netlist 32-byte dummy payload fails (both compressed and uncompressed).
+            self.assertFalse(mod.pack_has_valid_gm107_netlist(write_pack(td, "dummy_raw.fw", b"\x02" * 32, False)))
+            self.assertFalse(mod.pack_has_valid_gm107_netlist(write_pack(td, "dummy_cmp.fw", b"\x02" * 32, True)))
 
 
 if __name__ == "__main__":

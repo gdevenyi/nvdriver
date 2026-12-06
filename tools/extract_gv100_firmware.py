@@ -44,6 +44,22 @@ DIGEST = "5269a23ffba19a17fe16f076463e7ad4151254659441d1711bee6c6221ff6f4b"
 MAGIC = b"NVRSFW01"
 GM107_NETLIST_DESCRIPTOR = 0x1147E08
 GM107_NETLIST_MAX_BYTES = 0x14000
+GM107_NETLIST_MAX_REGIONS = 256
+# Required GM107 netlist regions and element-size multiples matching
+# boot_gm107_gr_nonsecure (src/nvidia/kernel/adapter_start.rs) and
+# validate_regions_gm107 (src/nvidia/src/gpu/gr_golden.rs):
+#   0: FECS DMEM (4B), 1: FECS IMEM (4B), 2: GPCCS DMEM (4B), 3: GPCCS IMEM (4B),
+#   4: sw_bundle_init (8B), 5: sw_ctx_load (12B), 6: sw_non_ctx_load (8B), 7: sw_method_init (8B).
+GM107_NETLIST_REQUIRED_REGIONS = (
+    (0, 4),
+    (1, 4),
+    (2, 4),
+    (3, 4),
+    (4, 8),
+    (5, 12),
+    (6, 8),
+    (7, 8),
+)
 # Tagged bundles selected for GV100 by the recovered ACR and SEC2 getters.
 BUNDLES = (0x11430c8, 0x1141ea0, 0x1141350, 0x1141058, 0x1140830, 0x11407a0, 0x11401d8)
 # Descriptors selected directly: netlist, LSF signatures and metadata for FECS
@@ -191,6 +207,31 @@ def pack_container(recs):
             + bytes(tbl) + bytes(pay))
 
 
+def validate_gm107_netlist(decoded: bytes) -> bool:
+    """Validate decoded GM107 netlist header, region bounds, and required regions."""
+    if len(decoded) < 8 or len(decoded) > GM107_NETLIST_MAX_BYTES:
+        return False
+    _word0, count = struct.unpack_from("<II", decoded, 0)
+    if count > GM107_NETLIST_MAX_REGIONS:
+        return False
+    header_end = 8 + count * 12
+    if header_end > len(decoded):
+        return False
+    first_sizes = {}
+    for index in range(count):
+        entry = 8 + index * 12
+        region_id, region_size, region_offset = struct.unpack_from("<III", decoded, entry)
+        if region_offset + region_size > len(decoded):
+            return False
+        if region_id not in first_sizes:
+            first_sizes[region_id] = region_size
+    for region_id, align in GM107_NETLIST_REQUIRED_REGIONS:
+        size = first_sizes.get(region_id)
+        if size is None or size == 0 or (size % align) != 0:
+            return False
+    return True
+
+
 def pack_has_descriptor(path: Path, target_descriptor: int) -> bool:
     try:
         data = path.read_bytes()
@@ -227,16 +268,25 @@ def pack_has_descriptor(path: Path, target_descriptor: int) -> bool:
             expected_sha = data[base + 32:base + 64]
             if hashlib.sha256(stored).digest() != expected_sha:
                 return False
-            if target_descriptor == GM107_NETLIST_DESCRIPTOR and (flags & 1) != 0:
-                inflater = zlib.decompressobj(-15)
-                try:
-                    decoded = inflater.decompress(stored, GM107_NETLIST_MAX_BYTES + 1)
-                except zlib.error:
-                    return False
-                if not inflater.eof or inflater.unconsumed_tail or len(decoded) != decoded_size:
+            if target_descriptor == GM107_NETLIST_DESCRIPTOR:
+                if (flags & 1) != 0:
+                    inflater = zlib.decompressobj(-15)
+                    try:
+                        decoded = inflater.decompress(stored, GM107_NETLIST_MAX_BYTES + 1)
+                    except zlib.error:
+                        return False
+                    if not inflater.eof or inflater.unconsumed_tail or len(decoded) != decoded_size:
+                        return False
+                else:
+                    decoded = stored
+                if not validate_gm107_netlist(decoded):
                     return False
             target_valid = True
     return target_valid
+
+
+def pack_has_valid_gm107_netlist(path: Path) -> bool:
+    return pack_has_descriptor(path, GM107_NETLIST_DESCRIPTOR)
 
 
 def parse_args(argv=None):
@@ -254,11 +304,15 @@ def parse_args(argv=None):
                         help="fail if the existing container or manifest would change")
     parser.add_argument("--has-descriptor", nargs=2, metavar=("PACK", "DESCRIPTOR"),
                         help="exit 0 if PACK is a valid container holding DESCRIPTOR (hex or decimal), else 1")
+    parser.add_argument("--validate-gm107-netlist", metavar="PACK",
+                        help="exit 0 if PACK is a valid container holding a usable GM107 netlist (0x1147e08), else 1")
     return parser.parse_args(argv)
 
 
 def main(argv=None) -> int:
     arguments = parse_args(argv)
+    if arguments.validate_gm107_netlist is not None:
+        return 0 if pack_has_valid_gm107_netlist(Path(arguments.validate_gm107_netlist)) else 1
     if arguments.has_descriptor is not None:
         pack_path = Path(arguments.has_descriptor[0])
         try:

@@ -3363,14 +3363,18 @@ impl Ga10xGsp {
     /// than silently dropping an unrestored clock state.
     #[inline(never)]
     pub fn fini(&mut self) -> FiniStatus {
-        let stopped = self.unload();
-        if stopped {
-            if self.bus_master {
-                unsafe { nv_rs_pci_bus_master(self.pci, false) };
+        let mut quiesced = self.unload();
+        if quiesced && self.bus_master {
+            if unsafe { nv_rs_pci_bus_master(self.pci, false) } == 0 {
                 self.bus_master = false;
+            } else {
+                quiesced = false;
             }
-            // the falcons are stopped: point the flush registers away from the page before it is freed, so no stale
-            // IOVA is left for a later flush (a fault under a translating IOMMU)
+        }
+        if quiesced {
+            // the falcons are stopped and bus mastering is disabled with no pending PCIe
+            // transactions: point the flush registers away from the page before it is freed,
+            // so no stale IOVA is left for a later flush (a fault under a translating IOMMU)
             if self.sysmem_flush.live && self.rd(0) != u32::MAX {
                 if fsp::boots_through_fsp(self.fw_family) {
                     let _ = fsp::program_sysmem_flush(&mut PciRegIo(self.pci), 0);

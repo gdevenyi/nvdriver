@@ -16,8 +16,14 @@ use nv_rs_core::gpu::ga10x_gsp as fw;
 use nv_rs_core::uvm::channel_stop::{self, ChannelStop};
 
 unsafe extern "C" {
-    fn nv_rs_rmapi_os_kernel_write(token: u64, offset: u64, bytes: *const u8, length: usize)
-        -> u32;
+    fn nv_rs_rmapi_os_kernel_write(
+        gpu_id: u32,
+        token: u64,
+        offset: u64,
+        bytes: *const u8,
+        length: usize,
+    ) -> u32;
+    fn nv_rs_pci_gpu_id(pci: *mut c_void) -> u32;
     fn nv_rs_os_capable_admin() -> bool;
     fn nv_rs_os_tgid() -> u32;
     fn nv_rs_os_cpu_clock(which: u32) -> u64;
@@ -77,14 +83,15 @@ const ST_NOT_SUPPORTED: u32 = 0x56;
 const ST_OBJECT_NOT_FOUND: u32 = 0x57;
 const ST_OUT_OF_RANGE: u32 = 0x5b;
 
-/// Reserved high-VA region at the top of the 40-bit GR VA range (`960 GiB .. 1 TiB`) for
+/// Reserved high-VA region inside the 40-bit GR VA range (`960 GiB .. 1020 GiB`) for
 /// kernel-mapped GR context buffers (global buffers at `KERNEL_CTX_VA_START`, per-TSG buffers
 /// indexed by TSG slot at `KERNEL_CTX_TSG_VA_BASE`). Must stay within 40 bits because GR
-/// context-buffer registers truncate VAs to 40 bits; excluded from user virtual allocations
-/// and DMA map/unmap hooks.
+/// context-buffer registers truncate VAs to 40 bits, and stops below `0xff_0000_0000` so
+/// userspace (`libnvidia-eglcore.so`) can still reserve the top-of-40-bit guard page at
+/// `0x0000_00ff_ffff_0000`.
 pub(crate) const KERNEL_CTX_VA_START: u64 = 0x0000_00f0_0000_0000;
 pub(crate) const KERNEL_CTX_TSG_VA_BASE: u64 = 0x0000_00f1_0000_0000;
-pub(crate) const KERNEL_CTX_VA_END: u64 = 0x0000_00ff_ffff_ffff;
+pub(crate) const KERNEL_CTX_VA_END: u64 = 0x0000_00fe_ffff_ffff;
 
 #[derive(Clone, Copy)]
 struct Tsg {
@@ -1920,10 +1927,11 @@ pub(crate) fn work_submit_token(g: &mut Ga10xGpu, client: u32, object: u32) -> O
         let _ = fw::wr64(&mut rec, 0, ns);
         let _ = fw::wr32(&mut rec, 8, token);
         let tail = 0xffff_0000u32.to_le_bytes();
+        let gpu_id = unsafe { nv_rs_pci_gpu_id(g.mem.regs.0) };
         unsafe {
-            nv_rs_rmapi_os_kernel_write(ch.err, base, rec.as_ptr(), rec.len());
+            nv_rs_rmapi_os_kernel_write(gpu_id, ch.err, base, rec.as_ptr(), rec.len());
             core::sync::atomic::fence(core::sync::atomic::Ordering::Release);
-            nv_rs_rmapi_os_kernel_write(ch.err, base + 12, tail.as_ptr(), tail.len());
+            nv_rs_rmapi_os_kernel_write(gpu_id, ch.err, base + 12, tail.as_ptr(), tail.len());
         }
     } else if ch.err_vram && ch.err_pa != 0 && notif_off + 16 <= ch.err_size {
         let ns = ptimer(g);

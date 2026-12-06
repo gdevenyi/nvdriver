@@ -1,5 +1,16 @@
 #define NV_RS_PCI_HOST_FIXTURE
 #define NV_RS_PCI_MOCK_MMIO_DWORDS (0x420000u / 4u)
+#define NV_RS_PCI_FIXTURE_REATTACH_HOOK
+#include "pci_mock.h"
+static unsigned int fixture_reattach_calls;
+static struct pci_dev *fixture_reattach_last_pdev;
+static void nv_rs_pci_schedule_reattach(struct pci_dev *pdev)
+{
+    /* BAR0, region 0, and PCI enable MUST already be released before reattach runs. */
+    assert(pdev && pdev->region == 0 && pdev->mappings == 0 && pdev->enables == 0);
+    fixture_reattach_calls++;
+    fixture_reattach_last_pdev = pdev;
+}
 #include "../../../kernel-open/nvidia/pci_adapter.c"
 #include <stdio.h>
 static struct pci_driver own={"nvidia_rs"},other={"nvidia"};
@@ -331,5 +342,56 @@ int main(void){
  CHECK(nv_rs_pci_removed_teardown_begin(lease)==2);
  CHECK(nv_rs_pci_drain_removed_pascal_flush(lease,0u,0u,false,false)==2);
  nv_rs_pci_put(lease);clean(&p);CHECK(fixture_pci_module_refs==0);
+ /* Deferred auto-reattach contract:
+  * 1. Normal unbind + cleanup with no deferred probe does NOT trigger reattach.
+  * 2. A deferred probe (-EBUSY / -EAGAIN) records reattach intent and fires
+  *    nv_rs_pci_schedule_reattach(&p) once BAR0/region/enable are released.
+  * 3. nv_rs_pci_cancel_retained_reattach(&p) suppresses reattach (hot-remove).
+  * 4. nv_rs_pci_retain_quiesce_mark defers rebind with -EAGAIN and reattaches on release. */
+ {
+  unsigned int before = fixture_reattach_calls;
+  p=initial();p.pcie=true;p.master=true;p.pm_cap=0x60;
+  CHECK(!nv_rs_pci_open(&p,&lease));
+  nv_rs_pci_retain_detached_teardown(lease,0u,false,true);
+  nv_rs_pci_mark_removed(lease);
+  p.driver=NULL;p.current_state=PCI_UNKNOWN;
+  CHECK(nv_rs_pci_drain_removed_pascal_flush(lease,0u,0u,false,true)==0);
+  nv_rs_pci_put(lease);clean(&p);CHECK(fixture_pci_module_refs==0);
+  CHECK(fixture_reattach_calls==before);
+
+  p=initial();p.pcie=true;p.master=true;p.pm_cap=0x60;
+  CHECK(!nv_rs_pci_open(&p,&lease));
+  nv_rs_pci_retain_detached_teardown(lease,0u,false,true);
+  nv_rs_pci_mark_removed(lease);
+  p.driver=&own;p.current_state=PCI_UNKNOWN;
+  CHECK(nv_rs_pci_open(&p,&second_lease)==-EAGAIN && !second_lease);
+  CHECK(fixture_reattach_calls==before);
+  nv_rs_pci_put(lease);clean(&p);CHECK(fixture_pci_module_refs==0);
+  CHECK(fixture_reattach_calls==before+1 && fixture_reattach_last_pdev==&p);
+
+  /* Cancel on BUS_NOTIFY_DEL_DEVICE suppresses reattach even after deferred probe. */
+  before = fixture_reattach_calls;
+  p=initial();p.pcie=true;p.master=true;p.pm_cap=0x60;
+  CHECK(!nv_rs_pci_open(&p,&lease));
+  nv_rs_pci_retain_detached_teardown(lease,0u,false,true);
+  nv_rs_pci_mark_removed(lease);
+  p.driver=&own;p.current_state=PCI_UNKNOWN;
+  CHECK(nv_rs_pci_open(&p,&second_lease)==-EAGAIN && !second_lease);
+  nv_rs_pci_cancel_retained_reattach(&p);
+  nv_rs_pci_put(lease);clean(&p);CHECK(fixture_pci_module_refs==0);
+  CHECK(fixture_reattach_calls==before);
+
+  /* Stage-2 RM quiescence mark retention defers probe and schedules reattach on release. */
+  before = fixture_reattach_calls;
+  p=initial();p.pcie=true;p.master=false;p.pm_cap=0x60;
+  CHECK(!nv_rs_pci_open(&p,&lease));
+  nv_rs_pci_mark_removed(lease);
+  nv_rs_pci_retain_quiesce_mark(lease);
+  CHECK(fixture_pci_module_refs==1);
+  p.driver=&own;
+  CHECK(nv_rs_pci_open(&p,&second_lease)==-EAGAIN && !second_lease);
+  nv_rs_pci_put(lease);clean(&p);CHECK(fixture_pci_module_refs==0);
+  CHECK(fixture_reattach_calls==before+1 && fixture_reattach_last_pdev==&p);
+ }
  printf("{\"production_pci_mock_checks\":%u,\"physical_device_access\":false}\n",checks);return 0;
 }

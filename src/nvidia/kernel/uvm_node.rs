@@ -2024,7 +2024,7 @@ pub unsafe extern "C" fn nv_rs_uvm_route_size(command: u32, size: *mut usize) ->
             ptr::write(size, 0);
             return 1;
         }
-        match ioctl::route_of(command) {
+        match ioctl::route_active(command) {
             Some(route) => {
                 ptr::write(size, route.size);
                 0
@@ -2119,7 +2119,7 @@ pub unsafe extern "C" fn nv_rs_uvm_route_status_offset(command: u32, offset: *mu
         if offset.is_null() {
             return EINVAL;
         }
-        match ioctl::route_of(command) {
+        match ioctl::route_active(command) {
             Some(route) => {
                 ptr::write(offset, route.status);
                 0

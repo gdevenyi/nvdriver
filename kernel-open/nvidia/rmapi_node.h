@@ -27,6 +27,9 @@ struct nv_rs_rmapi_gpu_desc {
     u64 bar2_size;
     u32 boot0;
     u8 dma_bits;
+    /* PDB_PROP_GPU_PRIMARY_DEVICE: the boot VGA device or the GPU of a firmware framebuffer console
+     * (bit 0 of nv_rs_rmapi_gpu.reserved, the BOOT_MASTER bit of the GPU id info). */
+    u8 primary;
     int (*read32)(void *cookie, u64 offset, u32 *value);
     void (*release)(void *cookie);
     void *cookie;

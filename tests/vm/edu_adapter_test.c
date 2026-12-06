@@ -385,7 +385,7 @@ u32 nv_rs_rmapi_os_alloc_pages(u64 count,u64 page,bool contiguous,u32 cache,u64 
 void nv_rs_rmapi_os_free_pages(u64 token);
 u32 nv_rs_rmapi_os_page_phys(u64 token,u64 page_index,u64 *phys);
 u32 nv_rs_rmapi_os_page_dma(u32 gpu_id,u64 token,u64 page_index,u64 *dma_out);
-u32 nv_rs_rmapi_os_kernel_write(u64 token,u64 offset,const u8 *bytes,size_t length);
+u32 nv_rs_rmapi_os_kernel_write(u32 gpu_id,u64 token,u64 offset,const u8 *bytes,size_t length);
 u32 nv_rs_rmapi_os_page_dma_batch(u32 gpu_id,u64 token,u64 start_page,u64 count,u64 *dmas_out);
 /* The batch lookup runs first on a fresh allocation, so it makes the DMA map. It gives the layout the scalar check
  * below expects (one IOVA range under a translating domain, else the physical pages), and the scalar lookup then
@@ -429,7 +429,7 @@ static int rmapi_sysmem_check(struct pci_dev *pdev,u32 cache)
  u64 token=0,first=0,dma=0,phys[16]={0};unsigned int i;int e=0;u8 byte=0x5a;
  if(nv_rs_rmapi_os_alloc_pages(16,PAGE_SIZE,false,cache,&token))e=-ENOMEM;
  /* the kernel mapping of the whole allocation (vmap; PAGE_KERNEL_NOCACHE when it is not cached) */
- if(!e&&nv_rs_rmapi_os_kernel_write(token,15*PAGE_SIZE+7,&byte,1))e=-EIO;
+ if(!e&&nv_rs_rmapi_os_kernel_write(gpu_id,token,15*PAGE_SIZE+7,&byte,1))e=-EIO;
  for(i=0;i<16&&!e;i++){
   if(nv_rs_rmapi_os_page_dma(gpu_id,token,i,&dma)||nv_rs_rmapi_os_page_phys(token,i,&phys[i]))e=-EIO;
   else if(!i)first=dma;
@@ -455,7 +455,7 @@ static int rmapi_user_pages_check(void)
  u64 token=0;u8 byte=0x3c;int e=0;
  if(IS_ERR_VALUE(user)){pr_err("NV_RS_VM_FAIL rmapi pinned user pages: %ld\n",(long)user);return (int)(long)user;}
  if(nv_rs_rmapi_os_lock_user_pages(user,16,true,&token))e=-ENOMEM;
- if(!e&&nv_rs_rmapi_os_kernel_write(token,9*PAGE_SIZE+1,&byte,1))e=-EIO;
+ if(!e&&nv_rs_rmapi_os_kernel_write(0,token,9*PAGE_SIZE+1,&byte,1))e=-EIO;
  byte=0;
  if(!e&&(copy_from_user(&byte,(const void __user *)(user+9*PAGE_SIZE+1),1)||byte!=0x3c))e=-EPROTO;
  if(token)nv_rs_rmapi_os_unlock_user_pages(token);
@@ -542,7 +542,7 @@ static int rmapi_user_pages_memtype_check(u32 cache)
  if(!e&&nv_rs_rmapi_os_lock_user_pages(base,48,true,&pin)!=0x1e)e=-EBADE;
  if(pin){nv_rs_rmapi_os_unlock_user_pages(pin);pin=0;}
  if(!e&&nv_rs_rmapi_os_lock_user_pages(base+16*PAGE_SIZE,16,true,&pin))e=-ENOMEM;
- if(!e&&nv_rs_rmapi_os_kernel_write(pin,3*PAGE_SIZE+5,&byte,1))e=-EIO;
+ if(!e&&nv_rs_rmapi_os_kernel_write(0,pin,3*PAGE_SIZE+5,&byte,1))e=-EIO;
  if(!e&&!rmapi_kernel_map_cache_is(pin,kernel_mode))e=-EBADSLT;
  /* a user mapping of the pinned record, and a range pinned through it */
  if(!e&&nv_rs_rmapi_os_add_context(fd[2],3,pin,0,cache))e=-EINVAL;
@@ -566,7 +566,7 @@ static int rmapi_user_pages_memtype_check(u32 cache)
  for(i=0;i<3;i++)if(node[i])__fput_sync(node[i]);
  for(i=0;i<16&&!e;i++)if(!rmapi_page_cache_is(other_phys[i],false))e=-EUCLEAN;
  for(i=0;i<16&&!e;i++)if(!rmapi_page_cache_is(phys[i],true))e=-ESTALE;
- if(!e&&nv_rs_rmapi_os_kernel_write(pin,15*PAGE_SIZE,&byte,1))e=-EIO;
+ if(!e&&nv_rs_rmapi_os_kernel_write(0,pin,15*PAGE_SIZE,&byte,1))e=-EIO;
  if(pin)nv_rs_rmapi_os_unlock_user_pages(pin);
  for(i=0;i<16&&!e;i++)if(!rmapi_page_cache_is(phys[i],false))e=-EPROTO;
 #else
@@ -644,7 +644,7 @@ static int rmapi_user_pages_split_check(void)
  if(!e&&nv_rs_rmapi_os_lock_user_pages(base,32,true,&pin[2]))e=-ENOMEM;
  if(!e)e=rmapi_holds_once(pin[2],source,3);
  /* page 20 of the range is record 1's page 4, the source's page 4 */
- if(!e&&nv_rs_rmapi_os_kernel_write(pin[2],20*PAGE_SIZE+3,&byte,1))e=-EIO;
+ if(!e&&nv_rs_rmapi_os_kernel_write(0,pin[2],20*PAGE_SIZE+3,&byte,1))e=-EIO;
  byte=0;
  if(!e&&(copy_from_user(&byte,(const void __user *)(base+4*PAGE_SIZE+3),1)||byte!=0x6b))e=-EPROTO;
  byte=0;

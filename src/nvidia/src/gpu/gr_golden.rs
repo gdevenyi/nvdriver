@@ -877,13 +877,12 @@ pub fn create_golden_diag<I: Io>(
     let st = fecs_bind(io, inst_block_phys);
     if st != NvStatus::OK {
         // Bind may have already been accepted by FECS before polling failed; attempt
-        // ctxsw reset and verify GR idle so callers know whether scratch state is still live.
+        // ctxsw reset and wait for GR idle, and always set `unload_failed` because
+        // neither confirms that FECS retired the scratch instance block.
         let mut diag = finish(io, st, 3, false);
-        let reset_ok = ctxsw_reset(io) == NvStatus::OK;
-        let idle_ok = wait_gr_idle(io) == NvStatus::OK;
-        if !(reset_ok && idle_ok) {
-            diag.unload_failed = true;
-        }
+        let _ = ctxsw_reset(io);
+        let _ = wait_gr_idle(io);
+        diag.unload_failed = true;
         return diag;
     }
     let st = replay_init_lists(io, regions, global_cbs);
@@ -2276,6 +2275,80 @@ mod tests {
             .filter(|&&w| w == (FECS_CTXSW_RESET_CTL, 0x70))
             .count();
         assert_eq!(reset_count, 2);
+    }
+
+    #[test]
+    fn create_golden_diag_keeps_unload_failed_after_step3_bind_timeout() {
+        let ctx_load = [0u8; 12];
+        let bundle = [0u8; 8];
+        let methods = [0u8; 8];
+        let mut gpc_tpc_counts = [0u8; 32];
+        gpc_tpc_counts[0] = 4;
+        let regions = GoldenRegions {
+            sw_bundle_init: &bundle,
+            sw_ctx_load: &ctx_load,
+            sw_method_init: &methods,
+            sw_veid_bundle_init: &[],
+            gpc_tpc_counts,
+            gpc_count: 1,
+            tpc_count: 4,
+        };
+        let global_cbs = GlobalCtxBuffers::default();
+
+        struct FailStep3Bind {
+            inner: FakeGr,
+            saw_bind: bool,
+            post_bind_idle_reads: u32,
+        }
+        impl Io for FailStep3Bind {
+            fn read32(&mut self, reg: u32) -> u32 {
+                if self.saw_bind && reg == FECS_MAILBOX0 {
+                    return 0xbad0_0001;
+                }
+                if self.saw_bind && reg == GR_CUR_CTX {
+                    self.post_bind_idle_reads += 1;
+                    // Valid GR_CUR_CTX with no pending activity: wait_gr_idle returns OK
+                    // without proving FECS retired the scratch instance block.
+                    return 0x8000_0001;
+                }
+                if self.saw_bind && reg == GR_ACTIVITY_PENDING {
+                    return 0;
+                }
+                self.inner.read32(reg)
+            }
+            fn write32(&mut self, reg: u32, val: u32) {
+                if reg == FECS_METHOD_PUSH && val == FECS_METHOD_BIND {
+                    self.saw_bind = true;
+                }
+                self.inner.write32(reg, val);
+            }
+            fn delay_us(&mut self, us: u32) {
+                self.inner.delay_us(us);
+            }
+        }
+        let mut io = FailStep3Bind {
+            inner: FakeGr::new(),
+            saw_bind: false,
+            post_bind_idle_reads: 0,
+        };
+        let out = create_golden_diag(&mut io, 0x3f80_0000, &regions, &global_cbs);
+        assert_eq!(out.step, 3);
+        assert_eq!(out.status, TIMEOUT);
+        assert!(
+            out.unload_failed,
+            "step-3 bind timeout must always set unload_failed even when ctxsw_reset + wait_gr_idle return OK"
+        );
+        let reset_count = io
+            .inner
+            .writes
+            .iter()
+            .filter(|&&w| w == (FECS_CTXSW_RESET_CTL, 0x70))
+            .count();
+        assert_eq!(reset_count, 2, "recovery ctxsw_reset must still run");
+        assert!(
+            io.post_bind_idle_reads >= 1,
+            "recovery wait_gr_idle must still run"
+        );
     }
 
     #[test]

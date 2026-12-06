@@ -526,6 +526,8 @@ struct ChannelSlot {
     tsg_handle: u64,
     num_gp_fifo_entries: u32,
     hw_gpu_id: u32,
+    has_hw_gpu_uuid: bool,
+    hw_gpu_uuid: [u8; 16],
     hw_runlist: u32,
     hw_tsg_id: u16,
     hw_chid: u16,
@@ -560,6 +562,8 @@ struct MemoryAllocSlot {
     hw_mapped: bool,
     free_pending: bool,
     hw_mapped_gpu_id: u32,
+    has_hw_mapped_uuid: bool,
+    hw_mapped_uuid: [u8; 16],
     hw_mapped_pde3: u64,
     hw_mapped_pde0: u64,
     hw_mapped_pages: u64,
@@ -1910,6 +1914,8 @@ impl UvmInterfaceRegistry {
                     tsg_handle: tsg,
                     num_gp_fifo_entries: params.num_gp_fifo_entries,
                     hw_gpu_id: 0,
+                    has_hw_gpu_uuid: false,
+                    hw_gpu_uuid: [0; 16],
                     hw_runlist: 0,
                     hw_tsg_id: 0,
                     hw_chid: 0,
@@ -2145,6 +2151,8 @@ impl UvmInterfaceRegistry {
                     hw_mapped: false,
                     free_pending: false,
                     hw_mapped_gpu_id: 0,
+                    has_hw_mapped_uuid: false,
+                    hw_mapped_uuid: [0; 16],
                     hw_mapped_pde3: 0,
                     hw_mapped_pde0: 0,
                     hw_mapped_pages: 0,
@@ -2191,10 +2199,20 @@ impl UvmInterfaceRegistry {
         pde0: u64,
         pages: u64,
     ) {
+        let gpu_uuid = self
+            .gpu_uuid_by_id(gpu_id)
+            .or_else(|| self.vas_gpu_uuid(va_space));
         for slot in self.allocs.iter_mut().flatten() {
             if slot.va_space_handle == va_space && slot.gpu_va == gpu_va {
                 slot.hw_mapped = true;
                 slot.hw_mapped_gpu_id = gpu_id;
+                if let Some(u) = gpu_uuid {
+                    slot.has_hw_mapped_uuid = true;
+                    slot.hw_mapped_uuid = u;
+                } else {
+                    slot.has_hw_mapped_uuid = false;
+                    slot.hw_mapped_uuid = [0; 16];
+                }
                 slot.hw_mapped_pde3 = pde3;
                 slot.hw_mapped_pde0 = pde0;
                 slot.hw_mapped_pages = pages;
@@ -3166,13 +3184,22 @@ impl UvmInterfaceRegistry {
             }
         };
         for c in self.channels.iter().flatten() {
-            if c.teardown_failed && self.tsg_gpu_uuid(c.tsg_handle) == Some(*uuid) {
+            let matches_uuid = if c.has_hw_gpu_uuid {
+                &c.hw_gpu_uuid == uuid
+            } else {
+                self.tsg_gpu_uuid(c.tsg_handle) == Some(*uuid)
+            };
+            if c.teardown_failed && matches_uuid {
                 push_unique(c.hw_gpu_id);
             }
         }
         for a in self.allocs.iter().flatten() {
-            if a.hw_mapped && a.free_pending && self.vas_gpu_uuid(a.va_space_handle) == Some(*uuid)
-            {
+            let matches_uuid = if a.has_hw_mapped_uuid {
+                &a.hw_mapped_uuid == uuid
+            } else {
+                self.vas_gpu_uuid(a.va_space_handle) == Some(*uuid)
+            };
+            if a.hw_mapped && a.free_pending && matches_uuid {
                 push_unique(a.hw_mapped_gpu_id);
             }
         }
@@ -3385,11 +3412,27 @@ impl UvmInterfaceRegistry {
         hw_inst_phys: u64,
         hw_userd_phys: u64,
     ) -> Option<u16> {
+        let tsg_handle = self
+            .channels
+            .iter()
+            .flatten()
+            .find(|c| c.handle == channel)
+            .map(|c| c.tsg_handle)?;
+        let gpu_uuid = self
+            .gpu_uuid_by_id(gpu_id)
+            .or_else(|| self.tsg_gpu_uuid(tsg_handle));
         for (idx, slot) in self.channels.iter_mut().enumerate() {
             if let Some(c) = slot.as_mut() {
                 if c.handle == channel {
                     let hw_chid = (64 + idx) as u16;
                     c.hw_gpu_id = gpu_id;
+                    if let Some(u) = gpu_uuid {
+                        c.has_hw_gpu_uuid = true;
+                        c.hw_gpu_uuid = u;
+                    } else {
+                        c.has_hw_gpu_uuid = false;
+                        c.hw_gpu_uuid = [0; 16];
+                    }
                     c.hw_runlist = runlist;
                     c.hw_tsg_id = hw_tsg_id;
                     c.hw_chid = hw_chid;
@@ -6567,5 +6610,186 @@ mod tests {
         assert!(all_ok);
         assert_eq!(&visited[..n_visited], &[10, 20]);
         assert!(reg.gpfifo_pool(10).is_none());
+    }
+
+    #[test]
+    fn teardown_failed_channel_without_gpfifo_blocks_uuid_purge_after_tsg_destroy() {
+        let mut reg = UvmInterfaceRegistry::new(false, false);
+        let uuid = [0x88u8; 16];
+        let gm107 = crate::gpu::legacy_hal::chip::profile_for_chip(
+            crate::gpu::legacy_hal::chip::ChipId::Gm107,
+        );
+        reg.register_live_legacy_gpu(
+            10,
+            gm107,
+            uuid,
+            2 * 1024 * 1024 * 1024,
+            false,
+            0x1000,
+            0xaa00_0000,
+            0,
+            0,
+            None,
+            None,
+        )
+        .unwrap();
+        let (s, _) = reg.session_create().unwrap();
+        let d = reg.device_create(s, &uuid).unwrap();
+        let (vas, _) = reg
+            .address_space_create(d, 0x1000_0000, 0x10_0000_0000, false)
+            .unwrap();
+        let tsg = reg
+            .tsg_allocate(
+                vas,
+                UvmGpuTsgAllocParams {
+                    engine_type: 1,
+                    engine_index: 2,
+                },
+            )
+            .unwrap();
+        let ch = reg
+            .channel_allocate(
+                tsg,
+                UvmGpuChannelAllocParams {
+                    num_gp_fifo_entries: 16,
+                    gp_fifo_loc: 0,
+                    gp_put_loc: 0,
+                },
+            )
+            .unwrap();
+        // Bind hardware channel WITHOUT allocating any GPFIFO VA extent.
+        assert!(reg
+            .channel_set_hw(ch, 10, 0, 32, 0x3000_0000, 0x3001_0000)
+            .is_some());
+        assert!(reg.gpfifo_pool(10).is_none());
+        reg.channel_mark_teardown_failed(ch);
+
+        // Destroying the TSG removes the TSG slot and zeroes c.tsg_handle.
+        assert_eq!(reg.tsg_destroy(tsg), NvStatus::OK);
+        assert_eq!(reg.tsg_gpu_uuid(tsg), None);
+
+        // Rebind same UUID to gpu_id=20 while old gpu_id=10 is still unquiesced.
+        reg.mark_gpu_removing(&uuid);
+        reg.register_live_legacy_gpu(
+            20,
+            gm107,
+            uuid,
+            2 * 1024 * 1024 * 1024,
+            false,
+            0x2000,
+            0xbb00_0000,
+            0,
+            0,
+            None,
+            None,
+        )
+        .unwrap();
+
+        let mut visited = [0u32; 4];
+        let mut n_visited = 0usize;
+        let all_ok = reg.purge_uuid_quiesced_bindings(&uuid, |_iface, gid| {
+            visited[n_visited] = gid;
+            n_visited += 1;
+            gid == 20
+        });
+        assert!(!all_ok);
+        assert_eq!(&visited[..n_visited], &[10, 20]);
+
+        // Once old gpu_id=10 confirms quiescence and purges its failed channel, purge succeeds.
+        n_visited = 0;
+        let all_ok = reg.purge_uuid_quiesced_bindings(&uuid, |iface, gid| {
+            visited[n_visited] = gid;
+            n_visited += 1;
+            let mut insts = [0u64; 4];
+            let _ = iface.purge_teardown_failed_channels(gid, &mut insts);
+            true
+        });
+        assert!(all_ok);
+        assert_eq!(&visited[..n_visited], &[10, 20]);
+        assert!(!reg.has_teardown_failed_channel_on_gpu(10));
+    }
+
+    #[test]
+    fn free_pending_alloc_blocks_uuid_purge_after_va_space_destroy() {
+        let mut reg = UvmInterfaceRegistry::new(false, false);
+        let uuid = [0x99u8; 16];
+        let gm107 = crate::gpu::legacy_hal::chip::profile_for_chip(
+            crate::gpu::legacy_hal::chip::ChipId::Gm107,
+        );
+        reg.register_live_legacy_gpu(
+            10,
+            gm107,
+            uuid,
+            2 * 1024 * 1024 * 1024,
+            false,
+            0x1000,
+            0xaa00_0000,
+            0,
+            0,
+            None,
+            None,
+        )
+        .unwrap();
+        let (s, _) = reg.session_create().unwrap();
+        let d = reg.device_create(s, &uuid).unwrap();
+        let (vas, _) = reg
+            .address_space_create(d, 0x1000_0000, 0x10_0000_0000, false)
+            .unwrap();
+        let mut info = UvmGpuAllocInfo {
+            gpu_phys_offset: 0,
+            page_size: 4096,
+            alignment: 4096,
+            b_contiguous_phys_alloc: 0,
+            b_mem_grows_down: 0,
+            b_persistent_vidmem: 0,
+            h_phys_handle: 0,
+            b_unprotected: 0,
+        };
+        let va_pending = reg.memory_alloc_sys(vas, 0x1000, &mut info).unwrap();
+        reg.set_alloc_hw_mapped(vas, va_pending, 10, 0x5000_0000, 0x5001_0000, 1);
+        reg.mark_alloc_free_pending(vas, va_pending);
+
+        // Destroying the VA space removes its record while leaving the free_pending alloc intact.
+        assert_eq!(reg.address_space_destroy(vas), NvStatus::OK);
+        assert_eq!(reg.vas_gpu_uuid(vas), None);
+
+        // Rebind same UUID to gpu_id=20 while old gpu_id=10 is still unquiesced.
+        reg.mark_gpu_removing(&uuid);
+        reg.register_live_legacy_gpu(
+            20,
+            gm107,
+            uuid,
+            2 * 1024 * 1024 * 1024,
+            false,
+            0x2000,
+            0xbb00_0000,
+            0,
+            0,
+            None,
+            None,
+        )
+        .unwrap();
+
+        let mut visited = [0u32; 4];
+        let mut n_visited = 0usize;
+        let all_ok = reg.purge_uuid_quiesced_bindings(&uuid, |_iface, gid| {
+            visited[n_visited] = gid;
+            n_visited += 1;
+            gid == 20
+        });
+        assert!(!all_ok);
+        assert_eq!(&visited[..n_visited], &[10, 20]);
+
+        // Once old gpu_id=10 confirms quiescence and purges its free_pending alloc, purge succeeds.
+        n_visited = 0;
+        let all_ok = reg.purge_uuid_quiesced_bindings(&uuid, |iface, gid| {
+            visited[n_visited] = gid;
+            n_visited += 1;
+            let _ = iface.purge_quiesced_hw_allocs(gid);
+            true
+        });
+        assert!(all_ok);
+        assert_eq!(&visited[..n_visited], &[10, 20]);
+        assert!(reg.alloc_hw_mapping(vas, va_pending).is_none());
     }
 }

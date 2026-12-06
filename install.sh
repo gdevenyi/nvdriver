@@ -66,8 +66,46 @@ has_volta_gpu() {
   return 1
 }
 
+selected_pci_target() {
+  # Match Linux modprobe behavior: default to "*" when pci_target is omitted,
+  # and let the last pci_target=<val> token in MODPROBE_ARGS win without globbing.
+  local target="*" tok noglob_was_set=0
+  case "$-" in *f*) noglob_was_set=1 ;; esac
+  set -f
+  # shellcheck disable=SC2086
+  for tok in $MODPROBE_ARGS; do
+    case "$tok" in
+      pci_target=*) target=${tok#pci_target=} ;;
+    esac
+  done
+  if [ "$noglob_was_set" = "0" ]; then
+    set +f
+  fi
+  printf '%s' "$target"
+}
+
+pci_target_matches() {
+  # Exact same matching semantics as nv_rs_pci_target_matches in pci_driver.c:
+  # "*" selects all devices, "" selects none, comma-separated BDF list selects exact listed BDFs.
+  local target=$1 bdf=$2 item
+  local -a items
+  if [ -z "$target" ] || [ -z "$bdf" ]; then
+    return 1
+  fi
+  if [ "$target" = "*" ]; then
+    return 0
+  fi
+  IFS=',' read -r -a items <<< "$target"
+  for item in "${items[@]}"; do
+    if [ "$item" = "$bdf" ]; then
+      return 0
+    fi
+  done
+  return 1
+}
+
 has_gm107_gpu() {
-  local dev vendor id
+  local target=${1-*} dev vendor id bdf
   for dev in /sys/bus/pci/devices/*; do
     [ -r "$dev/vendor" ] && [ -r "$dev/device" ] || continue
     vendor=$(<"$dev/vendor")
@@ -75,7 +113,10 @@ has_gm107_gpu() {
     id=$(<"$dev/device")
     case "${id,,}" in
       0x1380|0x1381|0x1382|0x1390|0x1391|0x1392|0x1393|0x1398|0x1399|0x139a|0x139b|0x139c|0x139d|0x13b0|0x13b1|0x13b2|0x13b3|0x13b4|0x13b6|0x13b9|0x13ba|0x13bb|0x13bc|0x13bd)
-        return 0
+        bdf=$(basename "$dev")
+        if pci_target_matches "$target" "$bdf"; then
+          return 0
+        fi
         ;;
     esac
   done
@@ -84,7 +125,7 @@ has_gm107_gpu() {
 
 gm107_fw_valid() {
   [ -f "$1" ] && [ -f tools/extract_gv100_firmware.py ] && \
-    python3 tools/extract_gv100_firmware.py --has-descriptor "$1" "$GM107_NETLIST_DESC" >/dev/null 2>&1
+    python3 tools/extract_gv100_firmware.py --validate-gm107-netlist "$1" >/dev/null 2>&1
 }
 
 extract_pre_gsp_family() {
@@ -218,21 +259,22 @@ echo "== prepare firmware =="
 # Extract/refresh packed pre-GSP firmware (GV100 / Maxwell / Pascal) BEFORE unbinding or
 # unloading the running driver so a missing or stale GM107 pack fails cleanly without
 # disrupting the live GPU driver.
+SELECTED_PCI_TARGET=$(selected_pci_target)
 SKIP_STALE_GM20X_COPY=0
 if [ "$EXTRACT_FIRMWARE" = "1" ] && [ -f tools/extract_gv100_firmware.py ]; then
   if [ ! -f target/firmware/nvidia-rs/580.178.04/gv100.fw ]; then
     extract_pre_gsp_family all "Extracting pre-GSP firmware packs (GV100 + Maxwell/Pascal)" || true
   fi
   if [ -f "$GM20X_STAGE_FW" ] && ! gm107_fw_valid "$GM20X_STAGE_FW"; then
-    extract_pre_gsp_family gm20x "Refreshing stale gm20x.fw (missing GM107 netlist $GM107_NETLIST_DESC)" || true
-  elif has_gm107_gpu && ! gm107_fw_valid "$GM20X_STAGE_FW" && ! gm107_fw_valid "$GM20X_SYS_FW"; then
+    extract_pre_gsp_family gm20x "Refreshing stale gm20x.fw (missing valid GM107 netlist $GM107_NETLIST_DESC)" || true
+  elif has_gm107_gpu "$SELECTED_PCI_TARGET" && ! gm107_fw_valid "$GM20X_STAGE_FW" && ! gm107_fw_valid "$GM20X_SYS_FW"; then
     extract_pre_gsp_family gm20x "Extracting gm20x.fw (with GM107 netlist $GM107_NETLIST_DESC)" || true
   fi
 fi
 if [ -f "$GM20X_STAGE_FW" ] && ! gm107_fw_valid "$GM20X_STAGE_FW"; then
   SKIP_STALE_GM20X_COPY=1
 fi
-if has_gm107_gpu; then
+if has_gm107_gpu "$SELECTED_PCI_TARGET"; then
   gm107_ready=0
   if [ "$SKIP_STALE_GM20X_COPY" = "0" ] && gm107_fw_valid "$GM20X_STAGE_FW"; then
     gm107_ready=1
@@ -240,17 +282,21 @@ if has_gm107_gpu; then
     gm107_ready=1
   fi
   if [ "$gm107_ready" != "1" ]; then
-    echo "ABORT: GM107 GPU detected, but gm20x.fw is missing or stale (missing required GM107 nonsecure FECS/GPCCS netlist descriptor $GM107_NETLIST_DESC)." >&2
+    echo "ABORT: GM107 GPU detected (selected by pci_target=$SELECTED_PCI_TARGET), but gm20x.fw is missing or invalid (requires valid GM107 nonsecure FECS/GPCCS netlist descriptor $GM107_NETLIST_DESC)." >&2
     echo "       Existing driver was left untouched. Provide the 580.178.04 nv-kernel.o_binary and run:" >&2
     echo "       python3 tools/extract_gv100_firmware.py --rm-object /path/to/580.178.04/nv-kernel.o_binary --family gm20x" >&2
     echo "       (or place it under /usr/src/nvidia-580.178.04/nvidia/nv-kernel.o_binary and rerun ./install.sh)." >&2
     exit 1
   fi
   if [ "$SKIP_STALE_GM20X_COPY" = "1" ]; then
-    echo "WARN: staged $GM20X_STAGE_FW is missing GM107 netlist $GM107_NETLIST_DESC; preserving valid $GM20X_SYS_FW." >&2
+    echo "WARN: staged $GM20X_STAGE_FW lacks a valid GM107 netlist $GM107_NETLIST_DESC; preserving valid $GM20X_SYS_FW." >&2
   fi
 elif [ "$SKIP_STALE_GM20X_COPY" = "1" ]; then
-  echo "WARN: staged $GM20X_STAGE_FW is missing GM107 netlist $GM107_NETLIST_DESC and could not be refreshed; skipping copy of stale gm20x.fw." >&2
+  if gm107_fw_valid "$GM20X_SYS_FW"; then
+    echo "WARN: staged $GM20X_STAGE_FW lacks a valid GM107 netlist $GM107_NETLIST_DESC; preserving valid $GM20X_SYS_FW." >&2
+  else
+    echo "WARN: staged $GM20X_STAGE_FW lacks a valid GM107 netlist $GM107_NETLIST_DESC and could not be refreshed; installing staged gm20x.fw for non-GM107 GPUs." >&2
+  fi
 fi
 
 echo "== unload =="
@@ -302,7 +348,7 @@ echo "== install =="
 if [ -d target/firmware/nvidia-rs ]; then
   for fw in target/firmware/nvidia-rs/*/*.fw; do
     [ -e "$fw" ] || continue
-    if [ "$SKIP_STALE_GM20X_COPY" = "1" ] && [ "$fw" = "$GM20X_STAGE_FW" ]; then
+    if [ "$SKIP_STALE_GM20X_COPY" = "1" ] && [ "$fw" = "$GM20X_STAGE_FW" ] && gm107_fw_valid "$GM20X_SYS_FW"; then
       continue
     fi
     rel=${fw#target/firmware/}

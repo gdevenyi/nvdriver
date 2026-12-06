@@ -1,4 +1,6 @@
 /* Host fixtures for the actual PCI adapter source; no physical device access. */
+#ifndef NV_RS_PCI_MOCK_H
+#define NV_RS_PCI_MOCK_H
 #include <stdint.h>
 #include <stdbool.h>
 #include <stdlib.h>
@@ -240,3 +242,4 @@ static void writel(u32 value,void*address){mmio_writes++;assert(address>=(void*)
 static inline void writel_relaxed(u32 value, void *address) { writel(value, address); }
 static inline void iounmap(void *addr) { (void)addr; }
 static inline void wmb(void) {}
+#endif

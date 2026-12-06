@@ -1889,6 +1889,44 @@ fn ecc_status_keeps_prior_reply_without_a_clear_vbios_ecc_gate() {
     }
 }
 
+/// `0x2080012f` on the Tesla P100 PCIe 16 GB (10de:15f8) with ECC on: stock 580.178.04 flags
+/// the unit records 0, 1, 3, 7 and 8 and nothing else in the 1464-byte reply [O]. With ECC
+/// off nothing is flagged; the 12 GB board (10de:15f7, not observed) and GV100 keep the
+/// six records 0, 1, 3, 4, 5, 6.
+#[test]
+fn gp100_pcie_16gb_ecc_status_flags_units_0_1_3_7_8() {
+    let flagged = |reply: &[u8]| {
+        (0..reply.len())
+            .step_by(4)
+            .filter(|&off| word(reply, off) != 0)
+            .collect::<Vec<_>>()
+    };
+    let gp100 = |device_id: u16, ecc_enabled: bool| {
+        ecc_status_reply(0x1300_00a1, device_id, |f| {
+            f.ecc_enabled = ecc_enabled;
+            f.vbios_ecc_capable = Some(true);
+        })
+    };
+
+    let (st, reply) = gp100(0x15f8, true);
+    assert_eq!(st, 0);
+    assert_eq!(flagged(&reply), [0x00, 0x28, 0x78, 0x118, 0x140]);
+    for off in flagged(&reply) {
+        assert_eq!(word(&reply, off), 0x0001_0101);
+    }
+    let (st, reply) = gp100(0x15f8, false);
+    assert_eq!(st, 0);
+    assert!(flagged(&reply).is_empty());
+
+    let prior = [0x00, 0x28, 0x78, 0xa0, 0xc8, 0xf0];
+    let (st, reply) = gp100(0x15f7, true);
+    assert_eq!(st, 0);
+    assert_eq!(flagged(&reply), prior);
+    let (st, reply) = ecc_status_reply(0x1400_00a1, 0x1db5, |f| f.ecc_enabled = true);
+    assert_eq!(st, 0);
+    assert_eq!(flagged(&reply), prior);
+}
+
 #[test]
 fn nvml_client_escapes_and_rm_controls() {
     use crate::rmapi::client;
@@ -8622,6 +8660,23 @@ fn tesla_p40_name_strings_match_stock() {
     assert_eq!(&short[..6], b"GP10x\0");
 }
 
+/// `0x20800111` on the Tesla P100 PCIe 16 GB (10de:15f8): stock 580.178.04 answers "GP100GL-A"
+/// [O]. Another GP100 device id keeps "GP100"; GV100 keeps "GV100GL-A".
+#[test]
+fn gp100_pcie_16gb_short_name_matches_stock() {
+    let short = |boot0: u32, pci: u32| {
+        let mut params = [0xaau8; 64];
+        let facts = GpuFacts::new(boot0, pci, 0x118f_10de, 0xa1);
+        assert_eq!(gpu_short_name_string(&facts, &mut params), status::OK);
+        let end = params.iter().position(|&b| b == 0).unwrap();
+        assert!(params[end..].iter().all(|&b| b == 0));
+        String::from_utf8(params[..end].to_vec()).unwrap()
+    };
+    assert_eq!(short(0x1300_00a1, 0x15f8_10de), "GP100GL-A");
+    assert_eq!(short(0x1300_00a1, 0x15f7_10de), "GP100");
+    assert_eq!(short(0x1400_00a1, 0x1db5_10de), "GV100GL-A");
+}
+
 /// Product-table name resolution covers Ada (RTX 4070 Ti SUPER 0x2705, #533),
 /// CMP unlock SKUs (CMP 100-210 0x1df4, #399), subsystem-specific SKUs,
 /// UTF-16LE output (`flags == 1`), and architecture fallback for unlisted IDs.
@@ -8806,6 +8861,52 @@ fn gv11b_facts_initialize_xavier_15w_power_limit_default() {
     assert_eq!(gv100.power_limit_mw, 300_000);
 }
 
+/// Tesla P100 PCIe 16 GB (10de:15f8) power envelope: stock 580.178.04 reports min 125 W,
+/// default and max 250 W and takes `nvidia-smi -pl 150` [O]. The 12 GB board (10de:15f7, not
+/// observed) and GV100 keep 150 / 300 / 300 W.
+#[test]
+fn gp100_pcie_16gb_power_limits_are_125_to_250_w() {
+    let limits = |sub: &mut Gp100Subdevice| {
+        let mut info = std::vec![0u8; 8620];
+        assert_eq!(sub.control(CMD_PMGR_PWR_POLICY_GET_INFO, &mut info), 0);
+        (word(&info, 0x3f0), word(&info, 0x3f4), word(&info, 0x3f8))
+    };
+    // Policy index 1, client 0xfe, as nvidia-smi sends them.
+    let request = |mw: u32| {
+        let mut req = std::vec![0u8; 12];
+        req[0] = 1;
+        req[1] = 0xfe;
+        req[4..8].copy_from_slice(&mw.to_le_bytes());
+        req
+    };
+    let current = |sub: &mut Gp100Subdevice| {
+        let mut out = request(0);
+        let cmd = CMD_PMGR_PWR_POLICY_IDX_LIMIT_ARB_INPUT_GET_CLIENT;
+        assert_eq!(sub.control(cmd, &mut out), 0);
+        word(&out, 4)
+    };
+
+    let mut p100 = Gp100Subdevice::new();
+    assert_eq!(p100.facts().power_limit_mw, 250_000);
+    assert_eq!(limits(&mut p100), (125_000, 250_000, 250_000));
+    assert_eq!(current(&mut p100), 250_000);
+    let set = CMD_PMGR_PWR_POLICY_IDX_LIMIT_ARB_INPUT_SET;
+    assert_eq!(p100.control(set, &mut request(150_000)), 0);
+    assert_eq!(current(&mut p100), 150_000);
+    assert_eq!(
+        p100.control(set, &mut request(300_000)),
+        status::INVALID_ARGUMENT.0
+    );
+    assert_eq!(current(&mut p100), 150_000);
+
+    for (boot0, pci) in [(0x1300_00a1, 0x15f7_10de), (0x1400_00a1, 0x1db5_10de)] {
+        let mut other = Gp100Subdevice::with_chip(boot0, pci);
+        assert_eq!(other.facts().power_limit_mw, 300_000);
+        assert_eq!(limits(&mut other), (150_000, 300_000, 300_000));
+        assert_eq!(other.control(set, &mut request(300_000)), 0);
+    }
+}
+
 /// Runs `cmd` on a fresh subdevice of a GPU with the given `PMC_BOOT_0` and PCI device id,
 /// with a caller-filled parameter block, and returns `(status, reply)`.
 fn subdevice_control_on(boot0: u32, device_id: u16, cmd: u32, params: Vec<u8>) -> (u32, Vec<u8>) {
@@ -8961,6 +9062,31 @@ fn nvlink_no_kernel_nvlink_reply_is_limited_to_physical_gpu_and_580_layout() {
         assert_eq!(st, 0);
         assert_eq!(word(&status, 0x00), 0x3f, "R620 status, boot0 {boot0:#x}");
     }
+}
+
+/// `0x20803002` on a Tesla P100 PCIe 16 GB (10de:15f8): stock 580.178.04 answers with no
+/// enabled link; the only non-zero word of the 13,344-byte reply is `enabledLinks.lenMasks`
+/// (+0x08) = 1 [O]. The 12 GB PCIe board (10de:15f7, not observed), the P100 SXM2
+/// (10de:15f9) and GV100 keep the six-link reply.
+#[test]
+fn gp100_pcie_nvlink_status_has_no_enabled_link() {
+    let status_of = |sub: &mut Gp100Subdevice| {
+        let mut params = std::vec![0u8; 13_344];
+        assert_eq!(sub.control(0x2080_3002, &mut params), status::OK.0);
+        params
+    };
+    let p100 = status_of(&mut Gp100Subdevice::new());
+    let nonzero: Vec<usize> = (0..p100.len() / 4)
+        .filter(|&w| word(&p100, 4 * w) != 0)
+        .collect();
+    assert_eq!(nonzero, std::vec![2]);
+    assert_eq!(word(&p100, 8), 1);
+    for pci in [0x15f7_10de, 0x15f9_10de] {
+        let other = status_of(&mut Gp100Subdevice::with_chip(0x1300_00a1, pci));
+        assert_eq!(word(&other, 0), 0x3f, "{pci:#x}");
+    }
+    let v100 = status_of(&mut Gp100Subdevice::with_chip(0x1400_00a1, 0x1db5_10de));
+    assert_eq!(word(&v100, 0), 0x3f);
 }
 
 #[test]
@@ -9521,4 +9647,184 @@ fn gp100_utilization_v2_answers_the_domains_nvidia_smi_asks() {
     assert_eq!(entry(&util, 4), (0x1000, 0, 0, 0));
     assert_eq!(entry(&util, 20), (0x10, 61, 0, 0));
     assert_eq!((word(&util, 0x488), word(&util, 0x48c)), (166_667, 1));
+}
+
+/// GP100's doubled clock domains: stock 580.178.04 maps a Tesla P100's graphics clock to
+/// GPC2CLK (`0x1000`) at 50 %, memory to MCLK, video to SYS2CLK (`0x8000`) at 50 % with flags
+/// 0, lists the 2x domains in `0x20809001`, and answers GPC2CLK at twice the clock nvidia-smi
+/// shows [O]. The node answers twice its live 1x clocks there, and twice its GPCCLK rating in
+/// `0x2080a026`. GV100 and GP102 keep their answers.
+#[test]
+fn gp100_answers_the_doubled_clock_domains() {
+    let public_map = |sub: &mut Gp100Subdevice| {
+        let mut p = std::vec![0u8; 520];
+        p[4] = 3;
+        for (i, public) in [1u32, 4, 8].into_iter().enumerate() {
+            p[8 + 16 * i..12 + 16 * i].copy_from_slice(&public.to_le_bytes());
+        }
+        assert_eq!(sub.control(CMD_CLK_GET_PUBLIC_DOMAIN_INFO, &mut p), 0);
+        let entry = |i: usize| {
+            let at = 8 + 16 * i;
+            (word(&p, at + 4), word(&p, at + 8), word(&p, at + 12))
+        };
+        [entry(0), entry(1), entry(2)]
+    };
+    let domains = |sub: &mut Gp100Subdevice| {
+        [0u8, 1].map(|kind| {
+            let mut p = std::vec![0u8; 8];
+            p[4] = kind;
+            assert_eq!(sub.control(CMD_CLK_GET_DOMAINS, &mut p), 0);
+            word(&p, 0)
+        })
+    };
+    let clock_info = |sub: &mut Gp100Subdevice| {
+        let mut p = std::vec![0u8; 1544];
+        p[4] = 3;
+        for (i, domain) in [0x1000u32, 0x10, 0x8000].into_iter().enumerate() {
+            p[12 + 48 * i..16 + 48 * i].copy_from_slice(&domain.to_le_bytes());
+        }
+        assert_eq!(sub.control(CMD_CLK_GET_INFO_V2, &mut p), 0);
+        [0, 1, 2].map(|i| word(&p, 16 + 48 * i))
+    };
+    let vpstate_boost = |sub: &mut Gp100Subdevice| {
+        let mut p = std::vec![0u8; 532];
+        p[0..4].copy_from_slice(&0x400u32.to_le_bytes());
+        p[16] = 2;
+        p[20..24].copy_from_slice(&0x1000u32.to_le_bytes());
+        p[36..40].copy_from_slice(&0x1u32.to_le_bytes());
+        assert_eq!(sub.control(CMD_PERF_GET_VIRTUAL_PSTATE_INFO, &mut p), 0);
+        (word(&p, 28), word(&p, 44))
+    };
+    let set_live = |sub: &mut Gp100Subdevice| {
+        let facts = sub.facts();
+        facts.live_gpc_khz = 1_189_500;
+        facts.live_sys_khz = 1_075_000;
+        facts.live_mclk_khz = 715_000;
+    };
+
+    let mut p100 = Gp100Subdevice::new();
+    set_live(&mut p100);
+    assert_eq!(
+        public_map(&mut p100),
+        [(0x1000, 1, 50), (0x10, 1, 100), (0x8000, 0, 50)]
+    );
+    assert_eq!(domains(&mut p100), [0x002d_f030, 0x0029_f000]);
+    assert_eq!(clock_info(&mut p100), [2_379_000, 715_000, 2_150_000]);
+    // Arch rating (no VBIOS table in the fixture): boost 1328 MHz.
+    assert_eq!(vpstate_boost(&mut p100), (2_656_000, 1_328_000));
+
+    for (boot0, pci) in [(0x1400_00a1, 0x1db5_10de), (0x1320_00a1, 0x1b06_10de)] {
+        let mut other = Gp100Subdevice::with_chip(boot0, pci);
+        set_live(&mut other);
+        assert_eq!(
+            public_map(&mut other),
+            [(0x1, 1, 100), (0x10, 1, 100), (0x10_0000, 1, 100)],
+            "{boot0:#x}"
+        );
+        assert_eq!(
+            domains(&mut other),
+            [0x003c_0037, 0x0038_0037],
+            "{boot0:#x}"
+        );
+        assert_eq!(clock_info(&mut other), [0, 715_000, 0], "{boot0:#x}");
+        let boost = GpuFacts::arch_clock_defaults(boot0).1;
+        assert_eq!(vpstate_boost(&mut other), (0, boost), "{boot0:#x}");
+    }
+}
+
+/// GP100's clock tables: NVML finds a domain's P0 entry (`0x2080a0a7` / `0x2080a0a8`) and its
+/// vpstate slot (`0x2080a0a4` / `0x2080a0a6`) by the domain's position in `0x20809019`, then
+/// scales by `0x20809064`. On a P100 node GPC2CLK is entry 0 and MCLK entry 3, and the values
+/// there are stock's: max 2657000 / 715000 kHz (Max Clocks 1328 / 715 MHz), vpstate 0 2379 /
+/// 715 MHz (Applications Clocks 1189 / 715), boost vpstates 2657 [O]. GV100 and GP102 keep
+/// the shared tables byte for byte.
+#[test]
+fn gp100_answers_the_clock_tables_nvidia_smi_reads() {
+    let read = |sub: &mut Gp100Subdevice, cmd: u32, len: usize, default: bool| {
+        let mut p = std::vec![0u8; len];
+        if default {
+            p[0x24] = 1;
+        }
+        assert_eq!(sub.control(cmd, &mut p), 0, "{cmd:#x}");
+        p
+    };
+    let half = |p: &[u8], at: usize| u16::from_le_bytes([p[at], p[at + 1]]);
+
+    let mut p100 = Gp100Subdevice::new();
+    let domains = read(&mut p100, CMD_CLK_DOMAINS_GET_INFO, 10800, false);
+    let order: Vec<u32> = (0..10).map(|i| word(&domains, 0x34 + 0x150 * i)).collect();
+    let gpc2 = order.iter().position(|&d| d == 0x1000).unwrap();
+    let mclk = order.iter().position(|&d| d == 0x10).unwrap();
+    let sys2 = order.iter().position(|&d| d == 0x8000).unwrap();
+    assert_eq!((gpc2, mclk, sys2), (0, 3, 4));
+    assert_eq!(word(&domains, 0x0c), 0x39_f050);
+
+    let info = read(&mut p100, CMD_PERF_PSTATES_GET_INFO, 14988, false);
+    let status = read(&mut p100, CMD_PERF_PSTATES_GET_STATUS, 19724, false);
+    for (index, max_khz) in [(gpc2, 2_657_000), (mclk, 715_000), (sys2, 2_657_000)] {
+        assert_eq!(word(&info, 0x59c + 0x1c * index + 12), max_khz);
+        assert_eq!(word(&status, 0x74c + 0x1c * index + 12), max_khz);
+    }
+    assert_eq!(word(&status, 0x74c + 0x1c * 4 + 16), 2_379_000);
+    assert_eq!(word(&status, 0x74c + 0x1c * 3 + 16), 0);
+
+    let vp_info = read(&mut p100, CMD_PERF_VPSTATES_GET_INFO, 67396, false);
+    assert_eq!(word(&vp_info, 0x3c), 0x0302_0001);
+    for (vpstate, mhz) in [(0, 2379), (2, 2657), (3, 2657)] {
+        assert_eq!(half(&vp_info, 0x4c + 0x108 * vpstate + 6), mhz);
+    }
+    for default in [false, true] {
+        let control = read(&mut p100, CMD_PERF_VPSTATES_GET_CONTROL, 34720, default);
+        assert_eq!(word(&control, 0), if default { 0xff } else { 0x3 });
+        assert_eq!(word(&control, 0x24), u32::from(default));
+        assert_eq!(half(&control, 0x28 + 6 + 4 * gpc2), 2379);
+        assert_eq!(half(&control, 0x28 + 6 + 4 * mclk), 715);
+    }
+
+    use crate::rmapi::nvml_ctrl as shared_tables;
+    #[rustfmt::skip]
+    let shared: [(u32, usize, fn(&mut [u8]) -> nv_rs_abi::NvStatus); 5] = [
+        (CMD_CLK_DOMAINS_GET_INFO, 10800, shared_tables::clk_domains_info),
+        (CMD_PERF_PSTATES_GET_INFO, 14988, shared_tables::perf_pstates_info),
+        (CMD_PERF_PSTATES_GET_STATUS, 19724, shared_tables::perf_pstates_status),
+        (CMD_PERF_VPSTATES_GET_INFO, 67396, shared_tables::perf_vpstates_info),
+        (CMD_PERF_VPSTATES_GET_CONTROL, 34720, shared_tables::perf_vpstates_control),
+    ];
+    for (boot0, pci) in [(0x1400_00a1, 0x1db5_10de), (0x1320_00a1, 0x1b06_10de)] {
+        let mut other = Gp100Subdevice::with_chip(boot0, pci);
+        for &(cmd, len, expected) in &shared {
+            let mut want = std::vec![0u8; len];
+            assert_eq!(expected(&mut want), status::OK);
+            assert!(
+                read(&mut other, cmd, len, false) == want,
+                "{boot0:#x} {cmd:#x}"
+            );
+        }
+    }
+}
+
+/// GP100: stock 580.178.04 shows "GPU Max Operating Temp", "Memory Max Operating Temp" and
+/// "Memory Current Temp" N/A on a Tesla P100 [O]. The thermal policy controls (0x2080852a,
+/// 0x2080852c) are not supported and the channel info (0x2080853a) lists GPU_AVG and GPU_MAX
+/// only. GV100 keeps its tables and its memory channel.
+#[test]
+fn gp100_thermal_has_no_policy_and_no_memory_channel_gv100_unchanged() {
+    let mut p100 = Gp100Subdevice::new();
+    let mut v100 = Gp100Subdevice::with_chip(0x1400_00a1, 0x1db5_10de);
+    for (cmd, size) in [(0x2080_852a, 1784), (0x2080_852c, 1440)] {
+        let mut params = std::vec![0u8; size];
+        assert_eq!(p100.control(cmd, &mut params), status::NOT_SUPPORTED.0);
+        let mut params = std::vec![0u8; size];
+        assert_eq!(v100.control(cmd, &mut params), status::OK.0, "{cmd:#x}");
+    }
+    let mut params = std::vec![0u8; 1456];
+    assert_eq!(p100.control(0x2080_853a, &mut params), status::OK.0);
+    assert_eq!(word(&params, 0x004), 0x3, "GPU_AVG and GPU_MAX only");
+    assert_eq!(params[0x027], 0xff, "no memory primary channel");
+    assert_eq!((word(&params, 0x030), word(&params, 0x05c)), (0x1, 0x101));
+    assert!(params[0x500..0x528].iter().all(|&b| b == 0));
+    let mut params = std::vec![0u8; 1456];
+    assert_eq!(v100.control(0x2080_853a, &mut params), status::OK.0);
+    assert_eq!(word(&params, 0x004), 0x1000_0003);
+    assert_eq!(params[0x027], 0x1c);
 }

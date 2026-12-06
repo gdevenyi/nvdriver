@@ -58,9 +58,14 @@ typedef struct { int locked; } spinlock_t;
     static void mock_set_##name(unsigned int v) { name = v; }
 #define MODULE_PARM_DESC(name, desc)
 
-struct device { void *driver_data; };
+struct pci_dev;
+
+struct device { void *driver_data; int is_pci; struct pci_dev *pci; };
 #define dev_get_drvdata(d) ((d)->driver_data)
 #define dev_set_drvdata(d, p) ((d)->driver_data = (p))
+#define dev_is_pci(d) ((d)->is_pci)
+static inline struct pci_dev *to_pci_dev(struct device *d) { return d->pci; }
+#define PCI_VENDOR_ID_NVIDIA 0x10de
 
 struct attribute { const char *name; unsigned short mode; };
 struct attribute_group { const char *name; struct attribute **attrs; };
@@ -84,6 +89,7 @@ enum hwmon_sensor_types {
 #define hwmon_temp_input 1
 #define hwmon_temp_max 2
 #define hwmon_temp_crit 3
+#define hwmon_temp_label 4
 #define hwmon_power_average 1
 #define hwmon_power_cap 2
 #define hwmon_in_input 1
@@ -91,6 +97,9 @@ enum hwmon_sensor_types {
 #define HWMON_T_INPUT BIT(0)
 #define HWMON_T_MAX BIT(1)
 #define HWMON_T_CRIT BIT(2)
+/* Mirrors the kernel derivation: the label config bit is the label
+ * attribute's bit position. */
+#define HWMON_T_LABEL BIT(hwmon_temp_label)
 #define HWMON_P_AVERAGE BIT(0)
 #define HWMON_P_CAP BIT(1)
 #define HWMON_I_INPUT BIT(0)
@@ -100,6 +109,8 @@ struct hwmon_channel_info { enum hwmon_sensor_types type; const u32 *config; };
 struct hwmon_ops {
     umode_t (*is_visible)(const void *drvdata, enum hwmon_sensor_types type, u32 attr, int channel);
     int (*read)(struct device *dev, enum hwmon_sensor_types type, u32 attr, int channel, long *val);
+    int (*read_string)(struct device *dev, enum hwmon_sensor_types type, u32 attr, int channel,
+                       const char **str);
 };
 struct hwmon_chip_info { const struct hwmon_ops *ops; const struct hwmon_channel_info *const *info; };
 
@@ -113,7 +124,13 @@ void hwmon_device_unregister(struct device *hwmon);
 #define PTR_ERR(p) ((int)(long)(p))
 
 struct pci_bus { unsigned char number; };
-struct pci_dev { struct pci_bus *bus; unsigned int devfn; struct device dev; };
+struct pci_dev {
+    struct pci_bus *bus;
+    unsigned int devfn;
+    unsigned short vendor;
+    unsigned short device;
+    struct device dev;
+};
 static inline int pci_domain_nr(struct pci_bus *bus) { (void)bus; return 0; }
 #define PCI_SLOT(devfn) (((devfn) >> 3) & 0x1f)
 

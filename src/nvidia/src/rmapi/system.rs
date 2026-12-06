@@ -14,6 +14,7 @@ pub const EINVAL: i32 = -22;
 pub const EBUSY: i32 = -16;
 pub const ENOSPC: i32 = -28;
 pub const ENOENT: i32 = -2;
+pub const ENOMEM: i32 = -12;
 
 const NO_SLOT: u8 = u8::MAX;
 
@@ -25,6 +26,8 @@ pub const ESC_NUMA_INFO: u32 = 0xd7;
 pub const ESC_WAIT_OPEN_COMPLETE: u32 = 0xda;
 /// `NV0000_CTRL_SLI_STATUS_GPU_NOT_SUPPORTED` (`ctrl0000gpu.h`).
 pub const SLI_STATUS_GPU_NOT_SUPPORTED: u32 = 0x40;
+/// `NV0000_CTRL_SLI_STATUS_INVALID_GPU_COUNT` (`ctrl0000gpu.h`).
+pub const SLI_STATUS_INVALID_GPU_COUNT: u32 = 0x1;
 
 /// One GPU bound to this driver. `card` is what `NV_ESC_CARD_INFO` reports for it and
 /// carries the GPU id of the probed table; `attached` is present while its device node is
@@ -151,10 +154,22 @@ impl GpuTable {
     ///
     /// GP100 (Tesla P100, `0x130:0`): `sliStatus` is `NV0000_CTRL_SLI_STATUS_GPU_NOT_SUPPORTED`
     /// (0x40), as stock 580.178.04 answers 0x202 and 0x205 on a Tesla P100 from the first
-    /// call on [O]. Other chips keep 0 (`NV0000_CTRL_SLI_STATUS_OK`).
+    /// call on [O]. Other pre-GSP chips keep 0 (`NV0000_CTRL_SLI_STATUS_OK`).
+    ///
+    /// A GPU run by GSP-RM (Turing and later) also gets what the attach of the 615 / 580 RM records for it:
+    /// `sliStatus` from `RmRunSLISupportCheck` (sli.c) — a GSP client is GPU_NOT_SUPPORTED (0x40), and with no
+    /// other GPU attached INVALID_GPU_COUNT (0x1) is added and cached (0x41) — and the BOOT_MASTER bit from
+    /// `PDB_PROP_GPU_PRIMARY_DEVICE` (osinit.c: boot VGA or firmware console; [`GpuFacts::primary_device`]).
+    /// With more than one GPU attached the SLI search runs on; its result is not derived here and 0x40 stays.
     pub fn open(&mut self, minor: u32) -> Result<(), i32> {
         let free_instance = self.lowest_free(|attached| attached.gpu_instance);
         let free_device = self.lowest_free(|attached| attached.device_instance);
+        let others = self
+            .gpus
+            .iter()
+            .flatten()
+            .filter(|gpu| gpu.attached.is_some() && gpu.card.minor_number != minor)
+            .count();
         let gpu = self.by_minor(minor).ok_or(ENOENT)?;
         let next_opens = gpu.opens.checked_add(1).ok_or(EBUSY)?;
         if gpu.attached.is_none() {
@@ -162,10 +177,22 @@ impl GpuTable {
                 .facts
                 .as_ref()
                 .is_some_and(|facts| matches!(facts.arch(), [0x130, 0, _]));
-            let sli_status = if gp100 {
+            let gsp = gpu.facts.as_ref().is_some_and(|f| f.is_gsp_rm());
+            let sli_status = if gsp {
+                SLI_STATUS_GPU_NOT_SUPPORTED
+                    | if others == 0 {
+                        SLI_STATUS_INVALID_GPU_COUNT
+                    } else {
+                        0
+                    }
+            } else if gp100 {
                 SLI_STATUS_GPU_NOT_SUPPORTED
             } else {
                 0
+            };
+            let flags = IdFlags {
+                primary: gsp && gpu.facts.as_ref().is_some_and(|f| f.primary_device),
+                ..IdFlags::default()
             };
             gpu.attached = Some(AttachedGpu {
                 gpu_id: gpu.card.gpu_id,
@@ -175,11 +202,23 @@ impl GpuTable {
                 board_id: gpu.card.gpu_id,
                 numa_id: INVALID_ID,
                 sli_status,
-                flags: IdFlags::default(),
+                flags,
             });
         }
         gpu.opens = next_opens;
         Ok(())
+    }
+    /// `gpuIsInUse` (gpu_rmapi.c) for the IN_USE bit of the GPU id info of `gpu_id`: whether a user client holds
+    /// a device of the GPU or an external kernel client holds it (a file it is attached to), which only the
+    /// caller knows; set before the id info of that GPU is read. No effect on a GPU that is not attached.
+    pub fn set_in_use(&mut self, gpu_id: u32, in_use: bool) {
+        for gpu in self.gpus.iter_mut().flatten() {
+            if let Some(attached) = gpu.attached.as_mut() {
+                if attached.gpu_id == gpu_id {
+                    attached.flags.in_use = in_use;
+                }
+            }
+        }
     }
     /// A file of the device node was released. Returns the GPU id when it was the last
     /// one: the GPU is detached and the caller frees the devices bound to it.

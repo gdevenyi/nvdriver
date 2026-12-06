@@ -43,8 +43,11 @@ struct nv_rs_gpu_owner {
     bool open_registered;
     bool registered,owns_pci;
     bool detached_cleanup_pending;
+    bool rm_quiesce_mark_pending;
+    bool rm_quiesce_disconnected;
     bool detached_cleanup_has_uuid;
     u32 detached_cleanup_gpu_id;
+    unsigned int detached_unload_retries;
     u8 detached_cleanup_uuid[16];
     struct mutex runtime_lock;
     struct completion runtime_ready;
@@ -1068,10 +1071,20 @@ unsigned long nv_rs_gpu_registry_lock(void)
 { unsigned long flags;spin_lock_irqsave(&registry_lock,flags);return flags; }
 void nv_rs_gpu_registry_unlock(unsigned long flags)
 { spin_unlock_irqrestore(&registry_lock,flags); }
+#define NV_RS_UNLOAD_DETACHED_MAX_RETRIES 50u
 static struct workqueue_struct *cleanup_queue;
 static atomic_t pending_owners = ATOMIC_INIT(0);
 static atomic_t cleanup_retries = ATOMIC_INIT(0);
+static atomic_t nv_rs_unloading = ATOMIC_INIT(0);
 static DECLARE_WAIT_QUEUE_HEAD(owner_wait);
+void nv_rs_gpu_owner_set_unloading(bool unloading)
+{
+    atomic_set(&nv_rs_unloading, unloading ? 1 : 0);
+}
+bool nv_rs_gpu_owner_is_unloading(void)
+{
+    return atomic_read(&nv_rs_unloading) != 0;
+}
 bool nv_rs_gpu_module_get(void) { return try_module_get(THIS_MODULE); }
 void nv_rs_gpu_module_put(void) { module_put(THIS_MODULE); }
 unsigned int nv_rs_gpu_owner_pending(void) { return atomic_read(&pending_owners); }
@@ -1135,22 +1148,71 @@ static void schedule_retry(void *opaque)
     pr_warn_ratelimited("nvidia_rs: retaining removed GPU for cleanup retry\n");
     queue_delayed_work(cleanup_queue, &owner->retry, msecs_to_jiffies(100));
 }
+#ifndef NV_RS_PCI_TEST_EDU
+static bool nv_rs_gpu_owner_should_abort_unload_retry(struct nv_rs_gpu_owner *owner)
+{
+    if (!nv_rs_gpu_owner_is_unloading())
+        return false;
+    return ++owner->detached_unload_retries >= NV_RS_UNLOAD_DETACHED_MAX_RETRIES;
+}
+
+static void nv_rs_gpu_owner_abandon_unload_detached(struct nv_rs_gpu_owner *owner,
+                                                    const char *stage)
+{
+    bool keep_pci_dma_safe = owner->detached_cleanup_pending;
+
+    pr_err("nvidia_rs: %s did not converge after %u retries during module unload; "
+           "preserving DMA-safe retained state and releasing driver owner so unload completes\n",
+           stage, owner->detached_unload_retries);
+    /* When Stage 1 (detached PCI/flush/engine teardown) did not converge, hold an
+     * intentional extra PCI ref so destroy_owner() does NOT iounmap BAR0 or release
+     * the PCI region while hardware teardown/DMA remains unconfirmed. Never close
+     * the flush page, mark RM quiesced, or release retained UVM backing here. */
+    if (keep_pci_dma_safe && owner->pci)
+        (void)nv_rs_pci_get(owner->pci);
+    owner->detached_cleanup_pending = false;
+    owner->rm_quiesce_mark_pending = false;
+    nv_rs_gpu_release_driver(owner->gpu);
+}
+#endif
 static void retry_worker(struct work_struct *work)
 {
     struct nv_rs_gpu_owner *owner = container_of(to_delayed_work(work), struct nv_rs_gpu_owner, retry);
 #ifndef NV_RS_PCI_TEST_EDU
-    if (owner->detached_cleanup_pending) {
-        int reclaim_rc = nv_rs_gpu_retry_reclaim_pascal_flush(owner->pci);
-        if (reclaim_rc <= 0) {
-            schedule_retry(owner);
-            return;
+    if (owner->detached_cleanup_pending || owner->rm_quiesce_mark_pending) {
+        if (owner->detached_cleanup_pending) {
+            int reclaim_rc = nv_rs_gpu_retry_reclaim_pascal_flush(owner->pci);
+            if (reclaim_rc <= 0) {
+                if (nv_rs_gpu_owner_should_abort_unload_retry(owner)) {
+                    nv_rs_gpu_owner_abandon_unload_detached(
+                        owner, "detached PCI/flush teardown");
+                    return;
+                }
+                schedule_retry(owner);
+                return;
+            }
+            owner->detached_cleanup_pending = false;
+            owner->detached_unload_retries = 0;
+            owner->rm_quiesce_disconnected = (reclaim_rc == 2);
+            owner->rm_quiesce_mark_pending =
+                (owner->detached_cleanup_gpu_id != U32_MAX);
         }
-        owner->detached_cleanup_pending = false;
-        if (owner->detached_cleanup_gpu_id != U32_MAX &&
-            nv_rs_rmapi_mark_gpu_quiesced(owner->detached_cleanup_gpu_id, reclaim_rc == 2,
-                                          (unsigned long)owner->pci) &&
-            owner->detached_cleanup_has_uuid)
-            nv_rs_uvm_release_retained_backing_uuid(owner->detached_cleanup_uuid);
+        if (owner->rm_quiesce_mark_pending) {
+            if (!nv_rs_rmapi_mark_gpu_quiesced(owner->detached_cleanup_gpu_id,
+                                               owner->rm_quiesce_disconnected,
+                                               (unsigned long)owner->pci)) {
+                if (nv_rs_gpu_owner_should_abort_unload_retry(owner)) {
+                    nv_rs_gpu_owner_abandon_unload_detached(
+                        owner, "RM quiescence recording");
+                    return;
+                }
+                schedule_retry(owner);
+                return;
+            }
+            owner->rm_quiesce_mark_pending = false;
+            if (owner->detached_cleanup_has_uuid)
+                nv_rs_uvm_release_retained_backing_uuid(owner->detached_cleanup_uuid);
+        }
         /* Hand off the retained driver base reference; may destroy owner. */
         nv_rs_gpu_release_driver(owner->gpu);
         nv_rs_uvm_release_anonymous_retained_if_all_quiesced();
@@ -1385,13 +1447,37 @@ int nv_rs_gpu_owner_remove_quiesce(struct nv_rs_gpu_owner *owner, bool check_pci
         if (owner->detached_cleanup_pending) {
             /* Keep this owner alive on cleanup_queue until any detached Pascal/GM107
              * flush page or incomplete engine teardown is safely quiesced or
-             * permanently disconnected. */
+             * permanently disconnected, followed by Stage-2 RM quiescence recording. */
             owner->detached_cleanup_has_uuid = have_uuid;
             owner->detached_cleanup_gpu_id = resolved_id;
+            owner->detached_unload_retries = 0;
             if (have_uuid)
                 memcpy(owner->detached_cleanup_uuid, local_uuid, sizeof(owner->detached_cleanup_uuid));
             schedule_retry(owner);
             return 0;
+        }
+        if (check_pci_dma && pci_quiesce > 0 && resolved_id != U32_MAX) {
+            if (nv_rs_rmapi_mark_gpu_quiesced(resolved_id, pci_quiesce == 2,
+                                              (unsigned long)owner->pci)) {
+                if (have_uuid)
+                    nv_rs_uvm_release_retained_backing_uuid(local_uuid);
+            } else {
+                /* Transient OOM recording RM quiescence after PCI DMA already drained:
+                 * defer Stage 2 onto cleanup_queue so pci_token stays pinned and
+                 * quiescence is retried without repeating PCI teardown. */
+                owner->rm_quiesce_mark_pending = true;
+                owner->rm_quiesce_disconnected = (pci_quiesce == 2);
+                owner->detached_cleanup_has_uuid = have_uuid;
+                owner->detached_cleanup_gpu_id = resolved_id;
+                owner->detached_unload_retries = 0;
+                if (have_uuid)
+                    memcpy(owner->detached_cleanup_uuid, local_uuid,
+                           sizeof(owner->detached_cleanup_uuid));
+                if (owner->pci)
+                    nv_rs_pci_retain_quiesce_mark(owner->pci);
+                schedule_retry(owner);
+                return 0;
+            }
         }
     }
 #endif

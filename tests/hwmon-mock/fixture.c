@@ -295,6 +295,46 @@ static void test_limits_only_mirror_does_not_suppress_invalidation(void)
     nv_rs_hwmon_unregister_dev(&mock_dev);
 }
 
+static void test_temp1_label_selection(void)
+{
+    struct pci_dev mock_pci;
+    const char *label = NULL;
+    int rc;
+
+    memset(&mock_pci, 0, sizeof(mock_pci));
+    CHECK(strcmp(nv_rs_hwmon_label_for(PCI_VENDOR_ID_NVIDIA, 0x15f8),
+                 "PH400 live TSENSE") == 0,
+          "PH400 (Tesla P100 PCIe 16GB) gets its live-TSENSE label");
+    CHECK(strcmp(nv_rs_hwmon_label_for(PCI_VENDOR_ID_NVIDIA, 0x25b2),
+                 "nvdriver live TSENSE") == 0,
+          "other NVIDIA boards get the generic label");
+    CHECK(strcmp(nv_rs_hwmon_label_for(0x1234, 0x15f8),
+                 "nvdriver live TSENSE") == 0,
+          "a non-NVIDIA vendor never gets the PH400 label");
+    CHECK(nv_rs_hwmon_label(&mock_dev) != NULL &&
+          strcmp(nv_rs_hwmon_label(&mock_dev), "nvdriver live TSENSE") == 0,
+          "a non-PCI device gets the generic label");
+    mock_pci.vendor = PCI_VENDOR_ID_NVIDIA;
+    mock_pci.device = 0x15f8;
+    mock_pci.dev.is_pci = 1;
+    mock_pci.dev.pci = &mock_pci;
+    CHECK(strcmp(nv_rs_hwmon_label(&mock_pci.dev), "PH400 live TSENSE") == 0,
+          "a PCI PH400 device resolves the PH400 label");
+    mock_pci.device = 0x25b2;
+    CHECK(strcmp(nv_rs_hwmon_label(&mock_pci.dev), "nvdriver live TSENSE") == 0,
+          "a PCI non-PH400 device resolves the generic label");
+    reset_slot();
+    CHECK(nv_rs_hwmon_register_dev(&mock_dev, 30) == 0, "register");
+    rc = nv_rs_hwmon_read_string(&mock_dev, hwmon_temp, hwmon_temp_label, 0, &label);
+    CHECK(rc == 0 && label && strcmp(label, "nvdriver live TSENSE") == 0,
+          "read_string serves the registered slot label");
+    rc = nv_rs_hwmon_read_string(&mock_dev, hwmon_temp, hwmon_temp_input, 0, &label);
+    CHECK(rc == -EOPNOTSUPP, "read_string refuses non-label attributes");
+    rc = nv_rs_hwmon_read_string(&mock_dev, hwmon_power, hwmon_power_cap, 0, &label);
+    CHECK(rc == -EOPNOTSUPP, "read_string refuses non-temperature types");
+    nv_rs_hwmon_unregister_dev(&mock_dev);
+}
+
 static void test_temperature_age_is_independent_of_other_telemetry(void)
 {
     struct nv_rs_hwmon_sample m;
@@ -664,6 +704,7 @@ int main(void)
     test_stale_and_dormant_channels_never_serve_beyond_the_bound();
     test_unregister_drain_skips_poll_and_keeps_gpu_id();
     test_removal_during_failing_poll_returns_enodata();
+    test_temp1_label_selection();
 #else
     test_disabled_hwmon_stubs();
 #endif
