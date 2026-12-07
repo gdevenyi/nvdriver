@@ -2927,8 +2927,11 @@ pub(crate) unsafe fn deactivate_runtime(pci: *mut core::ffi::c_void) -> bool {
                     &mut os,
                     |pin_inc| engines.incarnation_matches_or_adopted(gpu_id, pin_inc, incarnation),
                 );
-                node.classes
-                    .release_pending_dma_for_gpu(gpu_id, &mut os);
+                node.classes.release_pending_dma_for_gpu_matching(
+                    gpu_id,
+                    &mut os,
+                    |rec_inc| engines.incarnation_matches_or_adopted(gpu_id, rec_inc, incarnation),
+                );
             }
             if let Some(facts) = node.gpus.facts_mut(gpu_id) {
                 facts.video = None;
@@ -2986,6 +2989,9 @@ pub(crate) unsafe fn flush_gpu_tlb_for_incarnation(
         }
         if let Some(ok) = crate::gsp_route::ga10x_flush(gpu_id) {
             return ok;
+        }
+        if crate::gsp_bringup::has_active_session(gpu_id) {
+            return false;
         }
         (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).flush_gpu_tlb(gpu_id, pdb_phys)
     }
@@ -3619,6 +3625,15 @@ pub unsafe extern "C" fn nv_rs_rmapi_bind_gpu_incarnation(
             allow_adopt,
             adopted_old_incarnation,
         );
+        if rc == 0 {
+            let node_ptr = RMAPI_NODE_PTR;
+            if !node_ptr.is_null() {
+                (&mut *node_ptr)
+                    .classes
+                    .memory
+                    .set_gpu_incarnation(gpu_id, incarnation);
+            }
+        }
         nv_rs_rmapi_node_unlock();
         rc
     }
@@ -3672,8 +3687,11 @@ pub unsafe extern "C" fn nv_rs_rmapi_mark_gpu_quiesced(
                     &mut os,
                     |pin_inc| engines.incarnation_matches_or_adopted(gpu_id, pin_inc, incarnation),
                 );
-                node.classes
-                    .release_pending_dma_for_gpu(gpu_id, &mut os);
+                node.classes.release_pending_dma_for_gpu_matching(
+                    gpu_id,
+                    &mut os,
+                    |rec_inc| engines.incarnation_matches_or_adopted(gpu_id, rec_inc, incarnation),
+                );
             }
         }
         if rc > 0 && crate::uvm_node::has_kept_trees() {
@@ -3777,15 +3795,29 @@ pub unsafe extern "C" fn nv_rs_rmapi_freeze_quarantined_dma(gpu_id: u32, incarna
         nv_rs_rm_api_lock();
         let froze_uvm = crate::uvm_interface_ffi::freeze_quarantined_for_gpu(gpu_id, incarnation);
         nv_rs_rmapi_node_lock();
-        let retired_eng =
-            (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).retire_non_adoptable_engines(gpu_id, incarnation);
+        // Run incarnation-scoped RM freeze BEFORE `retire_non_adoptable_engines` trims
+        // `adopted_incarnations`, so mappings/reservations/pins owned by `incarnation` or its
+        // explicitly adopted predecessors are frozen while any already-admitted replacement
+        // incarnation sharing `gpu_id` remains untouched.
         let node_ptr = RMAPI_NODE_PTR;
         let froze_rm = !node_ptr.is_null() && {
             let node = &mut *node_ptr;
-            let f_mem = node.classes.memory.freeze_quarantined_dma_for_gpu(gpu_id);
-            let f_pending = node.classes.freeze_pending_dma_for_gpu(gpu_id);
+            let engines = &*ptr::addr_of!(LIVE_ENGINES);
+            let f_mem = node.classes.memory.freeze_quarantined_dma_for_gpu_matching(
+                gpu_id,
+                |rec_inc| engines.incarnation_matches_or_adopted(gpu_id, rec_inc, incarnation),
+            );
+            let f_pending = node.classes.freeze_pending_dma_for_gpu_matching(
+                gpu_id,
+                |rec_inc| engines.incarnation_matches_or_adopted(gpu_id, rec_inc, incarnation),
+            );
+            node.classes
+                .memory
+                .clear_gpu_incarnation_if(gpu_id, incarnation);
             f_mem || f_pending
         };
+        let retired_eng =
+            (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).retire_non_adoptable_engines(gpu_id, incarnation);
         nv_rs_rmapi_node_unlock();
         nv_rs_rm_api_unlock();
         froze_rm || froze_uvm || retired_eng
@@ -3835,8 +3867,18 @@ pub(crate) unsafe fn is_replayable_fault_buffer_enabled() -> bool {
     unsafe { (&*ptr::addr_of!(LIVE_ENGINES)).any_fault_buffer_enabled() }
 }
 
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn is_replayable_fault_buffer_enabled_for_gpu(gpu_id: u32) -> bool {
+    unsafe { (&*ptr::addr_of!(LIVE_ENGINES)).is_fault_buffer_enabled_for_gpu(gpu_id) }
+}
+
 #[cfg(nv_rs_edu_guest)]
 pub(crate) unsafe fn is_replayable_fault_buffer_enabled() -> bool {
+    false
+}
+
+#[cfg(nv_rs_edu_guest)]
+pub(crate) unsafe fn is_replayable_fault_buffer_enabled_for_gpu(_gpu_id: u32) -> bool {
     false
 }
 
@@ -4275,6 +4317,16 @@ pub unsafe extern "C" fn nv_rs_rmapi_gpu_add(node: *mut Node, gpu: *const RmapiG
             opens: 0,
         }) {
             Ok(_) => {
+                #[cfg(not(nv_rs_edu_guest))]
+                {
+                    let cur_inc =
+                        (&*ptr::addr_of!(LIVE_ENGINES)).current_incarnation_pub(card.gpu_id);
+                    if cur_inc != 0 {
+                        node.classes
+                            .memory
+                            .set_gpu_incarnation(card.gpu_id, cur_inc);
+                    }
+                }
                 // #489: `driver_version=auto` follows `gsp_abi` (620 by default), but a
                 // pre-GSP GPU only ever has R580 userspace (R590+ dropped it), whose cuInit
                 // reads the build version (0x101) before any 0xd2 negotiation and fails

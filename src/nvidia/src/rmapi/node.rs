@@ -2214,10 +2214,16 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             }
         }
         if retired_ok {
-            if let Some((old, removed_full)) = self
-                .classes
-                .consume_dma_map(rec.client, rec.dma, rec.memory, rec.va, full_span)
-            {
+            if let Some((old, removed_full)) = self.classes.consume_dma_map_for_root(
+                rec.client,
+                rec.dma,
+                rec.memory,
+                rec.va,
+                full_span,
+                rec.gpu,
+                rec.space_pdb,
+                rec.space_id,
+            ) {
                 self.rollback_dma_va_table_after_pending(
                     dma_va_index,
                     dma_va_prev.as_ref(),
@@ -2250,9 +2256,15 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             }
             return;
         }
-        let existing_live = self
-            .classes
-            .find_dma_map(rec.client, rec.dma, rec.memory, rec.va);
+        let existing_live = self.classes.find_dma_map_exact_space(
+            rec.client,
+            rec.dma,
+            rec.memory,
+            rec.va,
+            rec.gpu,
+            rec.space_pdb,
+            rec.space_id,
+        );
         let pending_rec = crate::rmapi::gpu::DmaMapRecord {
             client: if rec.dma_sparse { rec.client } else { 0 },
             dma: if rec.dma_sparse { rec.dma } else { 0 },
@@ -2438,9 +2450,16 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         self.classes
             .cancel_dma_map(plan.client, plan.dma, plan.va_aligned);
         if undo == status::OK {
-            let _ = self
-                .classes
-                .consume_dma_map(old.client, old.dma, old.memory, old.va, old.size);
+            let _ = self.classes.consume_dma_map_for_root(
+                old.client,
+                old.dma,
+                old.memory,
+                old.va,
+                old.size,
+                old.gpu,
+                old.space_pdb,
+                old.space_id,
+            );
             self.rollback_dma_va_table_after_pending(
                 plan.dma_va_index,
                 plan.dma_va_prev.as_ref(),
@@ -2599,9 +2618,16 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                     self.classes
                         .cancel_dma_map(plan.client, plan.dma, plan.va_aligned);
                     if undo == status::OK {
-                        let _ = self
-                            .classes
-                            .consume_dma_map(old.client, old.dma, old.memory, old.va, old.size);
+                        let _ = self.classes.consume_dma_map_for_root(
+                            old.client,
+                            old.dma,
+                            old.memory,
+                            old.va,
+                            old.size,
+                            old.gpu,
+                            old.space_pdb,
+                            old.space_id,
+                        );
                         self.rollback_dma_va_table_after_pending(
                             plan.dma_va_index,
                             plan.dma_va_prev.as_ref(),
@@ -2634,6 +2660,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                         memory: 0,
                         resolved_mem: 0,
                         gpu: plan.gpu,
+                        gpu_incarnation: 0,
                         space_pdb: plan.space_pdb,
                         space_id: plan.space_id,
                         va: plan.va_aligned,
@@ -2720,6 +2747,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                                 memory: 0,
                                 resolved_mem: 0,
                                 gpu: plan.gpu,
+                                gpu_incarnation: 0,
                                 space_pdb: plan.space_pdb,
                                 space_id: plan.space_id,
                                 va: plan.va_aligned,
@@ -2756,6 +2784,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                                 memory: 0,
                                 resolved_mem: 0,
                                 gpu: plan.gpu,
+                                gpu_incarnation: 0,
                                 space_pdb: plan.space_pdb,
                                 space_id: plan.space_id,
                                 va: unconfirmed_va,
@@ -2808,6 +2837,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                     memory: plan.handle,
                     resolved_mem: plan.mem_h,
                     gpu: plan.gpu,
+                    gpu_incarnation: self.classes.memory.current_gpu_incarnation(plan.gpu),
                     space_pdb: plan.space_pdb,
                     space_id: plan.space_id,
                     va: plan.va_aligned,
@@ -2882,11 +2912,14 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                             rollback_va_table(self);
                             return rec_st;
                         } else {
-                            let existing_live = self.classes.find_dma_map(
+                            let existing_live = self.classes.find_dma_map_exact_space(
                                 plan.client,
                                 plan.dma,
                                 plan.handle,
                                 plan.va_aligned,
+                                plan.gpu,
+                                plan.space_pdb,
+                                plan.space_id,
                             );
                             self.classes
                                 .cancel_dma_map(plan.client, plan.dma, plan.va_aligned);
@@ -2898,6 +2931,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                                     memory: 0,
                                     resolved_mem: 0,
                                     gpu: plan.gpu,
+                                    gpu_incarnation: 0,
                                     space_pdb: plan.space_pdb,
                                     space_id: plan.space_id,
                                     va: plan.va_aligned,
@@ -2954,11 +2988,14 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 let failed_unconfirmed = engine.take_last_map_unconfirmed(plan.gpu);
                 let failed_touched = engine.take_last_map_touched_ptes(plan.gpu);
                 if failed_unconfirmed {
-                    let existing_live = self.classes.find_dma_map(
+                    let existing_live = self.classes.find_dma_map_exact_space(
                         plan.client,
                         plan.dma,
                         plan.handle,
                         plan.va_aligned,
+                        plan.gpu,
+                        plan.space_pdb,
+                        plan.space_id,
                     );
                     self.classes
                         .cancel_dma_map(plan.client, plan.dma, plan.va_aligned);
@@ -2970,6 +3007,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                             memory: 0,
                             resolved_mem: 0,
                             gpu: plan.gpu,
+                            gpu_incarnation: 0,
                             space_pdb: plan.space_pdb,
                             space_id: plan.space_id,
                             va: plan.va_aligned,
@@ -3103,6 +3141,11 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         if self.server.client_owner(client) != Some(caller.owner) {
             return status::INVALID_CLIENT;
         }
+        let raw_dev = word(top, 4);
+        let h_device = match self.classes.find(client, raw_dev) {
+            Some(p) if p.kind == Kind::Subdevice => p.parent,
+            _ => raw_dev,
+        };
         let dma = word(top, 8);
         let memory = word(top, 12);
         let in_va = quad(top, 0x18);
@@ -3132,17 +3175,99 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         } else {
             0
         };
-        let Some(rec) = self.classes.find_dma_map(client, dma, memory, va) else {
-            if self
-                .classes
-                .memory
-                .has_frozen_dma_va(client, va_space_handle, dma, memory, va)
-            {
-                return status::IN_USE;
+        let explicit_dma_gpu = self
+            .classes
+            .memory
+            .find(client, dma)
+            .and_then(|m| (m.gpu != 0).then_some(m.gpu))
+            .or_else(|| {
+                self.classes
+                    .ancestor_device(client, dma)
+                    .and_then(|d| (d.gpu_id != 0).then_some(d.gpu_id))
+            });
+        let dev_gpu = self
+            .classes
+            .find(client, h_device)
+            .and_then(|e| (e.gpu_id != 0).then_some(e.gpu_id));
+        if let (Some(dg), Some(hg)) = (explicit_dma_gpu, dev_gpu) {
+            if dg != hg {
+                return status::INVALID_ARGUMENT;
             }
-            return match self.classes.memory.take_dma_va(
+        }
+        let phys_gpu = if memory != 0 {
+            let (mem_h, _) = self.classes.resolve_memory_with_offset(client, memory);
+            self.classes
+                .memory
+                .find(client, mem_h)
+                .and_then(|m| (m.gpu != 0).then_some(m.gpu))
+        } else {
+            None
+        };
+        let req_gpu = explicit_dma_gpu.or(dev_gpu).or(phys_gpu);
+        let req_root_scope = if let Some(gpu) = req_gpu {
+            match self.classes.resolve_space_page_dir_checked_with_gpu(
                 client,
                 va_space_handle,
+                h_device,
+                dma,
+            ) {
+                Ok(Some((_, dir))) if dir.sysmem => return status::NOT_SUPPORTED,
+                Ok(Some((_, dir))) => {
+                    let sid = self
+                        .classes
+                        .resolve_space_id(client, va_space_handle, h_device, dma);
+                    let root = self.resolve_dma_map_hw_root(
+                        gpu,
+                        client,
+                        h_device,
+                        va_space_handle,
+                        dir.address,
+                        sid,
+                    );
+                    Some((gpu, root, sid))
+                }
+                Ok(None) => {
+                    let sid = self
+                        .classes
+                        .resolve_space_id(client, va_space_handle, h_device, dma);
+                    let root = self.resolve_dma_map_hw_root(
+                        gpu,
+                        client,
+                        h_device,
+                        va_space_handle,
+                        0,
+                        sid,
+                    );
+                    Some((gpu, root, sid))
+                }
+                Err(st) if h_device != 0 || va_space_handle != 0 => return st,
+                Err(_) => None,
+            }
+        } else {
+            None
+        };
+        let req_root_opt = req_root_scope.map(|(_, root, _)| root);
+        let found_rec = match req_root_scope {
+            Some((gpu, root, sid)) => self
+                .classes
+                .find_dma_map_for_space(client, dma, memory, va, gpu, root, sid),
+            None => self.classes.find_dma_map(client, dma, memory, va),
+        };
+        let Some(rec) = found_rec else {
+            if self.classes.memory.has_frozen_dma_va_in_root(
+                client,
+                va_space_handle,
+                req_root_opt,
+                dma,
+                memory,
+                va,
+            ) {
+                return status::IN_USE;
+            }
+            return match self.classes.memory.take_dma_va_in_root(
+                client,
+                va_space_handle,
+                req_root_opt,
                 dma,
                 memory,
                 va,
@@ -3196,18 +3321,25 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 }
             }
         }
-        let _ = self.classes.memory.take_dma_va(
+        let _ = self.classes.memory.take_dma_va_in_root(
             client,
             va_space_handle,
+            req_root_opt,
             dma,
             rec.memory,
             va,
             req_size_for_table,
         );
-        if let Some((removed_rec, removed_full)) = self
-            .classes
-            .consume_dma_map(client, dma, rec.memory, va, unmap_size)
-        {
+        if let Some((removed_rec, removed_full)) = self.classes.consume_dma_map_for_root(
+            client,
+            dma,
+            rec.memory,
+            va,
+            unmap_size,
+            rec.gpu,
+            rec.space_pdb,
+            rec.space_id,
+        ) {
             if removed_full {
                 if let Some(b) = removed_rec
                     .phys_backing

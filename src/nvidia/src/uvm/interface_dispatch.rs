@@ -3912,7 +3912,25 @@ impl<A: RmAlloc> UvmInterfaceRegistry<A> {
         runlist: u32,
         out: &mut [(u16, u16, u64, u64)],
     ) -> usize {
-        self.collect_runlist_channels_excluding(gpu_id, runlist, 0, out)
+        self.collect_runlist_channels_excluding_for_incarnation(gpu_id, 0, runlist, 0, out)
+    }
+
+    /// Collects all active hardware-bound channels on `(gpu_id, incarnation, runlist)`, excluding
+    /// frozen channels and records belonging to prior GPU attachment incarnations.
+    pub fn collect_runlist_channels_for_incarnation(
+        &self,
+        gpu_id: u32,
+        incarnation: u64,
+        runlist: u32,
+        out: &mut [(u16, u16, u64, u64)],
+    ) -> usize {
+        self.collect_runlist_channels_excluding_for_incarnation(
+            gpu_id,
+            incarnation,
+            runlist,
+            0,
+            out,
+        )
     }
 
     /// Collects all hardware-bound channels on `(gpu_id, runlist)` except `exclude_channel`
@@ -3925,10 +3943,32 @@ impl<A: RmAlloc> UvmInterfaceRegistry<A> {
         exclude_channel: u64,
         out: &mut [(u16, u16, u64, u64)],
     ) -> usize {
+        self.collect_runlist_channels_excluding_for_incarnation(
+            gpu_id,
+            0,
+            runlist,
+            exclude_channel,
+            out,
+        )
+    }
+
+    /// Collects active hardware-bound channels on `(gpu_id, incarnation, runlist)` except
+    /// `exclude_channel` (`0` excludes none), always excluding `teardown_failed` and
+    /// `permanently_frozen` channels and (when `incarnation != 0`) prior attachment incarnations.
+    pub fn collect_runlist_channels_excluding_for_incarnation(
+        &self,
+        gpu_id: u32,
+        incarnation: u64,
+        runlist: u32,
+        exclude_channel: u64,
+        out: &mut [(u16, u16, u64, u64)],
+    ) -> usize {
         let mut n = 0usize;
         for c in self.channels.iter().flatten() {
             if c.handle != exclude_channel
                 && !c.teardown_failed
+                && !c.permanently_frozen
+                && (incarnation == 0 || c.gpu_incarnation == incarnation)
                 && c.hw_inst_phys != 0
                 && c.hw_gpu_id == gpu_id
                 && c.hw_runlist == runlist
@@ -5053,21 +5093,26 @@ impl<A: RmAlloc> UvmInterfaceRegistry<A> {
     }
 
     /// `nvUvmInterfaceCslEncrypt` (`nv_uvm_interface.c:1652-1669`).
+    /// Confidential Computing AES-GCM hardware offload is not wired yet; fail closed with
+    /// `NV_ERR_NOT_SUPPORTED` instead of copying plaintext and returning `OK`.
     pub fn csl_encrypt(&mut self, csl_ctx: u64, input: &[u8], output: &mut [u8]) -> NvStatus {
         if input.len() != output.len() {
             return NvStatus::INVALID_ARGUMENT;
         }
-        let status = self.csl_log_encryption(csl_ctx, input.len() as u32);
-        if status != NvStatus::OK {
-            return status;
+        if !self
+            .csl_contexts
+            .iter()
+            .flatten()
+            .any(|c| c.handle == csl_ctx)
+        {
+            return NV_ERR_INVALID_OBJECT_HANDLE;
         }
-        for (o, &i) in output.iter_mut().zip(input.iter()) {
-            *o = core::hint::black_box(i);
-        }
-        NvStatus::OK
+        NV_ERR_NOT_SUPPORTED
     }
 
     /// `nvUvmInterfaceCslDecrypt` (`nv_uvm_interface.c:1671-1697`).
+    /// Confidential Computing AES-GCM hardware offload is not wired yet; fail closed with
+    /// `NV_ERR_NOT_SUPPORTED` instead of returning `OK` without authenticated decryption.
     pub fn csl_decrypt(&self, csl_ctx: u64, input: &[u8], output: &mut [u8]) -> NvStatus {
         if input.len() != output.len() {
             return NvStatus::INVALID_ARGUMENT;
@@ -5080,14 +5125,13 @@ impl<A: RmAlloc> UvmInterfaceRegistry<A> {
         {
             return NV_ERR_INVALID_OBJECT_HANDLE;
         }
-        for (o, &i) in output.iter_mut().zip(input.iter()) {
-            *o = core::hint::black_box(i);
-        }
-        NvStatus::OK
+        NV_ERR_NOT_SUPPORTED
     }
 
     /// `nvUvmInterfaceCslSign` (`nv_uvm_interface.c:1699-1711`).
-    pub fn csl_sign(&self, csl_ctx: u64, _input: &[u8], auth_tag: &mut [u8; 16]) -> NvStatus {
+    /// Confidential Computing signing is not wired yet; fail closed with `NV_ERR_NOT_SUPPORTED`
+    /// instead of returning an all-zero tag with `OK`.
+    pub fn csl_sign(&self, csl_ctx: u64, _input: &[u8], _auth_tag: &mut [u8; 16]) -> NvStatus {
         if !self
             .csl_contexts
             .iter()
@@ -5096,10 +5140,7 @@ impl<A: RmAlloc> UvmInterfaceRegistry<A> {
         {
             return NV_ERR_INVALID_OBJECT_HANDLE;
         }
-        for b in auth_tag.iter_mut() {
-            *b = core::hint::black_box(0);
-        }
-        NvStatus::OK
+        NV_ERR_NOT_SUPPORTED
     }
 
     /// R620 `nvUvmInterfaceAccessBitsBufAlloc`: allocates a tracked per-GPU access-bits
@@ -5651,16 +5692,19 @@ mod tests {
         let mut out_buf = [0u8; 4];
         assert_eq!(
             cc_reg.csl_encrypt(csl, &[1, 2, 3, 4], &mut out_buf),
-            NvStatus::OK
+            NV_ERR_NOT_SUPPORTED
         );
         let mut dec_buf = [0u8; 4];
         assert_eq!(
             cc_reg.csl_decrypt(csl, &out_buf, &mut dec_buf),
-            NvStatus::OK
+            NV_ERR_NOT_SUPPORTED
         );
-        assert_eq!(dec_buf, [1, 2, 3, 4]);
         let mut tag = [0xffu8; 16];
-        assert_eq!(cc_reg.csl_sign(csl, &dec_buf, &mut tag), NvStatus::OK);
+        assert_eq!(
+            cc_reg.csl_sign(csl, &[1, 2, 3, 4], &mut tag),
+            NV_ERR_NOT_SUPPORTED
+        );
+        assert_eq!(cc_reg.csl_log_encryption(csl, 4), NvStatus::OK);
         assert!(cc_reg.csl_query_message_pool(csl).unwrap() < (1u64 << 32));
         assert_eq!(cc_reg.csl_rotate_key(&[csl]), NvStatus::OK);
         assert_eq!(cc_reg.deinit_csl_context(csl), NvStatus::OK);
@@ -8297,6 +8341,65 @@ mod tests {
         assert_eq!(
             reg_f2.pma_alloc_pages(f2_d2, 0x1_0000, &mut out),
             NV_ERR_INSUFFICIENT_RESOURCES
+        );
+    }
+
+    #[test]
+    fn collect_runlist_channels_for_incarnation_excludes_prior_and_frozen_attachments() {
+        let mut reg = UvmInterfaceRegistry::new(false, false);
+        let uuid = [0x99; 16];
+        let mut desc = UvmGpuDescriptor::tesla_v100(uuid, 0x1db5, 0x103_0000);
+        desc.gpu_id = 31;
+        desc.incarnation = 1;
+        desc.live_probe = true;
+        reg.add_probed_gpu(desc).unwrap();
+
+        let (sess, _) = reg.session_create().unwrap();
+        let dev1 = reg.device_create(sess, &uuid).unwrap();
+        let (vas1, _) = reg
+            .address_space_create(dev1, 0x1000_0000, 0x1_0000_0000, false)
+            .unwrap();
+        let tsg_params = UvmGpuTsgAllocParams {
+            engine_type: 0,
+            engine_index: 0,
+        };
+        let tsg1 = reg.tsg_allocate(vas1, tsg_params).unwrap();
+        let ch_params = UvmGpuChannelAllocParams {
+            num_gp_fifo_entries: 64,
+            gp_fifo_loc: 1,
+            gp_put_loc: 1,
+        };
+        let ch1 = reg.channel_allocate(tsg1, ch_params).unwrap();
+        reg.channel_set_hw(ch1, 31, 0, 10, 0x8_0000, 0x90_0000);
+
+        // Advance to replacement incarnation 2 on the same GPU slot and allocate ch2.
+        desc.incarnation = 2;
+        reg.add_probed_gpu(desc).unwrap();
+        let dev2 = reg.device_create(sess, &uuid).unwrap();
+        let (vas2, _) = reg
+            .address_space_create(dev2, 0x2000_0000, 0x1_0000_0000, false)
+            .unwrap();
+        let tsg2 = reg.tsg_allocate(vas2, tsg_params).unwrap();
+        let ch2 = reg.channel_allocate(tsg2, ch_params).unwrap();
+        reg.channel_set_hw(ch2, 31, 0, 11, 0xa_0000, 0xb0_0000);
+
+        // Freeze incarnation 1 (leaves incarnation 2 live).
+        assert!(reg.freeze_quarantined_for_gpu(31, 1));
+
+        let mut entries = [(0u16, 0u16, 0u64, 0u64); 8];
+        let n = reg.collect_runlist_channels_for_incarnation(31, 2, 0, &mut entries);
+        assert_eq!(
+            n, 1,
+            "replacement runlist must include ONLY inc 2's live channel"
+        );
+        assert_eq!(entries[0].1, reg.channel_hw_info(ch2).unwrap().3);
+        assert_ne!(entries[0].1, reg.channel_hw_info(ch1).unwrap().3);
+
+        let n_excl =
+            reg.collect_runlist_channels_excluding_for_incarnation(31, 2, 0, ch2, &mut entries);
+        assert_eq!(
+            n_excl, 0,
+            "excluding ch2 must not leak prior-incarnation ch1"
         );
     }
 }

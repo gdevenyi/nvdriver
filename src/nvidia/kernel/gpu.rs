@@ -158,6 +158,9 @@ pub enum RuntimeSuspendDecision {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RuntimeResumeDecision {
     Noop,
+    /// A prior system resume failed/rolled back (PCI disabled, awaiting full system-resume
+    /// recovery); runtime resume must not report the GPU active as a no-op.
+    SystemResumeFailed,
     Perform { restart_runtime: bool },
 }
 
@@ -348,9 +351,10 @@ impl PmState {
     /// [`Self::finish_runtime_resume`] commits recovery.
     pub fn begin_runtime_resume(&self) -> RuntimeResumeDecision {
         let cur = self.flags.load(Ordering::Acquire);
-        if cur & (PM_FLAG_SUSPENDED | PM_FLAG_RESUME_FAILED) != 0
-            || cur & PM_FLAG_RUNTIME_SUSPENDED == 0
-        {
+        if cur & PM_FLAG_RESUME_FAILED != 0 {
+            return RuntimeResumeDecision::SystemResumeFailed;
+        }
+        if cur & PM_FLAG_SUSPENDED != 0 || cur & PM_FLAG_RUNTIME_SUSPENDED == 0 {
             return RuntimeResumeDecision::Noop;
         }
         let restart_runtime = cur & PM_FLAG_RUNTIME_ENGINES_SAVED != 0;
@@ -1660,6 +1664,12 @@ pub unsafe extern "C" fn nv_rs_gpu_pm_runtime_resume(
                     ptr::write(out_flags, 0);
                 }
                 0
+            }
+            RuntimeResumeDecision::SystemResumeFailed => {
+                if !out_flags.is_null() {
+                    ptr::write(out_flags, 0);
+                }
+                -5
             }
             RuntimeResumeDecision::Perform { restart_runtime } => {
                 if !out_flags.is_null() {

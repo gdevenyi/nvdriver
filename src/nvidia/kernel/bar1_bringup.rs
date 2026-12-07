@@ -714,11 +714,13 @@ pub(crate) fn run_runtime_hold(
     const IDENTITY_BYTES: u64 = 0x7fe0_0000; // 2 GiB - 2 MiB (4 PDE0s starting at VA 0x20_0000)
     let pci = guard.pci_token();
     let mut aperture = 0u64;
+    // Runtime hold requires a live BAR1 aperture; treat query errors or a zero aperture as
+    // failure so `Start::run` never reports a completed hold without a runtime session.
     if unsafe { nv_rs_pci_bar1_bytes(pci, &mut aperture) } != 0 || aperture == 0 {
-        return true;
+        return false;
     }
     let Some(pages) = pool(computed) else {
-        return true;
+        return false;
     };
     let mut io = Bar1Io {
         registers: guard,
@@ -732,7 +734,7 @@ pub(crate) fn run_runtime_hold(
     let Some(storage) = Storage::zeroed(core::mem::size_of::<Space>())
         .filter(|storage| storage.aligned_for::<Space>())
     else {
-        return true;
+        return false;
     };
     let space = unsafe { &mut *storage.pointer.cast::<Space>().as_ptr() };
     let inputs = space.set_inputs(bar1_setup::Inputs {
@@ -741,9 +743,13 @@ pub(crate) fn run_runtime_hold(
         mailbox: bar1_setup::mailbox_reserved(false, false, 0),
     });
     if inputs.is_err() {
-        return true;
+        return false;
     }
-    let mut deactivated = true;
+    // `hold_completed` reports whether activation succeeded AND teardown confirmed clean;
+    // `teardown_confirmed` gates dismantling BAR1/BAR2 identity mappings so an unconfirmed
+    // stop or failed-activation retirement retains the BAR1 window until quiescence confirms.
+    let mut hold_completed = false;
+    let mut teardown_confirmed = true;
     let mapped_va = if space.instance_block_zero(&mut io, plan).is_ok()
         && space.init(&mut io, plan) == Ok(NvStatus::OK)
     {
@@ -794,32 +800,39 @@ pub(crate) fn run_runtime_hold(
                         }
                     }
                 }
-                deactivated = crate::rmapi_node::deactivate_runtime(pci);
+                teardown_confirmed = crate::rmapi_node::deactivate_runtime(pci);
+                hold_completed = teardown_confirmed;
             } else {
-                deactivated = false;
+                // Activation failed (potentially after FECS scratch context bind): attempt
+                // checked retirement while the current PCI lease is still live, and keep
+                // `hold_completed = false` so startup never reports success.
+                teardown_confirmed = crate::rmapi_node::deactivate_runtime(pci);
+                hold_completed = false;
             }
         }
         mapped
     } else {
         None
     };
-    if let Some(va) = mapped_va {
-        let _ = space.unmap(&mut io, plan, va);
-    }
-    if space.root().is_some() {
-        let _ = space.destroy(&mut io, plan);
-    }
-    let _ = bar1_setup::unbind(&mut io);
-    space.unbound();
-    for slot in 0..io.placed {
-        let offset = u64::from(BAR2_BASE_RUNTIME) + u64::from(slot) * PAGE;
-        if let Ok(at) = plan.entry_offset(offset) {
-            let _ = bar1_setup::Io::bar2_write64(&mut io, at, bar2_setup::SPARSE_PTE);
+    if teardown_confirmed {
+        if let Some(va) = mapped_va {
+            let _ = space.unmap(&mut io, plan, va);
+        }
+        if space.root().is_some() {
+            let _ = space.destroy(&mut io, plan);
+        }
+        let _ = bar1_setup::unbind(&mut io);
+        space.unbound();
+        for slot in 0..io.placed {
+            let offset = u64::from(BAR2_BASE_RUNTIME) + u64::from(slot) * PAGE;
+            if let Ok(at) = plan.entry_offset(offset) {
+                let _ = bar1_setup::Io::bar2_write64(&mut io, at, bar2_setup::SPARSE_PTE);
+            }
+        }
+        if io.placed != 0 {
+            let _ = bar2_setup::flush_page_read(&mut io, plan)
+                .and_then(|()| bar2_setup::invalidate_bar(&mut io, plan));
         }
     }
-    if io.placed != 0 {
-        let _ = bar2_setup::flush_page_read(&mut io, plan)
-            .and_then(|()| bar2_setup::invalidate_bar(&mut io, plan));
-    }
-    deactivated
+    hold_completed
 }

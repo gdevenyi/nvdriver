@@ -5610,23 +5610,60 @@ fn dma_map_second_quarantine_pin_alloc_fault_restores_and_returns_slot() {
     assert_eq!(word(&overlap_req, 0x38), status::INVALID_ARGUMENT.0);
     assert!(eng.calls.is_empty());
 
-    // Verify `reserve_dma_quarantine_pins(2)` returns the 1st reserved slot cleanly when the
-    // 2nd slot's backing allocation fails under `SLOT_GROW_BUDGET = Some(1)` (1 growth allowed,
-    // 2nd refused): a subsequent `reserve_dma_quarantine_pins(1)` with `budget = 0` must succeed
-    // using the returned slot without leaking capacity.
-    SLOT_GROW_BUDGET.with(|b| b.set(Some(1)));
-    assert!(
-        node.classes.memory.reserve_dma_quarantine_pins(2).is_none(),
-        "second pin slot growth refusal must fail atomically"
-    );
+    // Fault `pin_export` allocation during an exact fixed remap (`prev_h` at `fixed_va`,
+    // `SLOT_GROW_BUDGET = Some(0)` so `reserve_dma_map` hits `exact_match = true` without growth
+    // while `pin_export` fails to allocate a second pin slot): must return
+    // `INSUFFICIENT_RESOURCES`, issue zero engine writes, leave `export_pin_count` unchanged,
+    // and keep `prev_h` as the owner at `fixed_va`.
+    let pins_before = node.classes.memory.export_pin_count();
+    let mut exact_remap_req = map_req;
     SLOT_GROW_BUDGET.with(|b| b.set(Some(0)));
-    let recovered = node
-        .classes
-        .memory
-        .reserve_dma_quarantine_pins(1)
-        .expect("returned first slot must be reusable with zero growth budget");
-    node.classes.memory.release_dma_pin_reservation(recovered);
+    assert_eq!(
+        exec(&mut node, &mut eng, 0x57, &mut exact_remap_req, &mut []),
+        0
+    );
     SLOT_GROW_BUDGET.with(|b| b.set(None));
+    assert_eq!(
+        word(&exact_remap_req, 0x38),
+        status::INSUFFICIENT_RESOURCES.0,
+        "pin_export OOM on exact remap must return INSUFFICIENT_RESOURCES"
+    );
+    assert!(
+        eng.calls.is_empty(),
+        "pin_export OOM must fail before any engine page-table writes"
+    );
+    assert_eq!(
+        node.classes.memory.export_pin_count(),
+        pins_before,
+        "pin_export OOM must not leak or drop existing export pins"
+    );
+
+    // Also fault `pin_export` on a fresh fixed map at a disjoint VA (`fixed_va + 0x4000`,
+    // allowing 1 growth for `dma_maps` reservation while `dma_mappings` reuses the rolled-back
+    // slot from `overlap_req`, then denying the next growth inside `pin_export`): must roll back
+    // the newly inserted VA-table entry AND cancel the `size == 0` `dma_maps` reservation so a
+    // later map at that VA succeeds cleanly.
+    let fresh_va = fixed_va + 0x4000;
+    let mut fresh_req = map_req;
+    fresh_req[0x0c..0x10].copy_from_slice(&repl_h.to_le_bytes());
+    fresh_req[0x30..0x38].copy_from_slice(&fresh_va.to_le_bytes());
+    SLOT_GROW_BUDGET.with(|b| b.set(Some(1)));
+    assert_eq!(exec(&mut node, &mut eng, 0x57, &mut fresh_req, &mut []), 0);
+    SLOT_GROW_BUDGET.with(|b| b.set(None));
+    assert_eq!(
+        word(&fresh_req, 0x38),
+        status::INSUFFICIENT_RESOURCES.0,
+        "pin_export OOM on fresh map must return INSUFFICIENT_RESOURCES"
+    );
+    assert!(eng.calls.is_empty());
+    assert_eq!(
+        node.classes
+            .memory
+            .recorded_dma_memory_at(cl, virt_space, fresh_va),
+        None,
+        "pin_export OOM must roll back the newly inserted VA-table entry"
+    );
+    assert_eq!(node.classes.memory.export_pin_count(), pins_before);
 
     // Confirm `prev_h` is still the recorded owner at `fixed_va`, and
     // conflicting overlap at `fixed_va + 0x1000` is STILL rejected with INVALID_ARGUMENT.
@@ -5647,6 +5684,61 @@ fn dma_map_second_quarantine_pin_alloc_fault_restores_and_returns_slot() {
     );
     assert_eq!(word(&still_overlap, 0x38), status::INVALID_ARGUMENT.0);
     assert!(eng.calls.is_empty());
+}
+
+#[test]
+fn quarantine_pin_reservation_second_slot_oom_returns_first_slot() {
+    use super::memory;
+    use super::slab::{RmAlloc, SlotStorage};
+    use core::cell::Cell;
+
+    std::thread_local! {
+        static PIN_GROW_BUDGET: Cell<Option<usize>> = const { Cell::new(None) };
+    }
+    struct PinBudgetSlots<T>(Vec<Option<T>>);
+    impl<T> SlotStorage<T> for PinBudgetSlots<T> {
+        const EMPTY: Self = Self(Vec::new());
+        fn as_slice(&self) -> &[Option<T>] {
+            &self.0
+        }
+        fn as_mut_slice(&mut self) -> &mut [Option<T>] {
+            &mut self.0
+        }
+        fn push_none(&mut self) -> Option<usize> {
+            let allowed = PIN_GROW_BUDGET.with(|b| match b.get() {
+                None => true,
+                Some(0) => false,
+                Some(n) => {
+                    b.set(Some(n - 1));
+                    true
+                }
+            });
+            if !allowed {
+                return None;
+            }
+            let idx = self.0.len();
+            self.0.push(None);
+            Some(idx)
+        }
+    }
+    struct PinFaultAlloc;
+    impl RmAlloc for PinFaultAlloc {
+        type Slots<T> = PinBudgetSlots<T>;
+        type Vec<T> = Vec<T>;
+    }
+
+    let mut table: memory::Table<PinFaultAlloc> = memory::Table::new();
+    PIN_GROW_BUDGET.with(|b| b.set(Some(1)));
+    assert!(
+        table.reserve_dma_quarantine_pins(2).is_none(),
+        "second pin slot growth refusal must fail atomically"
+    );
+    PIN_GROW_BUDGET.with(|b| b.set(Some(0)));
+    let recovered = table
+        .reserve_dma_quarantine_pins(1)
+        .expect("returned first slot must be reusable with zero growth budget");
+    table.release_dma_pin_reservation(recovered);
+    PIN_GROW_BUDGET.with(|b| b.set(None));
 }
 
 /// Inline #14: Cross-client fixed DMA mapping at the same base on the same hardware root
@@ -13757,6 +13849,7 @@ fn frozen_dma_quarantine_survives_replacement_quiescence_while_new_quarantine_re
             memory: 0,
             resolved_mem: 0,
             gpu,
+            gpu_incarnation: 0,
             space_pdb: 0,
             space_id: 0,
             va: 0x3_0000_0000,
@@ -13783,6 +13876,7 @@ fn frozen_dma_quarantine_survives_replacement_quiescence_while_new_quarantine_re
             memory: 0,
             resolved_mem: 0,
             gpu,
+            gpu_incarnation: 0,
             space_pdb: 0,
             space_id: 0,
             va: 0x3_0001_0000,
@@ -15009,6 +15103,8 @@ mod pr10_tests {
             ),
             (memory::CLASS_SYSTEM, 0x3e11, dev, &mut sys_p[..]),
         ] {
+            let tok_before = os.next_token;
+            let freed_before = os.freed_pages.len();
             node.classes.fail_entry_insert = true;
             let st = alloc_with(
                 &mut node, &mut os, &mut eng, who, cl, parent, handle, class, params,
@@ -15016,11 +15112,16 @@ mod pr10_tests {
             node.classes.fail_entry_insert = false;
             assert_eq!(st, status::INSUFFICIENT_RESOURCES.0);
             assert!(node.classes.memory.find(cl, handle).is_none());
+            assert_eq!(
+                os.next_token,
+                tok_before + 1,
+                "class {class:#x} must allocate one sysmem token before entry-insert rollback"
+            );
             let token = 0x1000_0000 + os.next_token;
-            assert!(
-                os.freed_pages.contains(&token),
-                "leaked pages {token:#x}: freed {:?}",
-                os.freed_pages
+            assert_eq!(
+                &os.freed_pages[freed_before..],
+                &[token],
+                "class {class:#x} must free newly allocated token {token:#x} exactly once"
             );
         }
     }
@@ -17756,7 +17857,7 @@ mod pr10_tests {
         map_a[8..12].copy_from_slice(&0x70a1u32.to_le_bytes());
         map_a[12..16].copy_from_slice(&0x3ea1u32.to_le_bytes());
         map_a[24..32].copy_from_slice(&0x1_0000u64.to_le_bytes());
-        map_a[32..36].copy_from_slice(&0x0000_0010u32.to_le_bytes()); // DMA_OFFSET_FIXED
+        map_a[32..36].copy_from_slice(&0x0000_8000u32.to_le_bytes()); // DMA_OFFSET_FIXED
         map_a[48..56].copy_from_slice(&shared_va.to_le_bytes());
         assert_eq!(
             run_escape(
@@ -17769,6 +17870,11 @@ mod pr10_tests {
                 &mut [],
             ),
             0
+        );
+        assert_eq!(
+            u64::from_le_bytes(map_a[48..56].try_into().unwrap()),
+            shared_va,
+            "Client A fixed map must return shared_va"
         );
 
         // Fail unmap during Client A's memory free -> leaves pending_cleanup bound to space_id_a.
@@ -17893,7 +17999,7 @@ mod pr10_tests {
         map_b[8..12].copy_from_slice(&0x70b1u32.to_le_bytes());
         map_b[12..16].copy_from_slice(&0x3eb1u32.to_le_bytes());
         map_b[24..32].copy_from_slice(&0x1_0000u64.to_le_bytes());
-        map_b[32..36].copy_from_slice(&0x0000_0010u32.to_le_bytes());
+        map_b[32..36].copy_from_slice(&0x0000_8000u32.to_le_bytes()); // DMA_OFFSET_FIXED
         map_b[48..56].copy_from_slice(&shared_va.to_le_bytes());
         // Must NOT collide with Client A's pending cleanup on the same `reused_pdb`!
         assert_eq!(
@@ -17907,6 +18013,11 @@ mod pr10_tests {
                 &mut [],
             ),
             0
+        );
+        assert_eq!(
+            u64::from_le_bytes(map_b[48..56].try_into().unwrap()),
+            shared_va,
+            "Client B fixed map must return shared_va"
         );
 
         // Drain pending cleanups: Client A's stale record is released and its backing unpinned,
@@ -21136,6 +21247,7 @@ mod pr10_tests {
                 memory: 0,
                 resolved_mem: 0,
                 gpu: gpu_id,
+                gpu_incarnation: 0,
                 space_pdb: 0,
                 space_id: 2,
                 va: 0x3_0000_0000,
@@ -21986,6 +22098,7 @@ mod pr10_tests {
         //    touching the replacement engine or disturbing the frozen pin.
         let pins_before = node.classes.memory.export_pin_count();
         eng.sysmem_maps.clear();
+        eng.unmaps.clear();
         let mut remap_req = [0u8; 0x40];
         remap_req[0..4].copy_from_slice(&cl.to_le_bytes());
         remap_req[4..8].copy_from_slice(&dev.to_le_bytes());
@@ -22007,6 +22120,7 @@ mod pr10_tests {
             status::IN_USE.0
         );
         assert!(eng.sysmem_maps.is_empty());
+        assert!(eng.unmaps.is_empty());
         assert_eq!(node.classes.memory.export_pin_count(), pins_before);
         assert!(node
             .classes
@@ -22431,12 +22545,41 @@ mod pr10_tests {
         tbl.insert(make_sys(1, h_live1, 0xAA01)).unwrap();
         tbl.insert(make_orphan(0x1000_0000)).unwrap();
         tbl.insert(make_orphan(0x2000_0000)).unwrap();
+        let orphan_slots: Vec<usize> = tbl
+            .objects
+            .iter()
+            .enumerate()
+            .filter_map(|(i, slot)| slot.filter(|o| o.client == 0 && o.handle == 0).map(|_| i))
+            .collect();
+        assert_eq!(orphan_slots.len(), 2);
 
         let mut os = TestOs::default();
         tbl.release_dma_quarantine_for_gpu(gpu_id, &mut os);
+        assert!(
+            tbl.objects
+                .iter()
+                .flatten()
+                .all(|o| !(o.client == 0 && o.handle == 0)),
+            "both (0, 0) sparse orphan entries must be removed after quarantine release"
+        );
+        for &slot in &orphan_slots {
+            assert!(
+                tbl.objects[slot].is_none(),
+                "reclaimed orphan slot {slot} must be empty before reuse"
+            );
+        }
 
         // Reuse one of the reclaimed sparse-orphan slab slots in the same bucket (bucket 0).
         tbl.insert(make_sys(1, h_live2, 0xAA02)).unwrap();
+        let live2_slot = tbl
+            .objects
+            .iter()
+            .position(|slot| slot.is_some_and(|o| o.client == 1 && o.handle == h_live2))
+            .expect("h_live2 must occupy a slab slot");
+        assert!(
+            orphan_slots.contains(&live2_slot),
+            "h_live2 (slot {live2_slot}) must reuse one of the reclaimed orphan slots {orphan_slots:?}"
+        );
         assert_eq!(
             tbl.find(1, h_live1).map(|o| o.handle),
             Some(h_live1),
@@ -22534,6 +22677,7 @@ mod pr10_tests {
                 memory: mem,
                 resolved_mem: mem,
                 gpu: 0x1002,
+                gpu_incarnation: 0,
                 space_pdb: 0x1100_0000,
                 space_id: 10,
                 va,
@@ -22555,6 +22699,7 @@ mod pr10_tests {
                 memory: mem,
                 resolved_mem: mem,
                 gpu: 0x1002,
+                gpu_incarnation: 0,
                 space_pdb: 0x2200_0000,
                 space_id: 20,
                 va,
@@ -22604,6 +22749,36 @@ mod pr10_tests {
         assert_eq!(found.gpu, 0x1002);
         assert_eq!(found.space_id, 20);
         assert!(found.permanently_frozen);
+        // `SharedPdb` lookups must also match `rec.space_pdb` exactly (including 0 for default).
+        assert_eq!(
+            classes
+                .find_dma_map_for_root(
+                    client,
+                    dma,
+                    mem,
+                    va,
+                    0x1002,
+                    memory::DmaRoot::SharedPdb(0x1100_0000),
+                )
+                .map(|r| (r.space_pdb, r.permanently_frozen)),
+            Some((0x1100_0000, false))
+        );
+        assert_eq!(
+            classes
+                .find_dma_map_for_root(
+                    client,
+                    dma,
+                    mem,
+                    va,
+                    0x1002,
+                    memory::DmaRoot::SharedPdb(0x2200_0000),
+                )
+                .map(|r| (r.space_pdb, r.permanently_frozen)),
+            Some((0x2200_0000, true))
+        );
+        assert!(classes
+            .find_dma_map_for_root(client, dma, mem, va, 0x1002, memory::DmaRoot::SharedPdb(0),)
+            .is_none());
     }
 
     #[test]
@@ -22627,6 +22802,32 @@ mod pr10_tests {
             node.classes.device_default_space_id(cl, dev_a),
             node.classes.device_default_space_id(cl, dev_b),
             "Device A and Device B must have distinct default space IDs"
+        );
+        let pdb_a = 0x1110_0000u64;
+        let pdb_b = 0x2220_0000u64;
+        assert_eq!(
+            node.classes.set_device_default_directory(
+                cl,
+                dev_a,
+                Some(crate::rmapi::channel::PageDir {
+                    address: pdb_a,
+                    entries: 512,
+                    sysmem: false,
+                }),
+            ),
+            status::OK
+        );
+        assert_eq!(
+            node.classes.set_device_default_directory(
+                cl,
+                dev_b,
+                Some(crate::rmapi::channel::PageDir {
+                    address: pdb_b,
+                    entries: 512,
+                    sysmem: false,
+                }),
+            ),
+            status::OK
         );
         let (st_sa, sub_a) = alloc(&mut node, &who, dev_a, CLASS_SUBDEVICE, &[0; 4]);
         assert_eq!(st_sa, 0);
@@ -22718,7 +22919,9 @@ mod pr10_tests {
         assert_eq!(count_mappings(&node, mem_ctrl, ctrl_va), 1);
 
         // Regression case: dynamic map through B's Subdevice (DMA object under A), then fixed
-        // remap of the same handle and range through Device A must also keep ONE ledger record.
+        // remap of the same handle and range through Device A must target Device A's PDB on BOTH
+        // requests and keep ONE ledger record.
+        eng.sysmem_maps.clear();
         let mut cross_map = [0u8; 0x40];
         cross_map[0..4].copy_from_slice(&cl.to_le_bytes());
         cross_map[4..8].copy_from_slice(&sub_b.to_le_bytes());
@@ -22738,6 +22941,12 @@ mod pr10_tests {
             0
         );
         let cross_va = u64::from_le_bytes(cross_map[0x30..0x38].try_into().unwrap());
+        assert!(
+            !eng.sysmem_maps.is_empty() && eng.sysmem_maps.iter().all(|m| m.1 == pdb_a),
+            "dynamic map via sub_b of Device A's DMA object must target Device A's PDB {pdb_a:#x}: {:?}",
+            eng.sysmem_maps
+        );
+        eng.sysmem_maps.clear();
         let mut cross_remap = [0u8; 0x40];
         cross_remap[0..4].copy_from_slice(&cl.to_le_bytes());
         cross_remap[4..8].copy_from_slice(&dev_a.to_le_bytes());
@@ -22758,10 +22967,323 @@ mod pr10_tests {
             ),
             0
         );
+        assert!(
+            !eng.sysmem_maps.is_empty() && eng.sysmem_maps.iter().all(|m| m.1 == pdb_a),
+            "fixed remap via dev_a must target Device A's PDB {pdb_a:#x}: {:?}",
+            eng.sysmem_maps
+        );
         assert_eq!(
             count_mappings(&node, mem_cross, cross_va),
             1,
             "mapping via B's Subdevice and remapping via Device A must keep a single dma_mappings record"
         );
+    }
+
+    #[test]
+    fn frozen_sparse_reservation_retires_under_captured_root_even_after_pdb_rebind() {
+        let mut node = Box::new(Node::new());
+        let gpu_id = 0x1761u32;
+        node.gpus.add(ga106(0, gpu_id)).unwrap();
+        node.gpu_open(0).unwrap();
+        let who = caller(107, false, 1);
+        let mut os = TestOs::default();
+        let mut eng = TestEngine::active();
+
+        let cl = root(&mut node, &who);
+        let (st, dev) = alloc(&mut node, &who, cl, CLASS_DEVICE, &device_block(cl));
+        assert_eq!(st, 0);
+        let mut vas_p = [0u8; 56];
+        vas_p[8..16].copy_from_slice(&0x0000_0100_0000_0000u64.to_le_bytes());
+        vas_p[40..48].copy_from_slice(&0x0000_0000_0010_0000u64.to_le_bytes());
+        assert_eq!(
+            alloc_with(&mut node, &mut os, &mut eng, who, cl, dev, 0x90c1, 0x90f1, &mut vas_p),
+            0
+        );
+        let sid = node.classes.space_id_of(cl, 0x90c1);
+        let pdb_p = 0x3100_0000u64;
+        let pdb_q = 0x4200_0000u64;
+        assert_eq!(
+            node.classes.set_split_vas_directory(
+                cl,
+                0x90c1,
+                Some(crate::rmapi::channel::PageDir {
+                    address: pdb_p,
+                    entries: 512,
+                    sysmem: false,
+                }),
+            ),
+            status::OK
+        );
+        let va = 0x5_0000_0000u64;
+        let mut virt_p = [0u8; memory::PARAMS];
+        virt_p[0..4].copy_from_slice(&1u32.to_le_bytes());
+        virt_p[8..12].copy_from_slice(
+            &(memory::FLAG_VIRTUAL | memory::FLAG_FIXED | memory::FLAG_SPARSE).to_le_bytes(),
+        );
+        virt_p[64..72].copy_from_slice(&0x2_0000u64.to_le_bytes());
+        virt_p[80..88].copy_from_slice(&va.to_le_bytes());
+        virt_p[108..112].copy_from_slice(&0x90c1u32.to_le_bytes());
+        assert_eq!(
+            alloc_with(
+                &mut node,
+                &mut os,
+                &mut eng,
+                who,
+                cl,
+                dev,
+                0x70c1,
+                memory::CLASS_VIRTUAL,
+                &mut virt_p
+            ),
+            0
+        );
+
+        // Freeze captures PDB P; rebinding the space to PDB Q afterward must NOT overwrite it.
+        assert!(node.classes.freeze_pending_dma_for_gpu(gpu_id));
+        assert_eq!(
+            node.classes.set_split_vas_directory(
+                cl,
+                0x90c1,
+                Some(crate::rmapi::channel::PageDir {
+                    address: pdb_q,
+                    entries: 512,
+                    sysmem: false,
+                }),
+            ),
+            status::OK
+        );
+
+        // Freeing the frozen sparse handle must skip hardware unmap and retire the frozen
+        // pending-cleanup reservation under captured PDB P (NOT rebound PDB Q).
+        eng.unmaps.clear();
+        let mut free_req = [0u8; 16];
+        free_req[0..4].copy_from_slice(&cl.to_le_bytes());
+        free_req[4..8].copy_from_slice(&dev.to_le_bytes());
+        free_req[8..12].copy_from_slice(&0x70c1u32.to_le_bytes());
+        assert_eq!(
+            run_escape(
+                &mut node,
+                &mut os,
+                &mut eng,
+                who,
+                escape::RM_FREE,
+                &mut free_req,
+                &mut []
+            ),
+            0
+        );
+        assert!(eng.unmaps.is_empty());
+        assert!(
+            node.classes
+                .has_frozen_pending_dma_for_root(gpu_id, pdb_p, sid, va, 0x2_0000),
+            "frozen sparse teardown must retain reservation under captured PDB P"
+        );
+        assert!(
+            !node
+                .classes
+                .has_frozen_pending_dma_for_root(gpu_id, pdb_q, sid, va, 0x2_0000),
+            "frozen sparse teardown must not re-key reservation onto rebound PDB Q"
+        );
+    }
+
+    #[test]
+    fn unmap_memory_dma_selects_and_consumes_only_requested_root_when_two_roots_share_key() {
+        let mut node = Box::new(Node::new());
+        let gpu_id = 0x1762u32;
+        node.gpus.add(ga106(0, gpu_id)).unwrap();
+        node.gpu_open(0).unwrap();
+        let who = caller(108, false, 1);
+        let mut os = TestOs::default();
+        let mut eng = TestEngine::active();
+
+        let cl = root(&mut node, &who);
+        let mut dev_p = device_block(cl);
+        dev_p[48] = 0;
+        let (st1, dev1) = alloc(&mut node, &who, cl, CLASS_DEVICE, &dev_p);
+        let (st2, dev2) = alloc(&mut node, &who, cl, CLASS_DEVICE, &dev_p);
+        assert_eq!((st1, st2), (0, 0));
+        let pdb1 = 0x5100_0000u64;
+        let pdb2 = 0x6200_0000u64;
+        assert_eq!(
+            node.classes.set_device_default_directory(
+                cl,
+                dev1,
+                Some(crate::rmapi::channel::PageDir {
+                    address: pdb1,
+                    entries: 512,
+                    sysmem: false,
+                }),
+            ),
+            status::OK
+        );
+        assert_eq!(
+            node.classes.set_device_default_directory(
+                cl,
+                dev2,
+                Some(crate::rmapi::channel::PageDir {
+                    address: pdb2,
+                    entries: 512,
+                    sysmem: false,
+                }),
+            ),
+            status::OK
+        );
+
+        // Allocate a sysmem object and map it at the same VA on BOTH Device 1 and Device 2 using
+        // a rootless DMA selector (`dma_sel = 0x7700`, no Device ancestor).
+        let mut sys_p = [0u8; memory::PARAMS];
+        sys_p[0..4].copy_from_slice(&1u32.to_le_bytes());
+        sys_p[24..28].copy_from_slice(&(2u32 << 25).to_le_bytes());
+        sys_p[64..72].copy_from_slice(&0x2000u64.to_le_bytes());
+        let mem_h = 0x7701u32;
+        assert_eq!(
+            alloc_with(&mut node, &mut os, &mut eng, who, cl, dev1, mem_h, 0x3e, &mut sys_p),
+            0
+        );
+        let dma_sel = 0x7700u32;
+        let shared_va = 0x6_0000_0000u64;
+        for dev in [dev1, dev2] {
+            let mut map_req = [0u8; 0x40];
+            map_req[0..4].copy_from_slice(&cl.to_le_bytes());
+            map_req[4..8].copy_from_slice(&dev.to_le_bytes());
+            map_req[8..12].copy_from_slice(&dma_sel.to_le_bytes());
+            map_req[12..16].copy_from_slice(&mem_h.to_le_bytes());
+            map_req[0x18..0x20].copy_from_slice(&0x2000u64.to_le_bytes());
+            map_req[0x20..0x24].copy_from_slice(&0x0000_8000u32.to_le_bytes()); // DMA_OFFSET_FIXED
+            map_req[0x30..0x38].copy_from_slice(&shared_va.to_le_bytes());
+            assert_eq!(
+                run_escape(
+                    &mut node,
+                    &mut os,
+                    &mut eng,
+                    who,
+                    0x57,
+                    &mut map_req,
+                    &mut []
+                ),
+                0
+            );
+        }
+
+        // Unmapping through Device 2 must unmap and consume ONLY Device 2's PDB/record while
+        // leaving Device 1's mapping live.
+        eng.unmaps.clear();
+        let mut unmap2 = [0u8; 0x30];
+        unmap2[0..4].copy_from_slice(&cl.to_le_bytes());
+        unmap2[4..8].copy_from_slice(&dev2.to_le_bytes());
+        unmap2[8..12].copy_from_slice(&dma_sel.to_le_bytes());
+        unmap2[12..16].copy_from_slice(&mem_h.to_le_bytes());
+        unmap2[0x18..0x20].copy_from_slice(&shared_va.to_le_bytes());
+        unmap2[0x20..0x28].copy_from_slice(&0x2000u64.to_le_bytes());
+        assert_eq!(
+            run_escape(
+                &mut node,
+                &mut os,
+                &mut eng,
+                who,
+                0x58,
+                &mut unmap2,
+                &mut []
+            ),
+            0
+        );
+        assert_eq!(eng.unmaps.len(), 1);
+        assert_eq!(
+            eng.unmaps[0].1, pdb2,
+            "unmap through dev2 must target Device 2's PDB"
+        );
+        let sid1 = node.classes.device_default_space_id(cl, dev1);
+        let sid2 = node.classes.device_default_space_id(cl, dev2);
+        assert!(
+            node.classes
+                .find_dma_map_exact_space(cl, dma_sel, mem_h, shared_va, gpu_id, pdb2, sid2)
+                .is_none(),
+            "Device 2's mapping must be consumed"
+        );
+        assert!(
+            node.classes
+                .find_dma_map_exact_space(cl, dma_sel, mem_h, shared_va, gpu_id, pdb1, sid1)
+                .is_some(),
+            "Device 1's mapping must remain live after unmapping Device 2"
+        );
+    }
+
+    #[test]
+    fn incarnation_scoped_rm_freeze_preserves_second_function_records() {
+        let gpu_id = 0x1763u32;
+        let mut classes = GpuClasses::<16>::new();
+        let mut os = TestOs::default();
+        let make_sys = |pages: u64| Backing::System {
+            pages,
+            contiguous: false,
+            cache: 0,
+            gpu_cacheable: false,
+            shared: false,
+            kernel_mapped: false,
+        };
+
+        // Incarnation 1 creates a live DMA record and a pending record.
+        classes.memory.set_gpu_incarnation(gpu_id, 1);
+        let b1 = make_sys(0xF101);
+        assert!(classes.memory.pin_export(gpu_id, b1));
+        assert!(classes
+            .record_dma_map(DmaMapRecord {
+                client: 0,
+                dma: 0,
+                memory: 0,
+                resolved_mem: 0,
+                gpu: gpu_id,
+                gpu_incarnation: 0,
+                space_pdb: 0,
+                space_id: 0,
+                va: 0x1_0000_0000,
+                size: 0x2000,
+                phys_gpu: gpu_id,
+                phys_size: 0x2000,
+                phys_backing: memory::PhysBacking::from_backing(b1),
+                pending_cleanup: true,
+                permanently_frozen: false,
+                hw_mapped: true,
+                dma_sparse: false,
+            })
+            .is_ok());
+
+        // Second function sharing `gpu_id` probes as incarnation 2 BEFORE incarnation 1's freeze
+        // worker runs, and records its own DMA mapping.
+        classes.memory.set_gpu_incarnation(gpu_id, 2);
+        let b2 = make_sys(0xF202);
+        assert!(classes.memory.pin_export(gpu_id, b2));
+        assert!(classes
+            .record_dma_map(DmaMapRecord {
+                client: 0,
+                dma: 0,
+                memory: 0,
+                resolved_mem: 0,
+                gpu: gpu_id,
+                gpu_incarnation: 0,
+                space_pdb: 0,
+                space_id: 0,
+                va: 0x2_0000_0000,
+                size: 0x2000,
+                phys_gpu: gpu_id,
+                phys_size: 0x2000,
+                phys_backing: memory::PhysBacking::from_backing(b2),
+                pending_cleanup: true,
+                permanently_frozen: false,
+                hw_mapped: true,
+                dma_sparse: false,
+            })
+            .is_ok());
+
+        // Incarnation 1's delayed freeze worker freezes ONLY incarnation 1.
+        assert!(classes.freeze_pending_dma_for_gpu_matching(gpu_id, |inc| inc == 1));
+        assert!(classes.has_unfrozen_pending_dma_for_gpu(gpu_id));
+
+        // Incarnation 2 later confirms quiescence: releases ONLY incarnation 2 while incarnation 1
+        // stays permanently frozen.
+        classes.release_pending_dma_for_gpu_matching(gpu_id, &mut os, |inc| inc == 2);
+        assert_eq!(os.freed_pages, vec![0xF202]);
+        assert!(classes.memory.has_backing_ref(gpu_id, b1));
+        assert!(!classes.memory.has_backing_ref(gpu_id, b2));
     }
 }

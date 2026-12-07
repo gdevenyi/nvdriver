@@ -2371,6 +2371,12 @@ impl<A: RmAlloc> Table<A> {
             }
         }
         if group.in_use && !flag_3b0 {
+            let pre_st =
+                self.resolve_live_pending_preempt_for_group(engine, request.client, group.handle);
+            if pre_st != status::OK {
+                cleanup_rm_group(self, engine);
+                return pre_st;
+            }
             let dis_st = self.confirm_pending_rollback_disables(engine, request.gpu, group.runlist);
             if dis_st != status::OK {
                 cleanup_rm_group(self, engine);
@@ -2553,6 +2559,10 @@ impl<A: RmAlloc> Table<A> {
         else {
             return status::INVALID_STATE;
         };
+        let pre_st = self.resolve_live_pending_preempt_for_group(engine, client, channel.group);
+        if pre_st != status::OK {
+            return pre_st;
+        }
         let dis_st = self.confirm_pending_rollback_disables(engine, channel.gpu, channel.runlist);
         if dis_st != status::OK {
             return dis_st;
@@ -2596,9 +2606,14 @@ impl<A: RmAlloc> Table<A> {
         let maxwell_v1 = is_maxwell_channel_class(physical.class);
         let base = if maxwell_v1 {
             // GM10x (`0xa16f`, `_nv040835rm`) never sets PDB bit 11; GM20x (`0xb06f`,
-            // `_nv040836rm`) propagates the page tree's 64 KiB big-page selection.
+            // `_nv040836rm`) derives 64 KiB big-page selection from an explicit root's entry
+            // count (`16_384` vs `8_192`), falling back to engine state only when unspecified.
             let big_page_64k = physical.class == CLASS_CHANNEL_MAXWELL
-                && (engine.maxwell_pdb_big_page_64k(gpu) || physical.directory.entries == 16_384);
+                && if physical.directory.entries != 0 {
+                    physical.directory.entries == 16_384
+                } else {
+                    engine.maxwell_pdb_big_page_64k(gpu)
+                };
             PdbWords::new_v1(&physical.directory, big_page_64k)
         } else {
             PdbWords::new(&physical.directory, physical.space.space.fault_capable)
@@ -3275,6 +3290,56 @@ impl<A: RmAlloc> Table<A> {
         }
     }
 
+    /// Retries any unresolved hardware `preempt_group` recorded on live group `(client, handle)`
+    /// or its live members (e.g. after RC recovery failed preemption), clearing those markers
+    /// only after `preempt_group` confirms and returning `NV_ERR_BUSY_RETRY` otherwise so the
+    /// TSG cannot be staged or re-enabled before preemption completes.
+    fn resolve_live_pending_preempt_for_group(
+        &mut self,
+        engine: &mut dyn Engine,
+        client: u32,
+        handle: u32,
+    ) -> NvStatus {
+        let Some((gpu, group_id, group_gen, group_pending)) = self
+            .group(client, handle)
+            .map(|g| (g.gpu, g.id, g.generation, g.pending_preempt))
+        else {
+            return status::OK;
+        };
+        let has_pending = group_pending
+            || self.channels.iter().flatten().any(|ch| {
+                !ch.retire_pending
+                    && ch.gpu == gpu
+                    && ch.client == client
+                    && ch.group == handle
+                    && ch.pending_preempt_group == Some(group_id)
+                    && ch.group_generation == group_gen
+            });
+        if !has_pending {
+            return status::OK;
+        }
+        let st = engine.preempt_group(gpu, group_id, true, None);
+        engine.bus_flush(gpu);
+        if st != status::OK && st != status::NOT_SUPPORTED {
+            return NV_ERR_BUSY_RETRY;
+        }
+        for ch in self.channels.iter_mut().flatten() {
+            if !ch.retire_pending
+                && ch.gpu == gpu
+                && ch.client == client
+                && ch.group == handle
+                && ch.pending_preempt_group == Some(group_id)
+                && ch.group_generation == group_gen
+            {
+                ch.pending_preempt_group = None;
+            }
+        }
+        if let Some(g) = self.group_mut(client, handle) {
+            g.pending_preempt = false;
+        }
+        status::OK
+    }
+
     fn confirm_pending_rollback_disables(
         &mut self,
         engine: &mut dyn Engine,
@@ -3637,6 +3702,10 @@ impl<A: RmAlloc> Table<A> {
             }
         }
         self.reap_retired_channels(engine, group.gpu, runlist);
+        let live_preempt_st = self.resolve_live_pending_preempt_for_group(engine, client, handle);
+        if live_preempt_st != status::OK {
+            return live_preempt_st;
+        }
         let (enable, skip_submit, skip_enable) = (params[0] != 0, params[1] != 0, params[2] != 0);
         // `_nv028267rm` entry: both skips with an enable are refused.
         if enable && skip_submit && skip_enable {
@@ -4363,16 +4432,29 @@ impl<A: RmAlloc> Table<A> {
                     ch.rollback_disable_pending = true;
                 }
             }
-            let preempt_st = engine.preempt_group(gpu, saved_group_id, true, None);
-            let preempt_ok = preempt_st == status::OK || preempt_st == status::NOT_SUPPORTED;
-            if !preempt_ok
-                && let Some(ch) = self.channels[found_idx].as_mut()
-                && ch.gpu == gpu
-                && ch.group_id == saved_group_id
-                && ch.group_generation == saved_group_gen
-            {
-                ch.pending_preempt_group = Some(saved_group_id);
-            }
+            // Only issue hardware `preempt_group` if this retired record still owns a pending
+            // preempt for its reserved `(gpu, saved_group_id, saved_group_gen)`; if it is
+            // waiting only for unbind/removal after a replacement TSG reused `saved_group_id`,
+            // never preempt the replacement TSG.
+            let needs_preempt = self.channels[found_idx].is_some_and(|ch| {
+                ch.pending_preempt_group == Some(saved_group_id)
+                    || self.has_pending_preempt_group_for(gpu, saved_group_id, saved_group_gen)
+            });
+            let preempt_ok = if needs_preempt {
+                let preempt_st = engine.preempt_group(gpu, saved_group_id, true, None);
+                let ok = preempt_st == status::OK || preempt_st == status::NOT_SUPPORTED;
+                if !ok
+                    && let Some(ch) = self.channels[found_idx].as_mut()
+                    && ch.gpu == gpu
+                    && ch.group_id == saved_group_id
+                    && ch.group_generation == saved_group_gen
+                {
+                    ch.pending_preempt_group = Some(saved_group_id);
+                }
+                ok
+            } else {
+                true
+            };
             let runlist_replaced = self.confirm_pending_rollback_disables(engine, gpu, runlist)
                 == status::OK
                 && self.submit_runlist(engine, gpu, runlist) == status::OK;
@@ -4439,10 +4521,23 @@ impl<A: RmAlloc> Table<A> {
                     }
                 }
             }
+        } else {
+            for idx in 0..self.channels.len() {
+                if let Some(ch) = self.channels[idx].as_mut() {
+                    if !ch.retire_pending
+                        && ch.gpu == gpu
+                        && ch.client == client
+                        && ch.group == group_handle
+                    {
+                        ch.pending_preempt_group = None;
+                    }
+                }
+            }
         }
         if let Some(group) = self.group_mut(client, group_handle) {
             group.in_use = false;
             group.schedule_pending = false;
+            group.pending_preempt = !preempt_ok;
         }
         let runlist_replaced = self.confirm_pending_rollback_disables(engine, gpu, runlist)
             == status::OK

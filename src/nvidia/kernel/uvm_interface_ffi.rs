@@ -685,7 +685,7 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_session_destroy(session: u64) -> u32 {
                 if !iface.has_vas_queue_space() {
                     // Keep `vas` and its parent session intact so the bridge can drain queued
                     // notifications and retry without dropping any VAS cleanup record.
-                    return 0x0c; /* NV_ERR_BUSY_RETRY */
+                    return nv_rs_core::rmapi::status::BUSY_RETRY.0;
                 }
                 let reclaimed = teardown_vas_in_registry(iface, vas);
                 let _ = iface.address_space_destroy(vas);
@@ -750,7 +750,7 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_device_destroy(device: u64) -> u32 {
             }
             while let Some(vas) = iface.next_vas_in_device(device) {
                 if !iface.has_vas_queue_space() {
-                    return 0x0c; /* NV_ERR_BUSY_RETRY */
+                    return nv_rs_core::rmapi::status::BUSY_RETRY.0;
                 }
                 let reclaimed = teardown_vas_in_registry(iface, vas);
                 let _ = iface.address_space_destroy(vas);
@@ -1418,7 +1418,10 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_channel_allocate(
                                 );
                                 iface.channel_set_hw_gpfifo(h, gpfifo_va, gpfifo_bytes, pde3, pde0);
                                 let scratch = &mut *ptr::addr_of_mut!(UVM_RUNLIST_SCRATCH);
-                                let n = iface.collect_runlist_channels(gpu_id, runlist, scratch);
+                                let inc = iface.channel_gpu_incarnation(h).map_or(0, |(_, i)| i);
+                                let n = iface.collect_runlist_channels_for_incarnation(
+                                    gpu_id, inc, runlist, scratch,
+                                );
                                 let submit_st = crate::rmapi_node::uvm_hw_submit_ce_runlist(
                                     gpu_id,
                                     runlist,
@@ -1573,7 +1576,10 @@ unsafe fn destroy_channel_hw(iface: &mut KernelUvmRegistry, channel: u64) -> u32
                 return st.0;
             }
             let scratch = &mut *ptr::addr_of_mut!(UVM_RUNLIST_SCRATCH);
-            let n = iface.collect_runlist_channels_excluding(gpu_id, runlist, channel, scratch);
+            let inc = chan_identity.map_or(0, |(_, i)| i);
+            let n = iface.collect_runlist_channels_excluding_for_incarnation(
+                gpu_id, inc, runlist, channel, scratch,
+            );
             let st = crate::rmapi_node::uvm_hw_submit_ce_runlist(gpu_id, runlist, &scratch[..n]);
             if st != NvStatus::OK {
                 iface.channel_mark_teardown_failed(channel);

@@ -8978,6 +8978,178 @@ fn rc_recovery_on_retired_instance_does_not_corrupt_sibling_retired_preempt_reco
     );
 }
 
+#[test]
+fn retired_channel_unbind_only_fault_does_not_preempt_reused_tsg_and_live_pending_preempt_blocks_schedule(
+) {
+    // Part 1: A retired channel whose preemption already succeeded (waiting ONLY on unbind)
+    // must NOT preempt a replacement TSG that later reused its hardware TSG ID if a late RC
+    // fault arrives on the retired instance.
+    let mut world = World::new();
+    let client = world.client;
+    const TSG_OLD: u32 = 0x51a0;
+    const CH_OLD: u32 = 0x51a1;
+    const CE_OLD: u32 = 0x51a2;
+    const TSG_NEW: u32 = 0x51b0;
+    const CH_NEW: u32 = 0x51b1;
+    const CE_NEW: u32 = 0x51b2;
+
+    assert_eq!(
+        world
+            .alloc(
+                DEVICE,
+                TSG_OLD,
+                channel::CLASS_GROUP,
+                &group_params(0, SPACE, channel::ENGINE_COPY0 + 2),
+            )
+            .0,
+        0
+    );
+    assert_eq!(
+        world
+            .channel(TSG_OLD, CH_OLD, &ChannelParams::workload(0, NOTIFIER, 0))
+            .0,
+        0
+    );
+    assert_eq!(
+        world
+            .alloc(CH_OLD, CE_OLD, channel::CLASS_COPY, &copy_params(0, 2))
+            .0,
+        0
+    );
+    assert_eq!(
+        world.control(TSG_OLD, channel::CMD_SCHEDULE, &[1, 0, 0]).0,
+        0
+    );
+    let old_tsg_id = world
+        .node
+        .classes
+        .channels
+        .group(client, TSG_OLD)
+        .unwrap()
+        .id;
+    let old_ch_inst = world
+        .node
+        .classes
+        .channels
+        .channel(client, CH_OLD)
+        .unwrap()
+        .instance
+        .address;
+
+    // Retire CH_OLD with `unbind` failing (preempt succeeds cleanly, so `pending_preempt_group`
+    // is `None`!), then free TSG_OLD so `old_tsg_id` is freed and reused by TSG_NEW while CH_OLD
+    // remains retired awaiting unbind.
+    world.engine.fail = Some(("unbind", status::TIMEOUT));
+    assert_eq!(world.free(CH_OLD), 0);
+    assert_eq!(world.free(TSG_OLD), 0);
+
+    assert_eq!(
+        world
+            .alloc(
+                DEVICE,
+                TSG_NEW,
+                channel::CLASS_GROUP,
+                &group_params(0, SPACE, channel::ENGINE_COPY0 + 2),
+            )
+            .0,
+        0
+    );
+    assert_eq!(
+        world
+            .channel(TSG_NEW, CH_NEW, &ChannelParams::workload(1, NOTIFIER, 0))
+            .0,
+        0
+    );
+    assert_eq!(
+        world
+            .alloc(CH_NEW, CE_NEW, channel::CLASS_COPY, &copy_params(0, 2))
+            .0,
+        0
+    );
+    assert_eq!(
+        world.control(TSG_NEW, channel::CMD_SCHEDULE, &[1, 0, 0]).0,
+        0
+    );
+    let new_tsg_id = world
+        .node
+        .classes
+        .channels
+        .group(client, TSG_NEW)
+        .unwrap()
+        .id;
+    assert_eq!(
+        new_tsg_id, old_tsg_id,
+        "replacement TSG must reuse freed hardware TSG ID"
+    );
+
+    // Late RC fault on retired CH_OLD (waiting only on unbind) must NOT preempt TSG_NEW!
+    world.engine.take();
+    let res = world.node.classes.channels.rc_recover_by_instance(
+        &mut world.engine,
+        &mut world.os,
+        GPU,
+        old_ch_inst,
+        31,
+        1,
+    );
+    assert!(res.is_some());
+    assert!(
+        !world.engine.log.iter().any(|e| e.starts_with("preempt ")),
+        "unbind-only retired channel fault must never preempt replacement TSG: {:?}",
+        world.engine.log
+    );
+
+    // Part 2: If live-group RC preemption fails, `TSG_NEW` cannot be re-scheduled while its
+    // pending preemption remains unresolved (returns `BUSY_RETRY`), and once preemption succeeds
+    // the retry clears the pending state and allows re-scheduling.
+    let new_ch_inst = world
+        .node
+        .classes
+        .channels
+        .channel(client, CH_NEW)
+        .unwrap()
+        .instance
+        .address;
+    world.engine.fail = Some(("preempt", status::TIMEOUT));
+    assert!(world
+        .node
+        .classes
+        .channels
+        .rc_recover_by_instance(&mut world.engine, &mut world.os, GPU, new_ch_inst, 31, 1)
+        .is_some());
+
+    // Re-scheduling TSG_NEW while `preempt` still fails must return BUSY_RETRY without
+    // submitting the group back to the runlist.
+    world.engine.take();
+    assert_eq!(
+        world.control(TSG_NEW, channel::CMD_SCHEDULE, &[1, 0, 0]).0,
+        status::BUSY_RETRY.0,
+        "group with unresolved pending preemption must not re-schedule"
+    );
+    assert!(
+        !world.engine.log.iter().any(|e| e.starts_with("runlist ")),
+        "refused schedule must not stage a runlist"
+    );
+
+    // Once preemption clears, re-scheduling retries `preempt`, confirms it, and succeeds.
+    world.engine.fail = None;
+    world.engine.take();
+    assert_eq!(
+        world.control(TSG_NEW, channel::CMD_SCHEDULE, &[1, 0, 0]).0,
+        0,
+        "group must re-schedule cleanly once pending preemption confirms"
+    );
+    assert!(
+        world
+            .engine
+            .log
+            .iter()
+            .any(|e| e.starts_with(&format!("preempt group={new_tsg_id:x} wait=1"))),
+        "schedule must confirm pending preempt before re-staging: {:?}",
+        world.engine.log
+    );
+}
+
 /// The record of the original (`tools/check_rmapi_channel_binary.py`). Until that record
 /// exists this only checks that the path is given.
 #[test]

@@ -2280,7 +2280,7 @@ NV_STATUS nvUvmInterfaceSessionDestroy(uvmGpuSessionHandle session)
 	do {
 		st = nv_rs_uvm_iface_session_destroy(h2u(session));
 		bridge_drain_parent_vas_queues();
-	} while (st == 0x0cU); /* NV_ERR_BUSY_RETRY */
+	} while (st == 0x03U); /* NV_ERR_BUSY_RETRY */
 	if (st == NV_OK)
 		bridge_handle_map_del_session_cascade(h2u(session));
 	return st;
@@ -2332,7 +2332,7 @@ void nvUvmInterfaceDeviceDestroy(uvmGpuDeviceHandle device)
 	do {
 		st = nv_rs_uvm_iface_device_destroy(h2u(device));
 		bridge_drain_parent_vas_queues();
-	} while (st == 0x0cU); /* NV_ERR_BUSY_RETRY */
+	} while (st == 0x03U); /* NV_ERR_BUSY_RETRY */
 	if (st == NV_OK)
 		bridge_handle_map_del_device_cascade(h2u(device));
 }

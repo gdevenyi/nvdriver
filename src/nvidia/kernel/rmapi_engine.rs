@@ -986,13 +986,15 @@ impl LiveEngine {
     pub(crate) fn enable_channel_checked(&mut self, channel: u32) -> bool {
         self.record_channel(channel);
         let reg = CCSR_BASE + 4 + 8 * u64::from(channel);
-        let Some(cur) = self.rd32_checked(reg) else {
+        let Some(cur) = self.rd32_checked(reg).filter(|&v| v >> 20 != 0xbad) else {
             return false;
         };
         if !self.wr32_checked(reg, cur | 0x400) {
             return false;
         }
-        self.rd32_checked(reg).is_some_and(|after| (after & 1) != 0)
+        self.rd32_checked(reg)
+            .filter(|&after| after >> 20 != 0xbad)
+            .is_some_and(|after| (after & 1) != 0)
     }
 
     /// Disables `channel` in CCSR and returns `(confirmed_disabled, may_have_disabled_enabled)`:
@@ -1122,7 +1124,11 @@ impl LiveEngine {
                 }
             } else {
                 let reg = CCSR_BASE + 4 + 8 * u64::from(hw_chid);
-                if !self.rd32_checked(reg).is_some_and(|cur| (cur & 1) == 0) {
+                if !self
+                    .rd32_checked(reg)
+                    .filter(|&cur| cur >> 20 != 0xbad)
+                    .is_some_and(|cur| (cur & 1) == 0)
+                {
                     Self::bit_set(&mut attempted_enable, idx);
                     all_ok = false;
                     break;
@@ -1931,13 +1937,21 @@ impl LiveEngine {
         };
         let was_counted =
             (prev & 1) != 0 || self.maxwell_default_pts.as_slice()[slot_idx].has_pending_clear(pte_idx);
-        if self.pramin_write64_ok(pte_addr, pte) {
-            let s = &mut self.maxwell_default_pts.as_mut_slice()[slot_idx];
-            let _ = s.remove_pending_clear(pte_idx);
-            if !was_counted {
-                s.active_ptes = s.active_ptes.saturating_add(1);
+        match self.pramin_write64_checked(pte_addr, pte) {
+            Ok(()) => {
+                let s = &mut self.maxwell_default_pts.as_mut_slice()[slot_idx];
+                let _ = s.remove_pending_clear(pte_idx);
+                if !was_counted {
+                    s.active_ptes = s.active_ptes.saturating_add(1);
+                }
+                return DefaultPteWriteRes::Written;
             }
-            return DefaultPteWriteRes::Written;
+            Err((_, false)) => {
+                // Confirmed no-store failure before writing either PTE word: preserve the
+                // original valid PTE and its live count intact.
+                return DefaultPteWriteRes::ReadFailed;
+            }
+            Err((_, true)) => {}
         }
         let cleared_self = self.pramin_write64_ok(pte_addr, 0);
         let s = &mut self.maxwell_default_pts.as_mut_slice()[slot_idx];
@@ -2777,8 +2791,15 @@ impl LiveEngine {
                                 s.active_ptes = s.active_ptes.saturating_sub(1);
                             }
                         } else {
-                            self.maxwell_default_pts.as_mut_slice()[pos]
-                                .record_pending_clear(pte_idx_u16);
+                            let s = &mut self.maxwell_default_pts.as_mut_slice()[pos];
+                            if (prev & 1) != 0 || was_pending {
+                                s.record_pending_clear(pte_idx_u16);
+                            } else {
+                                // Uncounted sparse restore write may have partially updated the
+                                // PTE; keep the table attached without double-decrementing
+                                // `active_ptes` on a later unmap.
+                                s.uncertain = true;
+                            }
                             all_ok = false;
                         }
                     }
@@ -4800,7 +4821,9 @@ impl LiveEngine {
                         let eng_rl_reg = 0x2284u64 + 8 * (rl as u64);
                         let mut pending_clear = false;
                         for _ in 0..50_000 {
-                            let Some(v) = self.rd32_checked(eng_rl_reg) else {
+                            let Some(v) =
+                                self.rd32_checked(eng_rl_reg).filter(|&v| v >> 20 != 0xbad)
+                            else {
                                 break;
                             };
                             if v & (1 << 20) == 0 {
@@ -6917,7 +6940,11 @@ impl Engine for LiveEngine {
         }
         let eng_rl_reg = 0x2284u64 + 8 * u64::from(runlist);
         let cleared = runlist_wait_loop(
-            || self.rd32(eng_rl_reg),
+            || {
+                self.rd32_checked(eng_rl_reg)
+                    .filter(|&v| v >> 20 != 0xbad)
+                    .unwrap_or(u32::MAX)
+            },
             || unsafe { nv_rs_os_busy_us(1) },
         );
         if cleared {
@@ -6935,8 +6962,10 @@ impl Engine for LiveEngine {
         let rl = runlist as usize;
         if self.runlist_pending[rl][0] || self.runlist_pending[rl][1] {
             let eng_rl_reg = 0x2284u64 + 8 * u64::from(runlist);
-            let v = self.rd32(eng_rl_reg);
-            if v == u32::MAX || (v & (1 << 20)) != 0 {
+            let Some(v) = self.rd32_checked(eng_rl_reg).filter(|&v| v >> 20 != 0xbad) else {
+                return NvStatus(0x65);
+            };
+            if (v & (1 << 20)) != 0 {
                 return NvStatus(0x65);
             }
             self.runlist_pending[rl] = [false; 2];
@@ -7963,6 +7992,12 @@ impl LiveEnginePool {
         self.engines
             .iter()
             .any(|e| e.active && e.fault_ring.enabled)
+    }
+
+    pub fn is_fault_buffer_enabled_for_gpu(&self, gpu_id: u32) -> bool {
+        self.engines
+            .iter()
+            .any(|e| e.active && e.gpu_id == gpu_id && e.fault_ring.enabled)
     }
 
     pub fn service_all_replayable_faults(

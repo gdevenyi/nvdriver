@@ -77,8 +77,17 @@ struct Mock {
     /// `pin_external_for_kept_va_space`.
     pinned_externals: Vec<(u64, u32, u32)>,
     /// Retained semaphore pools `(base, pending_tree_tokens)` awaiting unmap/retirement
-    /// confirmation before `pool_free`.
+    /// confirmation before `pool_free` (projection of `retained_pool_entries` for assertions).
     retained_pools: Vec<(u64, Vec<u64>)>,
+    /// Monotonic allocation ID generator so two semaphore pools at the same VA have distinct
+    /// backend identities (matching `uvm_node.rs` slots).
+    next_pool_id: u64,
+    /// Currently live (not yet freed/disowned) semaphore pools `(pool_id, base)`.
+    active_pools: Vec<(u64, u64)>,
+    /// Authoritative retained semaphore pool entries `(pool_id, base, pending_tree_tokens)`.
+    retained_pool_entries: Vec<(u64, u64, Vec<u64>)>,
+    /// Log of freed semaphore pools `(pool_id, base)` in release order.
+    freed_pool_ids: Vec<(u64, u64)>,
 }
 
 struct MockTree {
@@ -87,11 +96,31 @@ struct MockTree {
     keep_channel_mappings: bool,
     /// `[start, end)` of each mapping.
     mapped: Vec<(u64, u64)>,
-    /// Semaphore pool bases currently mapped in this tree's page tables.
-    pool_bases: Vec<u64>,
+    /// Semaphore pool `(pool_id, base)` pairs currently mapped in this tree's page tables.
+    pool_mappings: Vec<(u64, u64)>,
+}
+
+impl MockTree {
+    fn has_pool_base(&self, base: u64) -> bool {
+        self.pool_mappings.iter().any(|&(_, b)| b == base)
+    }
 }
 
 impl Mock {
+    fn sync_retained_pools(&mut self) {
+        self.retained_pools = self
+            .retained_pool_entries
+            .iter()
+            .map(|(_, b, p)| (*b, p.clone()))
+            .collect();
+    }
+    fn active_pool_id(&self, base: u64) -> Option<u64> {
+        self.active_pools
+            .iter()
+            .rev()
+            .find(|&&(_, b)| b == base)
+            .map(|&(id, _)| id)
+    }
     fn tree(&mut self, token: u64) -> Option<&mut MockTree> {
         self.trees.iter_mut().find(|tree| tree.token == token)
     }
@@ -101,15 +130,18 @@ impl Mock {
     fn retire_kept_tree(&mut self, token: u64) {
         self.trees.retain(|tree| tree.token != token);
         let mut freed = Vec::new();
-        self.retained_pools.retain_mut(|(pool_base, pending)| {
-            pending.retain(|&t| t != token);
-            if pending.is_empty() {
-                freed.push(*pool_base);
-                return false;
-            }
-            true
-        });
-        for pool_base in freed {
+        self.retained_pool_entries
+            .retain_mut(|(pool_id, pool_base, pending)| {
+                pending.retain(|&t| t != token);
+                if pending.is_empty() {
+                    freed.push((*pool_id, *pool_base));
+                    return false;
+                }
+                true
+            });
+        self.sync_retained_pools();
+        for (pool_id, pool_base) in freed {
+            self.freed_pool_ids.push((pool_id, pool_base));
             self.log.push(format!("pool_free {pool_base:x}"));
         }
     }
@@ -176,7 +208,7 @@ impl Backend for Mock {
                 hold: TreeHold::Normal,
                 keep_channel_mappings: false,
                 mapped: Vec::new(),
-                pool_bases: Vec::new(),
+                pool_mappings: Vec::new(),
             });
             Ok(token)
         } else {
@@ -193,15 +225,18 @@ impl Backend for Mock {
         self.log.push(format!("destroy_gpu_va_space {token:x}"));
         self.trees.retain(|tree| tree.token != token);
         let mut freed = Vec::new();
-        self.retained_pools.retain_mut(|(pool_base, pending)| {
-            pending.retain(|&t| t != token);
-            if pending.is_empty() {
-                freed.push(*pool_base);
-                return false;
-            }
-            true
-        });
-        for pool_base in freed {
+        self.retained_pool_entries
+            .retain_mut(|(pool_id, pool_base, pending)| {
+                pending.retain(|&t| t != token);
+                if pending.is_empty() {
+                    freed.push((*pool_id, *pool_base));
+                    return false;
+                }
+                true
+            });
+        self.sync_retained_pools();
+        for (pool_id, pool_base) in freed {
+            self.freed_pool_ids.push((pool_id, pool_base));
             self.log.push(format!("pool_free {pool_base:x}"));
         }
         Ok(())
@@ -464,7 +499,12 @@ impl Backend for Mock {
         Ok(())
     }
     fn semaphore_pool_alloc(&mut self, base: u64, length: u64) -> Result<NvStatus, Unavailable> {
-        Ok(self.step("pool_alloc", format!("pool_alloc {base:x} {length:x}")))
+        let st = self.step("pool_alloc", format!("pool_alloc {base:x} {length:x}"));
+        if st == status::OK {
+            self.next_pool_id += 1;
+            self.active_pools.push((self.next_pool_id, base));
+        }
+        Ok(st)
     }
     fn semaphore_pool_map_kernel(&mut self, base: u64, gpu: u8) -> Result<NvStatus, Unavailable> {
         Ok(self.step("pool_map_kernel", format!("pool_map_kernel {base:x} {gpu}")))
@@ -477,19 +517,24 @@ impl Backend for Mock {
         cacheable: bool,
     ) -> Result<SemaphorePoolMapOutcome, Unavailable> {
         let entry = format!("pool_map_user {base:x} {token:x} {protection:?} {cacheable}");
+        let pool_id = self.active_pool_id(base).unwrap_or(0);
         if let Some((fail_token, st, rollback_unconfirmed)) = self.fail_pool_map_user_on_token {
             if fail_token == token {
                 self.log.push(entry);
                 if rollback_unconfirmed {
-                    if let Some((_, pending)) =
-                        self.retained_pools.iter_mut().find(|(b, _)| *b == base)
+                    if let Some((_, _, pending)) = self
+                        .retained_pool_entries
+                        .iter_mut()
+                        .find(|(id, b, _)| *id == pool_id && *b == base)
                     {
                         if !pending.contains(&token) {
                             pending.push(token);
                         }
                     } else {
-                        self.retained_pools.push((base, vec![token]));
+                        self.retained_pool_entries
+                            .push((pool_id, base, vec![token]));
                     }
+                    self.sync_retained_pools();
                     return Ok(SemaphorePoolMapOutcome::FailedRollbackUnconfirmed(st));
                 }
                 return Ok(SemaphorePoolMapOutcome::FailedRollbackConfirmed(st));
@@ -498,8 +543,8 @@ impl Backend for Mock {
         let st = self.step("pool_map_user", entry);
         if st == status::OK {
             if let Some(tree) = self.tree(token) {
-                if !tree.pool_bases.contains(&base) {
-                    tree.pool_bases.push(base);
+                if !tree.pool_mappings.contains(&(pool_id, base)) {
+                    tree.pool_mappings.push((pool_id, base));
                 }
             }
             Ok(SemaphorePoolMapOutcome::Mapped)
@@ -516,24 +561,38 @@ impl Backend for Mock {
         {
             return Err(Unavailable("va-space-held"));
         }
+        let active_id = self.active_pool_id(base);
         if let Some(tree) = self.tree(token) {
-            tree.pool_bases.retain(|&b| b != base);
+            if let Some(aid) = active_id {
+                tree.pool_mappings
+                    .retain(|&(id, b)| !(id == aid && b == base));
+            } else {
+                tree.pool_mappings.retain(|&(_, b)| b != base);
+            }
         }
         if self.fail_pool_unmap_user_on_token == Some(token) {
             return Err(Unavailable("tlb-invalidate-failed"));
         }
         let mut freed = Vec::new();
-        self.retained_pools.retain_mut(|(pool_base, pending)| {
-            if *pool_base == base {
-                pending.retain(|&t| t != token);
-                if pending.is_empty() {
-                    freed.push(*pool_base);
-                    return false;
+        self.retained_pool_entries
+            .retain_mut(|(pool_id, pool_base, pending)| {
+                let matches = *pool_base == base
+                    && match active_id {
+                        Some(aid) => *pool_id == aid,
+                        None => pending.contains(&token),
+                    };
+                if matches {
+                    pending.retain(|&t| t != token);
+                    if pending.is_empty() {
+                        freed.push((*pool_id, *pool_base));
+                        return false;
+                    }
                 }
-            }
-            true
-        });
-        for pool_base in freed {
+                true
+            });
+        self.sync_retained_pools();
+        for (pool_id, pool_base) in freed {
+            self.freed_pool_ids.push((pool_id, pool_base));
             self.log.push(format!("pool_free {pool_base:x}"));
         }
         Ok(())
@@ -543,28 +602,37 @@ impl Backend for Mock {
     }
     /// As `KernelUvmBackend::semaphore_pool_free`:
     /// - Held/kept trees stay pending without being unmapped.
-    /// - Non-held trees that map `base` (or were already pending) are unmapped and TLB-flushed;
-    ///   unconfirmed invalidations stay pending so retiring a held sibling can never free
-    ///   backing still reachable through a non-held tree.
+    /// - Non-held trees that map this specific pool allocation (or were already pending for it)
+    ///   are unmapped and TLB-flushed; unconfirmed invalidations stay pending so retiring a held
+    ///   sibling can never free backing still reachable through a non-held tree.
+    /// - Distinct pool allocations that reuse the same VA have distinct `pool_id`s so freeing a
+    ///   new pool never inherits an earlier detached kept tree's retained dependencies.
     ///
     /// Returns `Ok(true)` when retained on at least one still-attached (non-kept) tree.
     fn semaphore_pool_free(&mut self, base: u64) -> Result<bool, Unavailable> {
-        let mut pending: Vec<u64> = self
-            .retained_pools
+        let pool_id = self
+            .active_pools
             .iter()
-            .find(|(b, _)| *b == base)
-            .map(|(_, p)| p.clone())
+            .rposition(|&(_, b)| b == base)
+            .map(|pos| self.active_pools.remove(pos).0)
+            .unwrap_or(0);
+        let mut pending: Vec<u64> = self
+            .retained_pool_entries
+            .iter()
+            .find(|(id, b, _)| *id == pool_id && *b == base)
+            .map(|(_, _, p)| p.clone())
             .unwrap_or_default();
         for tree in &mut self.trees {
             let was_pending = pending.contains(&tree.token);
-            let had_mapped = tree.pool_bases.contains(&base);
+            let had_mapped = tree.pool_mappings.contains(&(pool_id, base));
             if tree.hold.keeps_memory() {
                 if (had_mapped || was_pending) && !pending.contains(&tree.token) {
                     pending.push(tree.token);
                 }
                 continue;
             }
-            tree.pool_bases.retain(|&b| b != base);
+            tree.pool_mappings
+                .retain(|&(id, b)| !(id == pool_id && b == base));
             if had_mapped || was_pending {
                 if self.fail_pool_unmap_user_on_token == Some(tree.token) {
                     if !pending.contains(&tree.token) {
@@ -576,11 +644,17 @@ impl Backend for Mock {
             }
         }
         if !pending.is_empty() {
-            if let Some((_, existing)) = self.retained_pools.iter_mut().find(|(b, _)| *b == base) {
+            if let Some((_, _, existing)) = self
+                .retained_pool_entries
+                .iter_mut()
+                .find(|(id, b, _)| *id == pool_id && *b == base)
+            {
                 *existing = pending.clone();
             } else {
-                self.retained_pools.push((base, pending.clone()));
+                self.retained_pool_entries
+                    .push((pool_id, base, pending.clone()));
             }
+            self.sync_retained_pools();
             self.log.push(format!("pool_disown {base:x}"));
             let retained_on_attached = pending.iter().any(|&tok| {
                 self.trees
@@ -589,7 +663,10 @@ impl Backend for Mock {
             });
             Ok(retained_on_attached)
         } else {
-            self.retained_pools.retain(|(b, _)| *b != base);
+            self.retained_pool_entries
+                .retain(|(id, b, _)| !(*id == pool_id && *b == base));
+            self.sync_retained_pools();
+            self.freed_pool_ids.push((pool_id, base));
             self.log.push(format!("pool_free {base:x}"));
             Ok(false)
         }
@@ -605,9 +682,9 @@ impl Backend for Mock {
         gpu_va_space: u64,
     ) -> SemaphorePoolRetention {
         let is_pending = self
-            .retained_pools
+            .retained_pool_entries
             .iter()
-            .any(|(b, pending)| *b == base && pending.contains(&gpu_va_space));
+            .any(|(_, b, pending)| *b == base && pending.contains(&gpu_va_space));
         if !is_pending {
             return SemaphorePoolRetention::None;
         }
@@ -627,16 +704,30 @@ impl Backend for Mock {
         pending_trees: &[u64],
     ) -> Result<(), Unavailable> {
         self.log.push(format!("pool_retain {base:x}"));
-        if let Some((_, existing)) = self.retained_pools.iter_mut().find(|(b, _)| *b == base) {
+        let pool_id = self
+            .active_pools
+            .iter()
+            .rposition(|&(_, b)| b == base)
+            .map(|pos| self.active_pools.remove(pos).0)
+            .unwrap_or(0);
+        if let Some((_, _, existing)) = self
+            .retained_pool_entries
+            .iter_mut()
+            .find(|(id, b, _)| *id == pool_id && *b == base)
+        {
             for &token in pending_trees {
                 if !existing.contains(&token) {
                     existing.push(token);
                 }
             }
+            self.sync_retained_pools();
         } else if pending_trees.is_empty() {
+            self.freed_pool_ids.push((pool_id, base));
             self.log.push(format!("pool_free {base:x}"));
         } else {
-            self.retained_pools.push((base, pending_trees.to_vec()));
+            self.retained_pool_entries
+                .push((pool_id, base, pending_trees.to_vec()));
+            self.sync_retained_pools();
         }
         Ok(())
     }
@@ -7435,9 +7526,9 @@ fn semaphore_pool_free_tracks_non_held_mapped_trees_across_held_sibling_retireme
     // Map two pools onto both GPUs: 0x3500_0000 (GPU B fails flush) and 0x3600_0000 (GPU B flushes).
     assert_eq!(pool(&mut file, &mut mock, 0x3500_0000, 0x1000, &[], 0), 0);
     assert_eq!(pool(&mut file, &mut mock, 0x3600_0000, 0x1000, &[], 0), 0);
-    assert!(mock.tree(0x101).unwrap().pool_bases.contains(&0x3500_0000));
-    assert!(mock.tree(0x102).unwrap().pool_bases.contains(&0x3500_0000));
-    assert!(mock.tree(0x102).unwrap().pool_bases.contains(&0x3600_0000));
+    assert!(mock.tree(0x101).unwrap().has_pool_base(0x3500_0000));
+    assert!(mock.tree(0x102).unwrap().has_pool_base(0x3500_0000));
+    assert!(mock.tree(0x102).unwrap().has_pool_base(0x3600_0000));
 
     // Hold GPU A via an unconfirmed channel stop while GPU B stays normal.
     mock.channels = vec![(0x60, Some(5), vec![resource(0, 0x1000, 0x2000, 0x1000)])];
@@ -7492,7 +7583,7 @@ fn semaphore_pool_free_tracks_non_held_mapped_trees_across_held_sibling_retireme
         0
     );
     assert!(
-        !mock.tree(0x102).unwrap().pool_bases.contains(&0x3600_0000),
+        !mock.tree(0x102).unwrap().has_pool_base(0x3600_0000),
         "non-held GPU B must be unmapped immediately during UVM_FREE"
     );
     assert_eq!(
@@ -7693,8 +7784,8 @@ fn detached_kept_tree_does_not_retain_later_pools_and_detach_respects_backend_he
     // so freeing it on GPU B MUST immediately free backing (`pool_free 39000000`) and NOT retain
     // it for kept tree `0x101`.
     assert_eq!(pool(&mut file, &mut mock, 0x3900_0000, 0x1000, &[], 0), 0);
-    assert!(!mock.tree(0x101).unwrap().pool_bases.contains(&0x3900_0000));
-    assert!(mock.tree(0x102).unwrap().pool_bases.contains(&0x3900_0000));
+    assert!(!mock.tree(0x101).unwrap().has_pool_base(0x3900_0000));
+    assert!(mock.tree(0x102).unwrap().has_pool_base(0x3900_0000));
     mock.taken();
     assert_eq!(
         range(&mut file, &mut mock, ioctl::UVM_FREE, 0x3900_0000, 0x1000),
@@ -7779,7 +7870,7 @@ fn detached_kept_tree_does_not_retain_later_pools_and_detach_respects_backend_he
     // MUST NOT call `pool_unmap_user`, and MUST keep the live pool mapping intact on the kept tree.
     let (mut file2, mut mock2) = ready();
     assert_eq!(pool(&mut file2, &mut mock2, 0x3c00_0000, 0x1000, &[], 0), 0);
-    assert!(mock2.tree(0x101).unwrap().pool_bases.contains(&0x3c00_0000));
+    assert!(mock2.tree(0x101).unwrap().has_pool_base(0x3c00_0000));
     mock2.tree(0x101).unwrap().hold = TreeHold::Unstopped;
     mock2.taken();
     assert_eq!(
@@ -7804,7 +7895,85 @@ fn detached_kept_tree_does_not_retain_later_pools_and_detach_respects_backend_he
         "live-only backend-Held detach must call keep_gpu_va_space: {log_live_only:?}"
     );
     assert!(
-        mock2.tree(0x101).unwrap().pool_bases.contains(&0x3c00_0000),
+        mock2.tree(0x101).unwrap().has_pool_base(0x3c00_0000),
         "live-only backend-Held detach must leave pool mapping intact on kept tree"
     );
+}
+
+#[test]
+fn reused_va_semaphore_pool_after_detached_kept_tree_frees_immediately_while_old_stays_retained() {
+    let (mut file, mut mock) = ready();
+    assert_eq!(register_gpu(&mut file, &mut mock, &UUID_B).0, 0);
+    assert_eq!(register_va_space(&mut file, &mut mock, &UUID_B), 0);
+
+    // Pool #1 at `reused_va` is mapped on both GPU A (0x101) and GPU B (0x102).
+    let reused_va = 0x3d00_0000u64;
+    assert_eq!(pool(&mut file, &mut mock, reused_va, 0x1000, &[], 0), 0);
+    let pool1_id = mock.active_pool_id(reused_va).expect("pool #1 active");
+
+    // Hold GPU A via unconfirmed channel stop and detach it -> Kept tree `0x101`.
+    mock.channels = vec![(0x71, Some(6), vec![resource(0, 0x1000, 0x2000, 0x1000)])];
+    assert_eq!(
+        register_channel(&mut file, &mut mock, &UUID_A, 0x71, 0x4300_0000, 0x10_0000),
+        0
+    );
+    mock.stop_replies = Some([Err(ETIMEDOUT), Err(ETIMEDOUT)]);
+    assert_eq!(unregister_channel(&mut file, &mut mock, 0x71), 0);
+    assert_eq!(
+        call(
+            &mut file,
+            &mut mock,
+            ioctl::UVM_UNREGISTER_GPU_VASPACE,
+            &[(0, &UUID_A)]
+        )
+        .0,
+        0
+    );
+    assert_eq!(mock.tree(0x101).unwrap().hold, TreeHold::Kept);
+
+    // Free Pool #1: GPU B unmaps it, GPU A (Kept) retains Pool #1's backing, and the VA
+    // range `reused_va` becomes available again for a new pool on GPU B.
+    assert_eq!(
+        range(&mut file, &mut mock, ioctl::UVM_FREE, reused_va, 0x1000),
+        0
+    );
+    assert_eq!(
+        mock.retained_pool_entries,
+        vec![(pool1_id, reused_va, vec![0x101])]
+    );
+
+    // Allocate Pool #2 at the EXACT SAME `reused_va` (maps only on GPU B) and free it:
+    // Pool #2's backing MUST free immediately while Pool #1 stays retained on kept tree `0x101`.
+    assert_eq!(pool(&mut file, &mut mock, reused_va, 0x1000, &[], 0), 0);
+    let pool2_id = mock.active_pool_id(reused_va).expect("pool #2 active");
+    assert_ne!(pool2_id, pool1_id);
+    mock.freed_pool_ids.clear();
+    mock.taken();
+    assert_eq!(
+        range(&mut file, &mut mock, ioctl::UVM_FREE, reused_va, 0x1000),
+        0
+    );
+    let log_free_p2 = mock.taken();
+    assert!(
+        log_free_p2.iter().any(|e| e == "pool_free 3d000000"),
+        "new pool at reused VA must free immediately: {log_free_p2:?}"
+    );
+    assert_eq!(
+        mock.freed_pool_ids,
+        vec![(pool2_id, reused_va)],
+        "only pool #2 must be freed immediately"
+    );
+    assert_eq!(
+        mock.retained_pool_entries,
+        vec![(pool1_id, reused_va, vec![0x101])],
+        "pool #1 backing must stay retained until detached tree 0x101 retires"
+    );
+
+    // Retiring kept tree `0x101` finally frees Pool #1.
+    mock.retire_kept_tree(0x101);
+    assert_eq!(
+        mock.freed_pool_ids,
+        vec![(pool2_id, reused_va), (pool1_id, reused_va)]
+    );
+    assert!(mock.retained_pool_entries.is_empty());
 }

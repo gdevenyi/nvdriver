@@ -109,6 +109,7 @@ static DEFINE_MUTEX(nv_rs_unbound_uvm_lock);
 static struct nv_rs_unbound_uvm_gpu nv_rs_unbound_uvm_gpus[NV_RS_MAX_UNBOUND_UVM_GPUS];
 static LIST_HEAD(nv_rs_adopted_uvm_backings);
 static struct nv_rs_deferred_probe nv_rs_deferred_probes[NV_RS_MAX_UNBOUND_UVM_GPUS];
+static struct pci_dev *nv_rs_reprobing_pdev;
 static atomic_t nv_rs_frozen_dma_pinned = ATOMIC_INIT(0);
 static atomic_t nv_rs_driver_exiting = ATOMIC_INIT(0);
 static bool nv_rs_pci_bus_nb_registered;
@@ -177,6 +178,20 @@ static void nv_rs_deferred_probe_add(struct pci_dev *pdev, u32 gpu_id)
     mutex_lock(&nv_rs_unbound_uvm_lock);
     nv_rs_deferred_probe_add_locked(pdev, gpu_id, 0);
     mutex_unlock(&nv_rs_unbound_uvm_lock);
+}
+
+static void nv_rs_deferred_probe_requeue_oom(struct pci_dev *pdev)
+{
+    u32 gpu_id = nv_rs_pdev_gpu_id(pdev);
+    unsigned long backoff = msecs_to_jiffies(100);
+
+    if (!pdev || gpu_id == U32_MAX || atomic_read(&nv_rs_driver_exiting))
+        return;
+    mutex_lock(&nv_rs_unbound_uvm_lock);
+    nv_rs_deferred_probe_add_locked(pdev, gpu_id, backoff);
+    mutex_unlock(&nv_rs_unbound_uvm_lock);
+    if (!atomic_read(&nv_rs_driver_exiting))
+        mod_delayed_work(system_wq, &nv_rs_unbound_uvm_work, backoff);
 }
 
 static void nv_rs_deferred_probe_clear_pdev(struct pci_dev *pdev)
@@ -868,7 +883,11 @@ static void nv_rs_unbound_uvm_work_fn(struct work_struct *work)
             if (!atomic_read(&nv_rs_driver_exiting) &&
                 device_is_registered(&reprobe[i]->dev) &&
                 !pci_dev_is_disconnected(reprobe[i])) {
-                int attach_rc = device_attach(&reprobe[i]->dev);
+                int attach_rc;
+
+                WRITE_ONCE(nv_rs_reprobing_pdev, reprobe[i]);
+                attach_rc = device_attach(&reprobe[i]->dev);
+                WRITE_ONCE(nv_rs_reprobing_pdev, NULL);
                 if (attach_rc < 0 && attach_rc != -EBUSY)
                     dev_warn(&reprobe[i]->dev,
                              "nvidia_rs: deferred probe re-attach failed: %d\n",
@@ -1620,6 +1639,8 @@ static int nv_rs_probe(struct pci_dev *pdev, const struct pci_device_id *id)
         void *freeze_slot = nv_rs_uvm_freeze_slot_alloc();
         if (!freeze_slot) {
             nv_rs_gpu_owner_remove(owner);
+            if (READ_ONCE(nv_rs_reprobing_pdev) == pdev)
+                nv_rs_deferred_probe_requeue_oom(pdev);
             return -ENOMEM;
         }
         nv_rs_gpu_owner_set_freeze_slot(owner, freeze_slot);

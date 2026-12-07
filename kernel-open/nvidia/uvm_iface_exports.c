@@ -314,7 +314,7 @@ static bool nv_rs_uvm_backing_is_frozen_locked(const u8 *uuid, u64 incarnation)
 			continue;
 		if (incarnation == 0)
 			return slot->freeze_unspecified || slot->max_frozen_incarnation != 0;
-		return incarnation <= slot->max_frozen_incarnation;
+		return slot->freeze_unspecified || incarnation <= slot->max_frozen_incarnation;
 	}
 	return false;
 }
