@@ -520,9 +520,10 @@ pub fn send_command(
 /// `exit:` path retires the declared element count all the same (580.178.04, 615.71.09, 620.85.02, 621.73.03), so
 /// elements that arrive between the last read and the retirement are consumed unread. The CPU side of the
 /// reference publishes a record whole (one `msgqTxSubmitBuffers` for all its elements, after the copies); that
-/// GSP-RM does the same is not shown here. Before a production caller uses this receiver (the GA10x drain, not in
-/// this revision), either establish that from the firmware or make an incomplete read non-consuming as
-/// `gsp_transport::recv_rpc_620` does, and record which.
+/// GSP-RM does the same is not shown here. This function stays the reference (its trace is checked against the
+/// compiled 615.71.09 code); the production receiver is [`receive_status_whole`], which leaves an incomplete record
+/// queued and reads it once it is whole, as `gsp_transport::recv_rpc_620` does. The GA10x drain (`ga10x_gsp.rs`,
+/// `recv_gmc`) uses it.
 pub fn receive_status(
     q: &mut Msgq,
     regs: &mut impl Regs,
@@ -605,6 +606,98 @@ pub fn receive_status(
         status = Err(QueueError::Generic);
     }
     status.map(|()| Some(nvdm_type))
+}
+
+/// What [`peek_status`] found at the head of the status queue.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StatusPeek {
+    /// No record (`receive_status` would return `Ok(None)`).
+    Empty,
+    /// The head record declares more elements than GSP has published so far: not read yet, nothing consumed.
+    Incomplete,
+    /// A whole record already marked `MCTP_MAGIC_SEEN` with a header the reference accepts: a stale one the reference
+    /// skips by retiring its elements (the count given).
+    Stale(u32),
+    /// The head record is whole, or its size is out of range (then `receive_status` refuses and retires it).
+    Ready,
+}
+
+/// Not part of the reference: whether the record at the head of the status queue can be handed to
+/// [`receive_status`] without that consuming elements it has not read. Reads the head element's MCTP header and
+/// compares the element count `mctpPayloadSize` declares with the published ones; moves no read pointer and writes
+/// no register. `Err(QueueError::Memory)` when the header copy failed (nothing consumed).
+pub fn peek_status(
+    q: &mut Msgq,
+    regs: &mut impl Regs,
+    mem: &mut impl QueueMem,
+) -> Result<StatusPeek, QueueError> {
+    let Some(off) = q.rx_read_buffer(regs, 0) else {
+        return Ok(StatusPeek::Empty);
+    };
+    let mut hdr = [0u8; 16];
+    if !mem.read_status(off, &mut hdr) {
+        return Err(QueueError::Memory);
+    }
+    let payload = le32(&hdr, 4);
+    if !(ELEMENT_HDR_BYTES..=ELEMENT_SIZE_MAX).contains(&payload) {
+        return Ok(StatusPeek::Ready);
+    }
+    let n = bytes_to_elements(payload);
+    if n > q.rx_available(regs) {
+        return Ok(StatusPeek::Incomplete);
+    }
+    // the reference's header checks, then its stale-record test
+    let (magic, mctp_header, nvdm_header) = (le32(&hdr, 0), le32(&hdr, 8), le32(&hdr, 12));
+    if magic == MCTP_MAGIC_SEEN
+        && mctp_header & 0xf == 1
+        && (nvdm_header >> 8) & 0xffff == MCTP_MSG_HEADER_VENDOR_ID_NV
+    {
+        return Ok(StatusPeek::Stale(n));
+    }
+    Ok(StatusPeek::Ready)
+}
+
+/// What [`receive_status_whole`] found.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Received {
+    /// A record was read into `staging` and retired: its NVDM type.
+    Record(u8),
+    /// The queue is empty.
+    Empty,
+    /// The head record is not yet published whole: left queued, nothing consumed.
+    Incomplete,
+}
+
+/// Not part of the reference: [`receive_status`] for production callers. Every new head of the queue is checked with
+/// [`peek_status`] before anything of it is consumed: stale (`MCTP_MAGIC_SEEN`) records are retired here, as the
+/// reference retires them (16 skipped, the 17th retired with `InvalidData`), and `receive_status` is called only for
+/// a whole, unseen head, so it neither skips into nor retires a record whose elements are still being published.
+pub fn receive_status_whole(
+    q: &mut Msgq,
+    regs: &mut impl Regs,
+    mem: &mut impl QueueMem,
+    staging: &mut [u8],
+) -> Result<Received, QueueError> {
+    let mut seen_ignores = 16u32;
+    loop {
+        match peek_status(q, regs, mem)? {
+            StatusPeek::Empty => return Ok(Received::Empty),
+            StatusPeek::Incomplete => return Ok(Received::Incomplete),
+            StatusPeek::Stale(n) => {
+                if q.rx_mark_consumed(regs, n) < 0 {
+                    return Err(QueueError::Generic);
+                }
+                if seen_ignores == 0 {
+                    return Err(QueueError::InvalidData);
+                }
+                seen_ignores -= 1;
+            }
+            StatusPeek::Ready => {
+                return receive_status(q, regs, mem, staging)
+                    .map(|r| r.map_or(Received::Empty, Received::Record));
+            }
+        }
+    }
 }
 
 #[cfg(test)]
