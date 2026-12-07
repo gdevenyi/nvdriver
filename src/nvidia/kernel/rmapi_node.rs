@@ -815,11 +815,60 @@ pub(crate) unsafe fn commit_uvm_quarantine_pin(
     }
 }
 
+/// Commits a pre-reserved independent backing reference (`live_mapping: true`) for a newly
+/// established UVM external mapping `(gpu_va_space, base, length)` against `(quarantine_gpu,
+/// incarnation)`. Never skips on `SkipQuiesced` so an open UVM mapping stays pinned across
+/// GPU runtime suspend/resume until `unmap_external` confirms or the page tree is destroyed.
+/// Caller holds `nv_rs_rmapi_node_lock`.
+#[cfg(not(nv_rs_edu_guest))]
+#[allow(clippy::too_many_arguments)]
+pub(crate) unsafe fn commit_uvm_live_mapping_pin(
+    res: nv_rs_core::rmapi::memory::DmaPinReservation,
+    quarantine_gpu: u32,
+    incarnation: u64,
+    gpu_va_space: u64,
+    base: u64,
+    length: u64,
+    client: u32,
+    handle: u32,
+) {
+    unsafe {
+        let ptr = RMAPI_NODE_PTR;
+        if ptr.is_null() {
+            return;
+        }
+        let node = &mut *ptr;
+        let frozen = matches!(
+            classify_uvm_quarantine_pin(quarantine_gpu, incarnation),
+            UvmQuarantinePinPolicy::Commit { frozen: true }
+        );
+        let (mem_h, _) = node.classes.resolve_memory_with_offset(client, handle);
+        if let Some(obj) = node.classes.memory.find(client, mem_h) {
+            node.classes
+                .memory
+                .pin_object_for_uvm_live_mapping_incarnation(
+                    quarantine_gpu,
+                    incarnation,
+                    frozen,
+                    nv_rs_core::rmapi::memory::UvmPinRange {
+                        gpu_va_space,
+                        base,
+                        length,
+                    },
+                    obj,
+                    res,
+                );
+        } else {
+            node.classes.memory.release_dma_pin_reservation(res);
+        }
+    }
+}
+
 /// Commits a pre-reserved UVM quarantine pin owned by the specific UVM external mapping range
-/// `(gpu_va_space, base, length)` against `(quarantine_gpu, incarnation)`, applying the
-/// incarnation quiescence/freeze check atomically under `nv_rs_rmapi_node_lock` so a late
-/// failed unmap for a stopped incarnation never leaves an unreachable unfrozen pin and a
-/// surviving pre-removal tree cannot be dropped by a replacement attachment at the same BDF.
+/// `(gpu_va_space, base, length)` against `(quarantine_gpu, incarnation)`, converting any
+/// overlapping independent `uvm_live_mapping: true` pin to a quarantine pin (even if `(client,
+/// handle)` was already freed) or pinning `fallback_obj` if uncovered. Applies the incarnation
+/// quiescence/freeze check atomically under `nv_rs_rmapi_node_lock`.
 /// Caller holds `nv_rs_rmapi_node_lock`.
 #[cfg(not(nv_rs_edu_guest))]
 #[allow(clippy::too_many_arguments)]
@@ -841,65 +890,118 @@ pub(crate) unsafe fn commit_uvm_quarantine_pin_for_range(
         let node = &mut *ptr;
         let frozen = match classify_uvm_quarantine_pin(quarantine_gpu, incarnation) {
             UvmQuarantinePinPolicy::SkipQuiesced => {
+                node.classes.memory.demote_uvm_live_pins_for_range(
+                    quarantine_gpu,
+                    incarnation,
+                    gpu_va_space,
+                    base,
+                    length,
+                );
                 node.classes.memory.release_dma_pin_reservation(res);
                 return;
             }
             UvmQuarantinePinPolicy::Commit { frozen } => frozen,
         };
-        let (mem_h, _) = node.classes.resolve_memory_with_offset(client, handle);
-        if let Some(obj) = node.classes.memory.find(client, mem_h) {
-            node.classes
-                .memory
-                .pin_object_for_uvm_range_quarantine_incarnation(
-                    quarantine_gpu,
-                    incarnation,
-                    frozen,
-                    nv_rs_core::rmapi::memory::UvmPinRange {
-                        gpu_va_space,
-                        base,
-                        length,
-                    },
-                    obj,
-                    res,
-                );
+        let fallback_obj = if client != 0 && handle != 0 {
+            let (mem_h, _) = node.classes.resolve_memory_with_offset(client, handle);
+            node.classes.memory.find(client, mem_h)
         } else {
-            node.classes.memory.release_dma_pin_reservation(res);
-        }
+            None
+        };
+        node.classes.memory.quarantine_uvm_live_range_or_pin(
+            quarantine_gpu,
+            incarnation,
+            frozen,
+            nv_rs_core::rmapi::memory::UvmPinRange {
+                gpu_va_space,
+                base,
+                length,
+            },
+            fallback_obj,
+            res,
+        );
     }
 }
 
-/// Infallibly pins `(client, handle)`'s backing against `(quarantine_gpu, incarnation)`
-/// when a UVM page tree is kept whole (unstopped channel or unconfirmed teardown during
-/// `remove_gpu_va_space` / file close), falling back to an in-place inline quarantine pin on
-/// the live `memory::Object` under OOM so a kept page tree never retains live PTEs to an
-/// unreferenced RM memory object. Caller holds `nv_rs_rmapi_node_lock`.
+/// Ensures external mapping `[base, base + length)` in `gpu_va_space` is pinned against
+/// `(quarantine_gpu, incarnation)` before `keep_gpu_va_space` detaches the page tree and file
+/// bookkeeping drops its external-map ledger. Promotes independent `live_mapping` pins
+/// established by `map_external` (succeeding even after `(client, handle)` was freed) or falls
+/// back to an infallible pin on the live RM handle. Returns `true` iff the range is covered by
+/// a valid pin or the incarnation is already confirmed quiesced.
+/// Caller holds `nv_rs_rmapi_node_lock`.
 #[cfg(not(nv_rs_edu_guest))]
-pub(crate) unsafe fn commit_uvm_quarantine_pin_infallible(
+#[allow(clippy::too_many_arguments)]
+pub(crate) unsafe fn commit_uvm_external_pin_for_kept_va_space(
     quarantine_gpu: u32,
     incarnation: u64,
+    gpu_va_space: u64,
+    base: u64,
+    length: u64,
     client: u32,
     handle: u32,
+) -> bool {
+    unsafe {
+        let ptr = RMAPI_NODE_PTR;
+        if ptr.is_null() {
+            return false;
+        }
+        let node = &mut *ptr;
+        let frozen = match classify_uvm_quarantine_pin(quarantine_gpu, incarnation) {
+            UvmQuarantinePinPolicy::SkipQuiesced => {
+                node.classes.memory.demote_uvm_live_pins_for_range(
+                    quarantine_gpu,
+                    incarnation,
+                    gpu_va_space,
+                    base,
+                    length,
+                );
+                return true;
+            }
+            UvmQuarantinePinPolicy::Commit { frozen } => frozen,
+        };
+        let mem_h = if client != 0 && handle != 0 {
+            node.classes.resolve_memory_with_offset(client, handle).0
+        } else {
+            0
+        };
+        node.classes
+            .memory
+            .promote_uvm_external_range_for_kept_va_space(
+                quarantine_gpu,
+                incarnation,
+                frozen,
+                gpu_va_space,
+                base,
+                length,
+                client,
+                mem_h,
+            )
+    }
+}
+
+/// Releases all non-frozen UVM backing pins (both live and quarantined) owned by
+/// `(quarantine_gpu, incarnation, gpu_va_space)` once that page tree is destroyed/retired,
+/// freeing backing only if no remaining reference exists. Caller holds `nv_rs_rmapi_node_lock`.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn release_uvm_pins_for_va_space(
+    quarantine_gpu: u32,
+    incarnation: u64,
+    gpu_va_space: u64,
 ) {
     unsafe {
         let ptr = RMAPI_NODE_PTR;
         if ptr.is_null() {
             return;
         }
-        let frozen = match classify_uvm_quarantine_pin(quarantine_gpu, incarnation) {
-            UvmQuarantinePinPolicy::SkipQuiesced => return,
-            UvmQuarantinePinPolicy::Commit { frozen } => frozen,
-        };
         let node = &mut *ptr;
-        let (mem_h, _) = node.classes.resolve_memory_with_offset(client, handle);
-        node.classes
-            .memory
-            .pin_object_for_gpu_quarantine_infallible(
-                client,
-                mem_h,
-                quarantine_gpu,
-                incarnation,
-                frozen,
-            );
+        let mut os = KernelOs;
+        node.classes.memory.release_uvm_pins_for_va_space(
+            quarantine_gpu,
+            incarnation,
+            gpu_va_space,
+            &mut os,
+        );
     }
 }
 
@@ -2763,7 +2865,11 @@ pub(crate) unsafe fn deactivate_runtime(pci: *mut core::ffi::c_void) -> bool {
         nv_rs_rm_api_unlock();
         unsafe extern "C" {
             fn nv_rs_rmapi_revoke_runtime_userd(gpu_id: u32, pm_lost: bool);
-            fn nv_rs_uvm_release_retained_backing_uuid(uuid: *const u8, incarnation: u64);
+            fn nv_rs_uvm_release_retained_backing_uuid(
+                gpu_id: u32,
+                uuid: *const u8,
+                incarnation: u64,
+            );
             fn nv_rs_pci_release_adopted_quiesced_uuids(gpu_id: u32);
         }
         nv_rs_rmapi_revoke_runtime_userd(gpu_id, false);
@@ -2807,18 +2913,18 @@ pub(crate) unsafe fn deactivate_runtime(pci: *mut core::ffi::c_void) -> bool {
                 facts.video = None;
             }
         }
+        if quiesced && crate::uvm_node::has_kept_trees() {
+            unsafe extern "C" {
+                fn nv_rs_uvm_reclaim_kept_trees_rmapi_locked();
+            }
+            nv_rs_uvm_reclaim_kept_trees_rmapi_locked();
+        }
         nv_rs_rmapi_node_unlock();
         if quiesced {
             if let Some(uuid) = gpu_uuid {
-                nv_rs_uvm_release_retained_backing_uuid(uuid.as_ptr(), incarnation);
+                nv_rs_uvm_release_retained_backing_uuid(gpu_id, uuid.as_ptr(), incarnation);
             }
             nv_rs_pci_release_adopted_quiesced_uuids(gpu_id);
-            if crate::uvm_node::has_kept_trees() {
-                unsafe extern "C" {
-                    fn nv_rs_uvm_schedule_deferred_drain();
-                }
-                nv_rs_uvm_schedule_deferred_drain();
-            }
         }
         nv_rs_rm_api_lock();
         if quiesced {
@@ -3471,13 +3577,13 @@ pub unsafe extern "C" fn nv_rs_rmapi_mark_gpu_quiesced(
                     .release_pending_dma_for_gpu(gpu_id, &mut os);
             }
         }
-        nv_rs_rmapi_node_unlock();
         if rc > 0 && crate::uvm_node::has_kept_trees() {
             unsafe extern "C" {
-                fn nv_rs_uvm_schedule_deferred_drain();
+                fn nv_rs_uvm_reclaim_kept_trees_rmapi_locked();
             }
-            nv_rs_uvm_schedule_deferred_drain();
+            nv_rs_uvm_reclaim_kept_trees_rmapi_locked();
         }
+        nv_rs_rmapi_node_unlock();
         rc
     }
 }

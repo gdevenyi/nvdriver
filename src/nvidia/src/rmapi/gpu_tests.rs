@@ -22390,6 +22390,19 @@ mod pr10_tests {
             classes.find_dma_map(client, dma, mem, va).unwrap().space_id,
             10
         );
+        let found_10 = classes
+            .find_dma_map_for_root(
+                client,
+                dma,
+                mem,
+                va,
+                0x1002,
+                memory::DmaRoot::DeviceDefaultSpace(10),
+            )
+            .expect("must find matching root 10's unfrozen record");
+        assert_eq!(found_10.gpu, 0x1002);
+        assert_eq!(found_10.space_id, 10);
+        assert!(!found_10.permanently_frozen);
         let found = classes
             .find_dma_map_for_root(
                 client,

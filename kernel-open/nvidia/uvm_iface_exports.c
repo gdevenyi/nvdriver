@@ -21,7 +21,10 @@ extern u32 nv_rs_uvm_iface_register_gpu(const u8 *uuid, void *out_info);
 extern void nv_rs_uvm_iface_unregister_gpu(const u8 *uuid);
 extern u64 nv_rs_uvm_bridge_gpu_incarnation(const u8 *uuid);
 extern bool nv_rs_uvm_bridge_gpu_is_quiesced(const u8 *uuid, u64 incarnation);
+extern bool nv_rs_uvm_bridge_gpu_is_quiesced_for_gpu(u32 gpu_id, const u8 *uuid, u64 incarnation);
 extern bool nv_rs_uvm_bridge_purge_quiesced_channels(const u8 *uuid, u64 incarnation);
+extern bool nv_rs_uvm_bridge_purge_quiesced_channels_for_gpu(u32 gpu_id, const u8 *uuid,
+							     u64 incarnation);
 extern bool nv_rs_uvm_bridge_channel_is_retained(u64 channel);
 extern bool nv_rs_uvm_bridge_channel_is_live(u64 channel, u64 tsg);
 extern u64 nv_rs_uvm_bridge_pop_reclaimed_vas(void);
@@ -119,7 +122,9 @@ EXPORT_SYMBOL(nv_rs_uvm_iface_register_gpu);
 EXPORT_SYMBOL(nv_rs_uvm_iface_unregister_gpu);
 EXPORT_SYMBOL(nv_rs_uvm_bridge_gpu_incarnation);
 EXPORT_SYMBOL(nv_rs_uvm_bridge_gpu_is_quiesced);
+EXPORT_SYMBOL(nv_rs_uvm_bridge_gpu_is_quiesced_for_gpu);
 EXPORT_SYMBOL(nv_rs_uvm_bridge_purge_quiesced_channels);
+EXPORT_SYMBOL(nv_rs_uvm_bridge_purge_quiesced_channels_for_gpu);
 EXPORT_SYMBOL(nv_rs_uvm_bridge_channel_is_retained);
 EXPORT_SYMBOL(nv_rs_uvm_bridge_channel_is_live);
 EXPORT_SYMBOL(nv_rs_uvm_bridge_pop_reclaimed_vas);
@@ -233,7 +238,7 @@ struct nv_rs_frozen_uvm_uuid {
 
 typedef void (*nv_rs_uvm_remove_cb_t)(const u8 *uuid, u64 incarnation);
 typedef void (*nv_rs_uvm_incarnation_cb_t)(const u8 *uuid, u64 incarnation);
-typedef bool (*nv_rs_uvm_quiesce_cb_t)(const u8 *uuid, u64 incarnation);
+typedef bool (*nv_rs_uvm_quiesce_cb_t)(u32 gpu_id, const u8 *uuid, u64 incarnation);
 
 static DEFINE_MUTEX(nv_rs_retained_uvm_lock);
 static LIST_HEAD(nv_rs_retained_uvm_list);
@@ -423,7 +428,7 @@ static bool nv_rs_uvm_has_unfrozen_retained_locked(const u8 *uuid, u64 incarnati
 	return false;
 }
 
-static bool nv_rs_uvm_release_retained_list_uuid(const u8 *uuid, u64 incarnation)
+static bool nv_rs_uvm_release_retained_list_uuid(u32 gpu_id, const u8 *uuid, u64 incarnation)
 {
 	LIST_HEAD(to_free);
 	struct nv_rs_retained_uvm_backing *entry, *tmp;
@@ -436,7 +441,7 @@ static bool nv_rs_uvm_release_retained_list_uuid(const u8 *uuid, u64 incarnation
 	 * reusing the same UUID can never detach an unconfirmed or frozen older attachment's
 	 * retained backing. */
 	mutex_lock(&nv_rs_retained_uvm_lock);
-	if (nv_rs_uvm_bridge_purge_quiesced_channels(uuid, incarnation)) {
+	if (nv_rs_uvm_bridge_purge_quiesced_channels_for_gpu(gpu_id, uuid, incarnation)) {
 		list_for_each_entry_safe(entry, tmp, &nv_rs_retained_uvm_list, node) {
 			bool inc_ok;
 
@@ -452,8 +457,8 @@ static bool nv_rs_uvm_release_retained_list_uuid(const u8 *uuid, u64 incarnation
 			} else {
 				/* Allow release of another incarnation ONLY if RM verified
 				 * same-PCI-device adoption or independent quiescence for it. */
-				inc_ok = nv_rs_uvm_bridge_gpu_is_quiesced(entry->uuid,
-									  entry->incarnation);
+				inc_ok = nv_rs_uvm_bridge_gpu_is_quiesced_for_gpu(
+					gpu_id, entry->uuid, entry->incarnation);
 			}
 			if (inc_ok)
 				list_move_tail(&entry->node, &to_free);
@@ -546,26 +551,26 @@ void nv_rs_uvm_freeze_retained_backing_uuid(const u8 *uuid, u64 incarnation)
 	nv_rs_uvm_freeze_retained_backing_uuid_slot(uuid, incarnation, NULL);
 }
 
-bool nv_rs_uvm_try_release_retained_backing_uuid(const u8 *uuid, u64 incarnation);
-bool nv_rs_uvm_try_release_retained_backing_uuid(const u8 *uuid, u64 incarnation)
+bool nv_rs_uvm_try_release_retained_backing_uuid(u32 gpu_id, const u8 *uuid, u64 incarnation);
+bool nv_rs_uvm_try_release_retained_backing_uuid(u32 gpu_id, const u8 *uuid, u64 incarnation)
 {
 	bool list_ok;
 	bool cb_ok = true;
 
 	if (!uuid)
 		return true;
-	list_ok = nv_rs_uvm_release_retained_list_uuid(uuid, incarnation);
+	list_ok = nv_rs_uvm_release_retained_list_uuid(gpu_id, uuid, incarnation);
 	mutex_lock(&nv_rs_quiesce_cb_lock);
 	if (nv_rs_uvm_quiesce_cb)
-		cb_ok = nv_rs_uvm_quiesce_cb(uuid, incarnation);
+		cb_ok = nv_rs_uvm_quiesce_cb(gpu_id, uuid, incarnation);
 	mutex_unlock(&nv_rs_quiesce_cb_lock);
 	return list_ok && cb_ok;
 }
 
-void nv_rs_uvm_release_retained_backing_uuid(const u8 *uuid, u64 incarnation);
-void nv_rs_uvm_release_retained_backing_uuid(const u8 *uuid, u64 incarnation)
+void nv_rs_uvm_release_retained_backing_uuid(u32 gpu_id, const u8 *uuid, u64 incarnation);
+void nv_rs_uvm_release_retained_backing_uuid(u32 gpu_id, const u8 *uuid, u64 incarnation)
 {
-	(void)nv_rs_uvm_try_release_retained_backing_uuid(uuid, incarnation);
+	(void)nv_rs_uvm_try_release_retained_backing_uuid(gpu_id, uuid, incarnation);
 }
 
 void nv_rs_uvm_retain_commit(void *handle, const u8 *uuid, u64 incarnation, void *cpu_ptr,

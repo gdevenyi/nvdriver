@@ -3475,20 +3475,10 @@ impl<A: RmAlloc> Table<A> {
         let Some(group) = self.group(client, handle) else {
             return status::INVALID_OBJECT;
         };
-        // kchannelIsSchedulable for every member, before anything else is done: a
-        // graphics channel in an externally owned space must be context-bound.
-        for channel in self.members(client, handle) {
-            let Some(graphics) = Self::is_graphics(engine, channel) else {
-                return status::INVALID_STATE;
-            };
-            let external = resolver
-                .space(client, channel.space)
-                .is_ok_and(|space| space.space.externally_owned);
-            if external && graphics && !channel.context_bound {
-                return status::INVALID_STATE;
-            }
-        }
         // The runlist: the group's, else the first one a member has, else the default.
+        // Resolve it BEFORE `kchannelIsSchedulable` so members with `!channel.runlist_set`
+        // (e.g. a `flag_3b0` replacement inheriting a stale `group.runlist`) are checked
+        // against the effective runlist they are about to receive.
         let mut runlist = group.runlist_assigned.then_some(group.runlist);
         for channel in self.members(client, handle) {
             if channel.runlist_set && runlist.is_none() {
@@ -3502,6 +3492,25 @@ impl<A: RmAlloc> Table<A> {
                 None => return status::INVALID_STATE,
             },
         };
+        // kchannelIsSchedulable for every member, before anything else is done: a
+        // graphics channel in an externally owned space must be context-bound.
+        for channel in self.members(client, handle) {
+            let Some(gr_runlist) = engine.engine_runlist(channel.gpu, ENGINE_GR0) else {
+                return status::INVALID_STATE;
+            };
+            let effective_runlist = if channel.runlist_set {
+                channel.runlist
+            } else {
+                runlist
+            };
+            let graphics = gr_runlist == effective_runlist;
+            let external = resolver
+                .space(client, channel.space)
+                .is_ok_and(|space| space.space.externally_owned);
+            if external && graphics && !channel.context_bound {
+                return status::INVALID_STATE;
+            }
+        }
         // Retry deferred TSG retirement on `retiring_runlist` BEFORE rejecting a runlist mismatch
         // or staging/enabling any replacement members:
         // - If the retry confirms retirement, clear `retiring_runlist` and let the replacement
@@ -3745,17 +3754,21 @@ impl<A: RmAlloc> Table<A> {
         {
             channel.on_runlist = get_bit(was_on_runlist, m);
             if !get_bit(was_enabled, m) && channel.enabled {
-                let _ = engine.disable(channel.gpu, channel.id);
-                channel.enabled = false;
+                let disable_st = engine.disable(channel.gpu, channel.id);
+                if disable_st == status::OK || disable_st == status::NOT_SUPPORTED {
+                    channel.enabled = false;
+                }
             }
             if get_bit(did_dec_disable, m) {
                 channel.disables = channel.disables.saturating_add(1);
             }
             channel.enable_staged = get_bit(was_enable_staged, m);
             channel.reenable_on_bind = get_bit(was_reenable_on_bind, m);
-            if !get_bit(was_bound, m) && channel.bound {
-                let _ = engine.unbind(channel.gpu, channel.id);
-                channel.bound = false;
+            if !get_bit(was_bound, m) && channel.bound && !channel.enabled {
+                let unbind_st = engine.unbind(channel.gpu, channel.id);
+                if unbind_st == status::OK || unbind_st == status::NOT_SUPPORTED {
+                    channel.bound = false;
+                }
             }
         }
         if let Some(group) = self.group_mut(client, handle) {
@@ -4589,6 +4602,16 @@ impl<A: RmAlloc> Table<A> {
                             }
                             engine.method_buffers_free(ch.gpu, group_id);
                         }
+                    }
+                }
+                if ch.enabled {
+                    let st = engine.disable(ch.gpu, ch.id);
+                    engine.bus_flush(ch.gpu);
+                    if st != status::OK && st != status::NOT_SUPPORTED {
+                        continue;
+                    }
+                    if let Some(c) = self.channels[idx].as_mut() {
+                        c.enabled = false;
                     }
                 }
                 if ch.bound {

@@ -13,7 +13,8 @@ use nv_rs_core::uvm::status;
 use nv_rs_core::uvm::va_space::{
     map_external_host_pages, Backend, ChannelBindOutcome, ChannelInfo, ChannelMapOutcome,
     ChannelResource, ChannelStop, ChannelUnmapOutcome, Environment, ExternalUnmapFailure,
-    GpuProperties, KernelFile, Protection, RmUserObject, TreeHold, Vma, FILE_CHANNELS, FILE_RANGES,
+    GpuProperties, KernelFile, Protection, RmUserObject, SemaphorePoolMapOutcome, TreeHold, Vma,
+    FILE_CHANNELS, FILE_RANGES,
 };
 use nv_rs_core::gpu::legacy_hal::mmu_v1;
 use nv_rs_core::uvm::{mmu_v1 as uvm_mmu_v1, mmu_v2, mmu_v3};
@@ -113,6 +114,10 @@ struct SysmemPageTree {
     /// loses no file-wide mapping (`TreeHold`).
     hold: TreeHold,
     token: u64,
+    /// Original VA-space token captured in [`Self::init`] and preserved across
+    /// [`mark_tree_kept`] (which zeros `token`) so tearing down a kept tree still releases its
+    /// exact `UvmPinRange` backing pins in RM.
+    orig_token: u64,
     owner: usize,
     gpu_id: u32,
     /// PCI incarnation token captured when this page tree was bound to `gpu_id`, so a
@@ -140,6 +145,7 @@ impl SysmemPageTree {
             keep_channel_mappings: false,
             hold: TreeHold::Normal,
             token: 0,
+            orig_token: 0,
             owner: 0,
             gpu_id: 0,
             gpu_incarnation: 0,
@@ -217,6 +223,7 @@ impl SysmemPageTree {
         self.v1_big_shift = v1_shift;
         if let Some(root) = self.alloc_page(0) {
             self.token = token;
+            self.orig_token = token;
             self.owner = unsafe { *ptr::addr_of!(CURRENT_UVM_FILE) };
             self.gpu_id = raw_gpu_id;
             self.gpu_incarnation = if gpu_id.is_some() {
@@ -301,6 +308,7 @@ impl SysmemPageTree {
             self.dev = ptr::null_mut();
         }
         self.token = 0;
+        self.orig_token = 0;
         self.gpu_id = 0;
         self.gpu_incarnation = 0;
         self.has_gpu_id = false;
@@ -780,25 +788,14 @@ fn mark_tree_kept(tree: &mut SysmemPageTree) {
     tree.token = 0;
     tree.hold = TreeHold::Kept;
     HAS_KEPT_TREES.store(true, core::sync::atomic::Ordering::Release);
-}
-
-/// Returns `(mask, overflow)` of `PAGE_TREES` indices belonging to `owner` that are held or kept
-/// (`hold_gpu_va_space`, `keep_gpu_va_space`): semaphore pools freed while those trees remain live
-/// stay bound to those exact trees until they confirm unmap or retire.
-fn owner_held_tree_mask(owner: usize) -> (u64, bool) {
-    let trees = unsafe { &*ptr::addr_of!(PAGE_TREES) };
-    let mut mask = 0u64;
-    let mut overflow = false;
-    for (idx, tree) in trees.iter().enumerate() {
-        if tree.active && tree.owner == owner && tree.hold.keeps_memory() {
-            if idx < 64 {
-                mask |= 1u64 << idx;
-            } else {
-                overflow = true;
-            }
+    if tree.has_gpu_id
+        && tree.gpu_incarnation != 0
+        && unsafe {
+            rmapi_node::is_gpu_confirmed_quiesced_locked(tree.gpu_id, tree.gpu_incarnation)
         }
+    {
+        unsafe { nv_rs_uvm_schedule_deferred_drain() };
     }
-    (mask, overflow)
 }
 
 /// A tree that a mapping made for every GPU VA space of `owner` at once goes into, and its rollback comes out of: not a
@@ -1017,8 +1014,8 @@ struct SemPool {
     /// Bitmask of `PAGE_TREES` indices (< 64) still owing unmap/invalidation or retirement
     /// confirmation before this pool's backing pages may be freed.
     pending_tree_mask: u64,
-    /// True when at least one pending tree had index >= 64.
-    pending_tree_overflow: bool,
+    /// Set ONLY if pushing an exact `tree_idx >= 64` entry into `overflow_pending` hit OOM.
+    pending_tree_overflow_oom: bool,
 }
 
 impl SemPool {
@@ -1030,18 +1027,24 @@ impl SemPool {
             base: 0,
             length: 0,
             pending_tree_mask: 0,
-            pending_tree_overflow: false,
+            pending_tree_overflow_oom: false,
         }
     }
+}
 
-    fn has_pending_tree(&self, tree_idx: usize) -> bool {
-        (tree_idx < 64 && (self.pending_tree_mask & (1u64 << tree_idx)) != 0)
-            || (tree_idx >= 64 && self.pending_tree_overflow)
-    }
+/// Exact `(pool_idx, tree_idx)` pending record for `PAGE_TREES` indices `>= 64` so high tree
+/// indices never alias one another when looking up or confirming retained semaphore pools.
+#[derive(Clone, Copy)]
+struct SemPoolPendingTree {
+    pool: u32,
+    tree_idx: u32,
+}
 
-    fn has_any_pending(&self) -> bool {
-        self.pending_tree_mask != 0 || self.pending_tree_overflow
-    }
+impl SemPoolPendingTree {
+    const EMPTY: Self = Self {
+        pool: u32::MAX,
+        tree_idx: 0,
+    };
 }
 
 #[derive(Clone, Copy)]
@@ -1064,6 +1067,7 @@ impl SemPage {
 struct SemaphorePoolTable {
     pools: KernelVec<SemPool>,
     pages: KernelVec<SemPage>,
+    overflow_pending: KernelVec<SemPoolPendingTree>,
 }
 
 impl SemaphorePoolTable {
@@ -1071,6 +1075,7 @@ impl SemaphorePoolTable {
         Self {
             pools: KernelVec::new(),
             pages: KernelVec::new(),
+            overflow_pending: KernelVec::new(),
         }
     }
 
@@ -1080,21 +1085,57 @@ impl SemaphorePoolTable {
             .position(|p| p.active && !p.retained && p.owner == owner && p.base == base)
     }
 
-    /// Finds the pool to unmap on `tree_idx`: prefers a retained pool still pending invalidation
-    /// on `tree_idx` (so a retry cleans up the retained backing without colliding with any newer
-    /// live allocation at the same VA after an earlier tree was detached), falling back to the
-    /// owner's live pool at `base`.
+    fn has_exact_pending_tree(&self, pool_idx: usize, tree_idx: usize) -> bool {
+        let pool = &self.pools.as_slice()[pool_idx];
+        if tree_idx < 64 {
+            (pool.pending_tree_mask & (1u64 << tree_idx)) != 0
+        } else {
+            let pid = pool_idx as u32;
+            let tid = tree_idx as u32;
+            self.overflow_pending
+                .iter()
+                .any(|e| e.pool == pid && e.tree_idx == tid)
+        }
+    }
+
+    fn has_any_pending(&self, pool_idx: usize) -> bool {
+        let pool = &self.pools.as_slice()[pool_idx];
+        if pool.pending_tree_mask != 0 || pool.pending_tree_overflow_oom {
+            return true;
+        }
+        let pid = pool_idx as u32;
+        self.overflow_pending.iter().any(|e| e.pool == pid)
+    }
+
+    /// Finds the pool to unmap on `tree_idx`:
+    /// 1. Exact retained pool matching `(owner, base)` with `has_exact_pending_tree(idx, tree_idx)`
+    ///    (never aliasing distinct high tree indices `>= 64`).
+    /// 2. Live pool at `(owner, base)`.
+    /// 3. OOM-only fallback for `tree_idx >= 64` when no live pool exists and
+    ///    `pending_tree_overflow_oom` was set.
     fn find_unmap_pool(&self, owner: usize, base: u64, tree_idx: usize) -> Option<usize> {
-        if let Some(idx) = self.pools.iter().position(|p| {
+        if let Some(idx) = self.pools.iter().enumerate().position(|(idx, p)| {
             p.active
                 && p.retained
                 && p.owner == owner
                 && p.base == base
-                && p.has_pending_tree(tree_idx)
+                && self.has_exact_pending_tree(idx, tree_idx)
         }) {
             return Some(idx);
         }
-        self.find_live_pool(owner, base)
+        if let Some(idx) = self.find_live_pool(owner, base) {
+            return Some(idx);
+        }
+        if tree_idx >= 64 {
+            return self.pools.iter().position(|p| {
+                p.active
+                    && p.retained
+                    && p.owner == owner
+                    && p.base == base
+                    && p.pending_tree_overflow_oom
+            });
+        }
+        None
     }
 
     fn alloc(&mut self, owner: usize, base: u64, length: u64) -> NvStatus {
@@ -1154,7 +1195,7 @@ impl SemaphorePoolTable {
             base,
             length,
             pending_tree_mask: 0,
-            pending_tree_overflow: false,
+            pending_tree_overflow_oom: false,
         };
         status::OK
     }
@@ -1170,43 +1211,67 @@ impl SemaphorePoolTable {
         }
     }
 
+    fn clear_overflow_for_pool(&mut self, pool_idx: usize) {
+        let pid = pool_idx as u32;
+        for slot in self.overflow_pending.iter_mut() {
+            if slot.pool == pid {
+                *slot = SemPoolPendingTree::EMPTY;
+            }
+        }
+    }
+
     fn free_slot(&mut self, pool_idx: usize) {
         self.free_pool_pages(pool_idx as u32);
+        self.clear_overflow_for_pool(pool_idx);
         self.pools.as_mut_slice()[pool_idx] = SemPool::empty();
     }
 
     fn record_pending_tree(&mut self, pool_idx: usize, tree_idx: usize) {
-        let pool = &mut self.pools.as_mut_slice()[pool_idx];
         if tree_idx < 64 {
-            pool.pending_tree_mask |= 1u64 << tree_idx;
-        } else {
-            pool.pending_tree_overflow = true;
+            self.pools.as_mut_slice()[pool_idx].pending_tree_mask |= 1u64 << tree_idx;
+            return;
+        }
+        let pid = pool_idx as u32;
+        let tid = tree_idx as u32;
+        if self
+            .overflow_pending
+            .iter()
+            .any(|e| e.pool == pid && e.tree_idx == tid)
+        {
+            return;
+        }
+        if let Some(empty_slot) = self
+            .overflow_pending
+            .iter_mut()
+            .find(|e| e.pool == u32::MAX)
+        {
+            *empty_slot = SemPoolPendingTree {
+                pool: pid,
+                tree_idx: tid,
+            };
+            return;
+        }
+        if self
+            .overflow_pending
+            .push(SemPoolPendingTree {
+                pool: pid,
+                tree_idx: tid,
+            })
+            .is_none()
+        {
+            self.pools.as_mut_slice()[pool_idx].pending_tree_overflow_oom = true;
         }
     }
 
-    /// Unified reclamation entry for both `semaphore_pool_free` and `semaphore_pool_retain`:
-    /// frees the live pool immediately when neither the pool itself nor `(mask, overflow)` owes
-    /// invalidation/retirement confirmation on any tree; otherwise marks the pool `retained`
-    /// keyed to the combined tree set while keeping `owner` intact so retries can confirm unmap.
-    fn retain_live_for_trees(
-        &mut self,
-        owner: usize,
-        base: u64,
-        mask: u64,
-        overflow: bool,
-    ) {
-        let Some(pool_idx) = self.find_live_pool(owner, base) else {
-            return;
-        };
-        let combined_mask = self.pools.as_slice()[pool_idx].pending_tree_mask | mask;
-        let combined_overflow = self.pools.as_slice()[pool_idx].pending_tree_overflow || overflow;
-        if combined_mask == 0 && !combined_overflow {
-            self.free_slot(pool_idx);
-        } else {
-            let pool = &mut self.pools.as_mut_slice()[pool_idx];
-            pool.retained = true;
-            pool.pending_tree_mask = combined_mask;
-            pool.pending_tree_overflow = combined_overflow;
+    fn record_pending_tree_for_live_owner_pools(&mut self, owner: usize, tree_idx: usize) {
+        for pool_idx in 0..self.pools.len() {
+            let is_live_owner = {
+                let pool = &self.pools.as_slice()[pool_idx];
+                pool.active && !pool.retained && pool.owner == owner
+            };
+            if is_live_owner {
+                self.record_pending_tree(pool_idx, tree_idx);
+            }
         }
     }
 
@@ -1218,16 +1283,22 @@ impl SemaphorePoolTable {
         tree_idx: usize,
         any_other_owner_tree_ge_64: bool,
     ) {
-        let should_free = {
-            let pool = &mut self.pools.as_mut_slice()[pool_idx];
-            if tree_idx < 64 {
-                pool.pending_tree_mask &= !(1u64 << tree_idx);
-            } else if !any_other_owner_tree_ge_64 {
-                pool.pending_tree_overflow = false;
+        if tree_idx < 64 {
+            self.pools.as_mut_slice()[pool_idx].pending_tree_mask &= !(1u64 << tree_idx);
+        } else {
+            let pid = pool_idx as u32;
+            let tid = tree_idx as u32;
+            for slot in self.overflow_pending.iter_mut() {
+                if slot.pool == pid && slot.tree_idx == tid {
+                    *slot = SemPoolPendingTree::EMPTY;
+                }
             }
-            pool.retained && !pool.has_any_pending()
-        };
-        if should_free {
+            if !any_other_owner_tree_ge_64 {
+                self.pools.as_mut_slice()[pool_idx].pending_tree_overflow_oom = false;
+            }
+        }
+        let retained = self.pools.as_slice()[pool_idx].retained;
+        if retained && !self.has_any_pending(pool_idx) {
             self.free_slot(pool_idx);
         }
     }
@@ -1235,21 +1306,26 @@ impl SemaphorePoolTable {
     /// Clears `tree_idx` from every pool once that tree is destroyed/retired, freeing any
     /// retained pool whose last pending tree just retired.
     fn confirm_tree_retired(&mut self, tree_idx: usize, any_active_ge_64: bool) {
+        if tree_idx >= 64 {
+            let tid = tree_idx as u32;
+            for slot in self.overflow_pending.iter_mut() {
+                if slot.pool != u32::MAX && slot.tree_idx == tid {
+                    *slot = SemPoolPendingTree::EMPTY;
+                }
+            }
+        }
         for pool_idx in 0..self.pools.len() {
-            let should_free = {
-                let pool = &mut self.pools.as_mut_slice()[pool_idx];
-                if !pool.active {
-                    continue;
-                }
-                if tree_idx < 64 {
-                    pool.pending_tree_mask &= !(1u64 << tree_idx);
-                }
-                if !any_active_ge_64 {
-                    pool.pending_tree_overflow = false;
-                }
-                pool.retained && !pool.has_any_pending()
-            };
-            if should_free {
+            if !self.pools.as_slice()[pool_idx].active {
+                continue;
+            }
+            if tree_idx < 64 {
+                self.pools.as_mut_slice()[pool_idx].pending_tree_mask &= !(1u64 << tree_idx);
+            }
+            if !any_active_ge_64 {
+                self.pools.as_mut_slice()[pool_idx].pending_tree_overflow_oom = false;
+            }
+            let retained = self.pools.as_slice()[pool_idx].retained;
+            if retained && !self.has_any_pending(pool_idx) {
                 self.free_slot(pool_idx);
             }
         }
@@ -1257,28 +1333,22 @@ impl SemaphorePoolTable {
 
     /// Finalizes any remaining pools owned by a closing `UvmFile`: frees pools with no remaining
     /// pending/kept trees, and rebinds surviving retained pools to `KEPT_OWNER` while keeping
-    /// their exact pending kept-tree mask so GPU quiescence reclaims them automatically.
-    fn finish_owner_release(&mut self, owner: usize, kept_mask: u64, kept_overflow: bool) {
+    /// their exact pending kept-tree indices so GPU quiescence reclaims them automatically.
+    fn finish_owner_release(&mut self, owner: usize) {
         for pool_idx in 0..self.pools.len() {
-            let should_free = {
-                let pool = &mut self.pools.as_mut_slice()[pool_idx];
-                if !pool.active || pool.owner != owner {
-                    continue;
-                }
-                if !pool.retained {
-                    pool.pending_tree_mask |= kept_mask;
-                    pool.pending_tree_overflow |= kept_overflow;
-                }
-                if !pool.has_any_pending() {
-                    true
-                } else {
-                    pool.retained = true;
-                    pool.owner = KEPT_OWNER;
-                    false
-                }
+            let matches = {
+                let pool = &self.pools.as_slice()[pool_idx];
+                pool.active && pool.owner == owner
             };
-            if should_free {
+            if !matches {
+                continue;
+            }
+            if !self.has_any_pending(pool_idx) {
                 self.free_slot(pool_idx);
+            } else {
+                let pool = &mut self.pools.as_mut_slice()[pool_idx];
+                pool.retained = true;
+                pool.owner = KEPT_OWNER;
             }
         }
     }
@@ -1290,6 +1360,7 @@ impl SemaphorePoolTable {
             }
         }
         self.pages.clear_and_free();
+        self.overflow_pending.clear_and_free();
         self.pools.clear_and_free();
     }
 }
@@ -1395,63 +1466,75 @@ impl Backend for KernelUvmBackend {
         // `vma_closed` drains may still rely on this tree to flush pending translations
         // before freeing host backing pages — keep the tree (leak, never UAF/reuse).
         if st != status::OK {
+            let mut kept = false;
             if let Some(tree) = find_tree_mut(gpu_va_space) {
                 mark_tree_kept(tree);
+                kept = true;
+            }
+            if kept {
+                let _ = reclaim_kept_trees_locked();
             }
             return Ok(());
         }
-        let trees = unsafe { &mut *ptr::addr_of_mut!(PAGE_TREES) };
-        if let Some(pos) = trees
-            .iter()
-            .position(|t| t.active && t.token == gpu_va_space)
+        let mut kept = false;
+        let mut destroyed_info: Option<(usize, u32, u64, u64, bool)> = None;
         {
-            let flushed = {
+            let trees = unsafe { &mut *ptr::addr_of_mut!(PAGE_TREES) };
+            if let Some(pos) = trees
+                .iter()
+                .position(|t| t.active && t.token == gpu_va_space)
+            {
                 let tree = &mut trees.as_mut_slice()[pos];
                 if !unsafe { flush_tree_tlb(tree) } {
                     mark_tree_kept(tree);
-                    false
+                    kept = true;
                 } else {
+                    let (gpu_id, gpu_inc, orig_token) =
+                        (tree.gpu_id, tree.gpu_incarnation, tree.orig_token);
                     tree.destroy();
-                    true
+                    let any_active_ge_64 = trees.as_slice().iter().skip(64).any(|t| t.active);
+                    destroyed_info = Some((pos, gpu_id, gpu_inc, orig_token, any_active_ge_64));
                 }
-            };
-            if flushed {
-                let any_active_ge_64 = trees.as_slice().iter().skip(64).any(|t| t.active);
-                clear_destroyed_tree_bit(pos, any_active_ge_64);
             }
+        }
+        if let Some((pos, gpu_id, gpu_inc, orig_token, any_active_ge_64)) = destroyed_info {
+            unsafe { rmapi_node::release_uvm_pins_for_va_space(gpu_id, gpu_inc, orig_token) };
+            clear_destroyed_tree_bit(pos, any_active_ge_64);
+        } else if kept {
+            let _ = reclaim_kept_trees_locked();
         }
         Ok(())
     }
 
     fn try_retire_gpu_va_space(&mut self, gpu_va_space: u64) -> Result<bool, Unavailable> {
-        let trees = unsafe { &mut *ptr::addr_of_mut!(PAGE_TREES) };
-        let Some(pos) = trees
-            .iter()
-            .position(|t| t.active && t.token == gpu_va_space)
-        else {
-            return Ok(true);
-        };
-        if trees.as_slice()[pos].hold.keeps_memory() {
-            return Ok(false);
-        }
-        let client = (gpu_va_space >> 32) as u32;
-        let handle = gpu_va_space as u32;
-        if unsafe { rmapi_node::set_vaspace_page_directory(client, handle, None) } != status::OK {
-            return Ok(false);
-        }
-        let flushed = {
+        let (pos, gpu_id, gpu_inc, orig_token, any_active_ge_64) = {
+            let trees = unsafe { &mut *ptr::addr_of_mut!(PAGE_TREES) };
+            let Some(pos) = trees
+                .iter()
+                .position(|t| t.active && t.token == gpu_va_space)
+            else {
+                return Ok(true);
+            };
+            if trees.as_slice()[pos].hold.keeps_memory() {
+                return Ok(false);
+            }
+            let client = (gpu_va_space >> 32) as u32;
+            let handle = gpu_va_space as u32;
+            if unsafe { rmapi_node::set_vaspace_page_directory(client, handle, None) } != status::OK
+            {
+                return Ok(false);
+            }
             let tree = &mut trees.as_mut_slice()[pos];
             if !unsafe { flush_tree_tlb(tree) } {
-                false
-            } else {
-                tree.destroy();
-                true
+                return Ok(false);
             }
+            let (gpu_id, gpu_inc, orig_token) =
+                (tree.gpu_id, tree.gpu_incarnation, tree.orig_token);
+            tree.destroy();
+            let any_active_ge_64 = trees.as_slice().iter().skip(64).any(|t| t.active);
+            (pos, gpu_id, gpu_inc, orig_token, any_active_ge_64)
         };
-        if !flushed {
-            return Ok(false);
-        }
-        let any_active_ge_64 = trees.as_slice().iter().skip(64).any(|t| t.active);
+        unsafe { rmapi_node::release_uvm_pins_for_va_space(gpu_id, gpu_inc, orig_token) };
         clear_destroyed_tree_bit(pos, any_active_ge_64);
         Ok(true)
     }
@@ -1472,8 +1555,13 @@ impl Backend for KernelUvmBackend {
         // UNSET, unmap or free, as for a failed UNSET above. Token 0 (no RM client handle is 0) keeps any later
         // lookup or `alloc_tree` from finding it again; `Kept` keeps the file's semaphore pools and every file-wide
         // mapping out of it.
+        let mut kept = false;
         if let Some(tree) = find_tree_mut(gpu_va_space) {
             mark_tree_kept(tree);
+            kept = true;
+        }
+        if kept {
+            let _ = reclaim_kept_trees_locked();
         }
         Ok(())
     }
@@ -1481,20 +1569,27 @@ impl Backend for KernelUvmBackend {
     fn pin_external_for_kept_va_space(
         &mut self,
         gpu_va_space: u64,
+        base: u64,
+        length: u64,
         memory_client: u32,
         memory_object: u32,
     ) -> Result<(), Unavailable> {
-        if memory_client != 0 && memory_object != 0 {
-            if let Some(tree) = find_tree(gpu_va_space) {
-                unsafe {
-                    rmapi_node::commit_uvm_quarantine_pin_infallible(
-                        tree.gpu_id,
-                        tree.gpu_incarnation,
-                        memory_client,
-                        memory_object,
-                    );
-                }
-            }
+        let Some(tree) = find_tree(gpu_va_space) else {
+            return Err(Unavailable("missing-external-pin"));
+        };
+        let pinned = unsafe {
+            rmapi_node::commit_uvm_external_pin_for_kept_va_space(
+                tree.gpu_id,
+                tree.gpu_incarnation,
+                gpu_va_space,
+                base,
+                length,
+                memory_client,
+                memory_object,
+            )
+        };
+        if !pinned {
+            return Err(Unavailable("missing-external-pin"));
         }
         Ok(())
     }
@@ -1759,7 +1854,18 @@ impl Backend for KernelUvmBackend {
                 }
                 return Ok(NvStatus(0x65));
             }
-            unsafe { rmapi_node::release_uvm_quarantine_pin(pin_res) };
+            unsafe {
+                rmapi_node::commit_uvm_live_mapping_pin(
+                    pin_res,
+                    tree.gpu_id,
+                    tree.gpu_incarnation,
+                    gpu_va_space,
+                    base,
+                    length,
+                    memory.client,
+                    memory.object,
+                );
+            }
             return Ok(status::OK);
         }
         if (base & (PAGE_4K - 1)) != 0
@@ -1834,7 +1940,18 @@ impl Backend for KernelUvmBackend {
             }
             return Ok(NvStatus(0x65));
         }
-        unsafe { rmapi_node::release_uvm_quarantine_pin(pin_res) };
+        unsafe {
+            rmapi_node::commit_uvm_live_mapping_pin(
+                pin_res,
+                tree.gpu_id,
+                tree.gpu_incarnation,
+                gpu_va_space,
+                base,
+                length,
+                memory.client,
+                memory.object,
+            );
+        }
         Ok(status::OK)
     }
 
@@ -2213,18 +2330,22 @@ impl Backend for KernelUvmBackend {
         gpu_va_space: u64,
         protection: Protection,
         cached: bool,
-    ) -> Result<NvStatus, Unavailable> {
+    ) -> Result<SemaphorePoolMapOutcome, Unavailable> {
         let owner = unsafe { *ptr::addr_of!(CURRENT_UVM_FILE) };
         let table = unsafe { &mut *ptr::addr_of_mut!(SEM_POOLS) };
         let Some(pool_idx) = table.find_live_pool(owner, base) else {
-            return Ok(status::INVALID_ADDRESS);
+            return Ok(SemaphorePoolMapOutcome::FailedRollbackConfirmed(
+                status::INVALID_ADDRESS,
+            ));
         };
         let trees = unsafe { &mut *ptr::addr_of_mut!(PAGE_TREES) };
         let Some(tree_idx) = trees
             .iter()
             .position(|t| t.active && t.token == gpu_va_space)
         else {
-            return Ok(status::INVALID_STATE);
+            return Ok(SemaphorePoolMapOutcome::FailedRollbackConfirmed(
+                status::INVALID_STATE,
+            ));
         };
         let tree = &mut trees.as_mut_slice()[tree_idx];
         let pool_len = table.pools.as_slice()[pool_idx].length;
@@ -2249,10 +2370,12 @@ impl Backend for KernelUvmBackend {
                         tree.hold = TreeHold::Unstopped;
                     }
                     table.record_pending_tree(pool_idx, tree_idx);
-                    return Ok(NvStatus(0x65));
+                    return Ok(SemaphorePoolMapOutcome::FailedRollbackUnconfirmed(NvStatus(
+                        0x65,
+                    )));
                 }
             }
-            return Ok(map_err);
+            return Ok(SemaphorePoolMapOutcome::FailedRollbackConfirmed(map_err));
         }
         if !unsafe { flush_tree_tlb(tree) } {
             tree.unmap_range(base, pool_len);
@@ -2261,10 +2384,15 @@ impl Backend for KernelUvmBackend {
                     tree.hold = TreeHold::Unstopped;
                 }
                 table.record_pending_tree(pool_idx, tree_idx);
+                return Ok(SemaphorePoolMapOutcome::FailedRollbackUnconfirmed(NvStatus(
+                    0x65,
+                )));
             }
-            return Ok(NvStatus(0x65));
+            return Ok(SemaphorePoolMapOutcome::FailedRollbackConfirmed(NvStatus(
+                0x65,
+            )));
         }
-        Ok(status::OK)
+        Ok(SemaphorePoolMapOutcome::Mapped)
     }
 
     fn semaphore_pool_unmap_user(
@@ -2328,15 +2456,55 @@ impl Backend for KernelUvmBackend {
         Ok(status::OK)
     }
 
-    fn semaphore_pool_free(&mut self, base: u64) -> Result<(), Unavailable> {
+    fn semaphore_pool_free(&mut self, base: u64) -> Result<bool, Unavailable> {
         let owner = unsafe { *ptr::addr_of!(CURRENT_UVM_FILE) };
-        let (held_mask, held_overflow) = owner_held_tree_mask(owner);
+        let trees = unsafe { &*ptr::addr_of!(PAGE_TREES) };
         let table = unsafe { &mut *ptr::addr_of_mut!(SEM_POOLS) };
+        let Some(pool_idx) = table.find_live_pool(owner, base) else {
+            return Ok(false);
+        };
         // A held or kept page tree (`hold_gpu_va_space`, `keep_gpu_va_space`) or a tree whose
         // rollback invalidation did not confirm may still map the pool: retain its backing keyed
-        // to those exact trees and free automatically once every one confirms unmap or retires.
-        table.retain_live_for_trees(owner, base, held_mask, held_overflow);
-        Ok(())
+        // to those exact trees (both `< 64` and `>= 64`) and free automatically once every one
+        // confirms unmap or retires.
+        for (idx, tree) in trees.iter().enumerate() {
+            if tree.active && tree.owner == owner && tree.hold.keeps_memory() {
+                table.record_pending_tree(pool_idx, idx);
+            }
+        }
+        if !table.has_any_pending(pool_idx) {
+            table.free_slot(pool_idx);
+            return Ok(false);
+        }
+        table.pools.as_mut_slice()[pool_idx].retained = true;
+        let overflow_oom = table.pools.as_slice()[pool_idx].pending_tree_overflow_oom;
+        let retained_on_attached = trees.iter().enumerate().any(|(idx, tree)| {
+            tree.active
+                && tree.owner == owner
+                && tree.token != 0
+                && (table.has_exact_pending_tree(pool_idx, idx) || (idx >= 64 && overflow_oom))
+        });
+        Ok(retained_on_attached)
+    }
+
+    fn semaphore_pool_held_on_va_space(&self, base: u64, gpu_va_space: u64) -> bool {
+        let owner = unsafe { *ptr::addr_of!(CURRENT_UVM_FILE) };
+        let trees = unsafe { &*ptr::addr_of!(PAGE_TREES) };
+        let Some(tree_idx) = trees
+            .iter()
+            .position(|t| t.active && t.token == gpu_va_space)
+        else {
+            return false;
+        };
+        let table = unsafe { &*ptr::addr_of!(SEM_POOLS) };
+        table.pools.iter().enumerate().any(|(pool_idx, p)| {
+            p.active
+                && p.retained
+                && p.owner == owner
+                && p.base == base
+                && (table.has_exact_pending_tree(pool_idx, tree_idx)
+                    || (tree_idx >= 64 && p.pending_tree_overflow_oom))
+        })
     }
 
     fn semaphore_pool_retain(
@@ -2346,19 +2514,20 @@ impl Backend for KernelUvmBackend {
     ) -> Result<(), Unavailable> {
         let owner = unsafe { *ptr::addr_of!(CURRENT_UVM_FILE) };
         let trees = unsafe { &*ptr::addr_of!(PAGE_TREES) };
-        let mut mask = 0u64;
-        let mut overflow = false;
+        let table = unsafe { &mut *ptr::addr_of_mut!(SEM_POOLS) };
+        let Some(pool_idx) = table.find_live_pool(owner, base) else {
+            return Ok(());
+        };
         for &token in pending_trees {
             if let Some(idx) = trees.iter().position(|t| t.active && t.token == token) {
-                if idx < 64 {
-                    mask |= 1u64 << idx;
-                } else {
-                    overflow = true;
-                }
+                table.record_pending_tree(pool_idx, idx);
             }
         }
-        let table = unsafe { &mut *ptr::addr_of_mut!(SEM_POOLS) };
-        table.retain_live_for_trees(owner, base, mask, overflow);
+        if !table.has_any_pending(pool_idx) {
+            table.free_slot(pool_idx);
+        } else {
+            table.pools.as_mut_slice()[pool_idx].retained = true;
+        }
         Ok(())
     }
 
@@ -2851,38 +3020,58 @@ fn free_managed_backing_pages(pages: usize, ptr_array: *mut *mut c_void) {
     }
 }
 
+/// Reclaims any `TreeHold::Kept` page trees whose GPU incarnation has since confirmed full
+/// hardware quiescence (releasing their page-table pages, UVM external backing pins, retained
+/// semaphore pools, and pending managed-range frees blocked solely on them).
+/// Caller holds `nv_rs_rmapi_node_lock` followed by `nv_rs_uvm_lock`.
+#[inline(never)]
+fn reclaim_kept_trees_locked() -> bool {
+    if !HAS_KEPT_TREES.load(core::sync::atomic::Ordering::Acquire) {
+        return false;
+    }
+    let trees = unsafe { &mut *ptr::addr_of_mut!(PAGE_TREES) };
+    let mut any_kept = false;
+    let mut reclaimed_any = false;
+    for idx in 0..trees.len() {
+        let reclaim_info = {
+            let tree = &trees.as_slice()[idx];
+            if tree.active && tree.hold == TreeHold::Kept {
+                Some((
+                    tree.has_gpu_id,
+                    tree.gpu_id,
+                    tree.gpu_incarnation,
+                    tree.orig_token,
+                ))
+            } else {
+                None
+            }
+        };
+        let Some((has_gpu_id, gpu_id, gpu_incarnation, orig_token)) = reclaim_info else {
+            continue;
+        };
+        let quiesced = has_gpu_id
+            && gpu_incarnation != 0
+            && unsafe { rmapi_node::is_gpu_confirmed_quiesced_locked(gpu_id, gpu_incarnation) };
+        if quiesced {
+            trees.as_mut_slice()[idx].destroy();
+            unsafe {
+                rmapi_node::release_uvm_pins_for_va_space(gpu_id, gpu_incarnation, orig_token);
+            }
+            let any_active_ge_64 = trees.as_slice().iter().skip(64).any(|t| t.active);
+            clear_destroyed_tree_bit(idx, any_active_ge_64);
+            reclaimed_any = true;
+        } else {
+            any_kept = true;
+        }
+    }
+    HAS_KEPT_TREES.store(any_kept, core::sync::atomic::Ordering::Release);
+    reclaimed_any
+}
+
 #[inline(never)]
 fn drain_deferred_tlb_and_frees(rmapi_lock_held: bool) -> bool {
-    // Reclaim any `TreeHold::Kept` page trees whose GPU incarnation has since confirmed full
-    // hardware quiescence (releasing their page-table pages AND any retained semaphore pools
-    // or pending managed frees blocked solely on those kept trees).
-    if rmapi_lock_held && HAS_KEPT_TREES.load(core::sync::atomic::Ordering::Acquire) {
-        let trees = unsafe { &mut *ptr::addr_of_mut!(PAGE_TREES) };
-        let mut any_kept = false;
-        for idx in 0..trees.len() {
-            let reclaim_info = {
-                let tree = &trees.as_slice()[idx];
-                if tree.active && tree.hold == TreeHold::Kept {
-                    Some((tree.has_gpu_id, tree.gpu_id, tree.gpu_incarnation))
-                } else {
-                    None
-                }
-            };
-            let Some((has_gpu_id, gpu_id, gpu_incarnation)) = reclaim_info else {
-                continue;
-            };
-            let quiesced = has_gpu_id
-                && gpu_incarnation != 0
-                && unsafe { rmapi_node::is_gpu_confirmed_quiesced_locked(gpu_id, gpu_incarnation) };
-            if quiesced {
-                trees.as_mut_slice()[idx].destroy();
-                let any_active_ge_64 = trees.as_slice().iter().skip(64).any(|t| t.active);
-                clear_destroyed_tree_bit(idx, any_active_ge_64);
-            } else {
-                any_kept = true;
-            }
-        }
-        HAS_KEPT_TREES.store(any_kept, core::sync::atomic::Ordering::Release);
+    if rmapi_lock_held {
+        let _ = reclaim_kept_trees_locked();
     }
     let ranges = unsafe { &mut *ptr::addr_of_mut!(MANAGED_RANGES) };
     let mut needed_mask = 0u64;
@@ -3415,54 +3604,68 @@ pub unsafe extern "C" fn nv_rs_uvm_file_release(file: *mut UvmFile) {
         free_managed_ranges_for_owner(owner, true);
         // Tear down any remaining page trees of `owner` BEFORE finalizing semaphore pools so
         // an early error never frees semaphore backing unless every remaining tree is confirmed
-        // unset and TLB-flushed, and any surviving kept trees stay keyed on retained pools so
-        // later GPU quiescence reclaims them automatically.
-        let mut kept_mask = 0u64;
-        let mut kept_overflow = false;
-        let trees = &mut *ptr::addr_of_mut!(PAGE_TREES);
-        for idx in 0..trees.len() {
-            let is_owner = {
-                let tree = &trees.as_slice()[idx];
-                tree.active && tree.owner == owner
-            };
-            if !is_owner {
-                continue;
-            }
-            let keeps = trees.as_slice()[idx].hold.keeps_memory();
-            let destroyed = if keeps {
-                let tree = &mut trees.as_mut_slice()[idx];
-                mark_tree_kept(tree);
-                tree.owner = KEPT_OWNER;
-                false
-            } else {
-                let token = trees.as_slice()[idx].token;
-                let client = (token >> 32) as u32;
-                let handle = token as u32;
-                let unset_ok =
-                    rmapi_node::set_vaspace_page_directory(client, handle, None) == status::OK;
-                let tree = &mut trees.as_mut_slice()[idx];
-                if unset_ok && flush_tree_tlb(tree) {
-                    tree.destroy();
-                    true
-                } else {
+        // unset and TLB-flushed, and any surviving kept trees stay keyed by exact index on
+        // retained pools so later GPU quiescence reclaims them automatically.
+        {
+            let trees = &mut *ptr::addr_of_mut!(PAGE_TREES);
+            for idx in 0..trees.len() {
+                let is_owner = {
+                    let tree = &trees.as_slice()[idx];
+                    tree.active && tree.owner == owner
+                };
+                if !is_owner {
+                    continue;
+                }
+                let keeps = trees.as_slice()[idx].hold.keeps_memory();
+                let destroyed_info = if keeps {
+                    let tree = &mut trees.as_mut_slice()[idx];
                     mark_tree_kept(tree);
                     tree.owner = KEPT_OWNER;
-                    false
+                    None
+                } else {
+                    let token = trees.as_slice()[idx].token;
+                    let client = (token >> 32) as u32;
+                    let handle = token as u32;
+                    let unset_ok =
+                        rmapi_node::set_vaspace_page_directory(client, handle, None) == status::OK;
+                    let tree = &mut trees.as_mut_slice()[idx];
+                    if unset_ok && flush_tree_tlb(tree) {
+                        let info = (tree.gpu_id, tree.gpu_incarnation, tree.orig_token);
+                        tree.destroy();
+                        Some(info)
+                    } else {
+                        mark_tree_kept(tree);
+                        tree.owner = KEPT_OWNER;
+                        None
+                    }
+                };
+                if let Some((gpu_id, gpu_inc, orig_token)) = destroyed_info {
+                    rmapi_node::release_uvm_pins_for_va_space(gpu_id, gpu_inc, orig_token);
+                    let any_active_ge_64 = trees.as_slice().iter().skip(64).any(|t| t.active);
+                    clear_destroyed_tree_bit(idx, any_active_ge_64);
+                } else {
+                    (&mut *ptr::addr_of_mut!(SEM_POOLS))
+                        .record_pending_tree_for_live_owner_pools(owner, idx);
                 }
-            };
-            if destroyed {
-                let any_active_ge_64 = trees.as_slice().iter().skip(64).any(|t| t.active);
-                clear_destroyed_tree_bit(idx, any_active_ge_64);
-            } else if idx < 64 {
-                kept_mask |= 1u64 << idx;
-            } else {
-                kept_overflow = true;
             }
         }
-        let pools = &mut *ptr::addr_of_mut!(SEM_POOLS);
-        pools.finish_owner_release(owner, kept_mask, kept_overflow);
+        (&mut *ptr::addr_of_mut!(SEM_POOLS)).finish_owner_release(owner);
         drain_deferred_tlb_and_frees(true);
         *ptr::addr_of_mut!(CURRENT_UVM_FILE) = 0;
+    }
+}
+
+/// Synchronously reclaims any `TreeHold::Kept` page trees whose GPU incarnation has confirmed
+/// quiescence (called from `rmapi_node` before releasing `nv_rs_rmapi_node_lock` so a same-
+/// attachment runtime restart cannot clear quiescence proof before reclaim runs).
+///
+/// # Safety
+/// Caller holds `nv_rs_rmapi_node_lock` followed by `nv_rs_uvm_lock`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_uvm_reclaim_kept_trees_locked() {
+    if reclaim_kept_trees_locked() && TLB_FLUSH_PENDING.load(core::sync::atomic::Ordering::Acquire)
+    {
+        unsafe { nv_rs_uvm_schedule_deferred_drain() };
     }
 }
 

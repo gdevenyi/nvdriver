@@ -27,14 +27,18 @@ extern u32 nv_rs_uvm_iface_register_gpu(const u8 *uuid, void *out_info);
 extern void nv_rs_uvm_iface_unregister_gpu(const u8 *uuid);
 extern u64 nv_rs_uvm_bridge_gpu_incarnation(const u8 *uuid);
 extern bool nv_rs_uvm_bridge_gpu_is_quiesced(const u8 *uuid, u64 incarnation);
+extern bool nv_rs_uvm_bridge_gpu_is_quiesced_for_gpu(u32 gpu_id, const u8 *uuid, u64 incarnation);
 extern bool nv_rs_uvm_bridge_purge_quiesced_channels(const u8 *uuid, u64 incarnation);
+extern bool nv_rs_uvm_bridge_purge_quiesced_channels_for_gpu(u32 gpu_id, const u8 *uuid,
+							     u64 incarnation);
 extern bool nv_rs_uvm_bridge_channel_is_retained(u64 channel);
 extern bool nv_rs_uvm_bridge_channel_is_live(u64 channel, u64 tsg);
 extern void nv_rs_uvm_freeze_check_lock(void);
 extern void nv_rs_uvm_freeze_check_unlock(void);
 extern bool nv_rs_uvm_backing_is_frozen_held(const u8 *uuid, u64 incarnation);
 extern bool nv_rs_uvm_backing_is_frozen(const u8 *uuid, u64 incarnation);
-extern void nv_rs_uvm_bridge_register_quiesce_cb(bool (*cb)(const u8 *uuid, u64 incarnation));
+extern void nv_rs_uvm_bridge_register_quiesce_cb(bool (*cb)(u32 gpu_id, const u8 *uuid,
+							    u64 incarnation));
 extern void nv_rs_uvm_bridge_register_remove_cb(void (*cb)(const u8 *uuid, u64 incarnation));
 extern void nv_rs_uvm_bridge_register_freeze_cb(void (*cb)(const u8 *uuid, u64 incarnation));
 extern u64 nv_rs_uvm_bridge_pop_reclaimed_vas(void);
@@ -1466,7 +1470,8 @@ static void bridge_quarantine_free_list(struct list_head *to_free)
 static bool bridge_gpu_matches_quiesced_gen_held(int entry_idx, u64 entry_gen, bool entry_has_uuid,
 						 const NvProcessorUuid *entry_uuid, u64 entry_inc,
 						 int gpu_idx, u64 max_gen,
-						 const NvProcessorUuid *uuid, u64 quiesced_inc)
+						 const NvProcessorUuid *uuid, u64 quiesced_inc,
+						 u32 quiesced_gpu_id)
 {
 	bool id_match = false;
 
@@ -1485,15 +1490,17 @@ static bool bridge_gpu_matches_quiesced_gen_held(int entry_idx, u64 entry_gen, b
 		return true;
 	/* Never let a different or unspecified incarnation drain an attachment's backing unless
 	 * RM explicitly verified same-device adoption or independent quiescence for `entry_inc`. */
-	return entry_has_uuid && nv_rs_uvm_bridge_gpu_is_quiesced(entry_uuid->uuid, entry_inc);
+	return entry_has_uuid &&
+	       nv_rs_uvm_bridge_gpu_is_quiesced_for_gpu(quiesced_gpu_id, entry_uuid->uuid,
+							entry_inc);
 }
 
 /* Drains all non-frozen quarantined backing for a GPU up to `max_gen` whose attachment
  * incarnation matches `quiesced_inc` (or was independently confirmed/adopted). Caller MUST
  * hold `g_bridge_lock` and MUST have confirmed hardware quiescence via
- * `nv_rs_uvm_bridge_purge_quiesced_channels()` while holding `g_bridge_lock`. */
+ * `nv_rs_uvm_bridge_purge_quiesced_channels[_for_gpu]()` while holding `g_bridge_lock`. */
 static void bridge_quarantine_drain_locked(int gpu_idx, u64 max_gen, const NvProcessorUuid *uuid,
-					   u64 quiesced_inc)
+					   u64 quiesced_inc, u32 quiesced_gpu_id)
 {
 	LIST_HEAD(q_free);
 	struct nv_rs_bridge_quarantine *q, *tmp;
@@ -1504,7 +1511,8 @@ static void bridge_quarantine_drain_locked(int gpu_idx, u64 max_gen, const NvPro
 		if (q->permanently_frozen ||
 		    !bridge_gpu_matches_quiesced_gen_held(q->gpu_idx, q->gpu_gen, q->has_uuid,
 							  &q->gpu_uuid, q->gpu_incarnation,
-							  gpu_idx, max_gen, uuid, quiesced_inc))
+							  gpu_idx, max_gen, uuid, quiesced_inc,
+							  quiesced_gpu_id))
 			continue;
 		list_move_tail(&q->node, &q_free);
 	}
@@ -1558,7 +1566,8 @@ static void bridge_quarantine_drain_locked(int gpu_idx, u64 max_gen, const NvPro
 							 g_bridge_mems[i].has_uuid,
 							 &g_bridge_mems[i].gpu_uuid,
 							 g_bridge_mems[i].gpu_incarnation,
-							 gpu_idx, max_gen, uuid, quiesced_inc)) {
+							 gpu_idx, max_gen, uuid, quiesced_inc,
+							 quiesced_gpu_id)) {
 			ptr = g_bridge_mems[i].cpu_ptr;
 			retain_rec = g_bridge_mems[i].retain_rec;
 			sz = g_bridge_mems[i].alloc_size;
@@ -1597,7 +1606,8 @@ static void bridge_quarantine_drain_locked(int gpu_idx, u64 max_gen, const NvPro
 							 g_bridge_chans[i].has_uuid,
 							 &g_bridge_chans[i].gpu_uuid,
 							 g_bridge_chans[i].gpu_incarnation,
-							 gpu_idx, max_gen, uuid, quiesced_inc)) {
+							 gpu_idx, max_gen, uuid, quiesced_inc,
+							 quiesced_gpu_id)) {
 			userd = g_bridge_chans[i].userd_cpu;
 			userd_sz = g_bridge_chans[i].userd_size;
 			userd_retain = g_bridge_chans[i].userd_retain;
@@ -1719,7 +1729,7 @@ out_unlock:
  * releases GPU-scoped quarantine records owned by `(uuid, incarnation)` after unregister.
  * Returns true only when reclamation is confirmed (or UUID is absent from UVM with no
  * retained bridge backing); returns false when UVM/bridge refused or still holds backing. */
-static bool bridge_on_gpu_quiesced(const u8 *uuid, u64 incarnation)
+static bool bridge_on_gpu_quiesced(u32 gpu_id, const u8 *uuid, u64 incarnation)
 {
 	NvProcessorUuid u;
 	bool ok = false;
@@ -1728,8 +1738,8 @@ static bool bridge_on_gpu_quiesced(const u8 *uuid, u64 incarnation)
 		return true;
 	memcpy(u.uuid, uuid, sizeof(u.uuid));
 	mutex_lock(&g_bridge_lock);
-	if (nv_rs_uvm_bridge_purge_quiesced_channels(u.uuid, incarnation)) {
-		bridge_quarantine_drain_locked(-1, g_bridge_gpu_gen, &u, incarnation);
+	if (nv_rs_uvm_bridge_purge_quiesced_channels_for_gpu(gpu_id, u.uuid, incarnation)) {
+		bridge_quarantine_drain_locked(-1, g_bridge_gpu_gen, &u, incarnation, gpu_id);
 		ok = !bridge_has_unfrozen_backing_locked(&u, incarnation);
 	} else {
 		bool is_frozen;
@@ -2243,7 +2253,7 @@ void nvUvmInterfaceUnregisterGpu(const NvProcessorUuid *gpuUuid)
 	if (became_inactive && idx >= 0 && gpu_gen != 0) {
 		mutex_lock(&g_bridge_lock);
 		if (nv_rs_uvm_bridge_purge_quiesced_channels(gpuUuid->uuid, gpu_inc))
-			bridge_quarantine_drain_locked(idx, gpu_gen, gpuUuid, gpu_inc);
+			bridge_quarantine_drain_locked(idx, gpu_gen, gpuUuid, gpu_inc, U32_MAX);
 		mutex_unlock(&g_bridge_lock);
 	}
 }

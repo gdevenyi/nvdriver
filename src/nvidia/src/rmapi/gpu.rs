@@ -10119,12 +10119,17 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
         // A video memory object that still holds the USERD of a live channel: the frames
         // Freeing a USERD memory object immediately returns its frames to the allocator
         // (verified against the executed original in chan-channel-free line 38818).
-        let held_by_channel = self
+        let _ = self
             .classes
             .channels
             .userd_released(object.client, object.handle);
         let keep_sparse_orphan = self.teardown_dma_and_sparse(object);
-        if let Some(memory) = self.classes.memory.remove(object.client, object.handle) {
+        let channels = &self.classes.channels;
+        if let Some(memory) = self.classes.memory.remove_preserving_system_userd(
+            object.client,
+            object.handle,
+            |pages| channels.has_sysmem_userd(pages),
+        ) {
             if let Some((orphan_pdb, orphan_sid, orphan_frozen)) = keep_sparse_orphan {
                 if let Backing::Virtual {
                     range: Some(ext), ..
@@ -10172,20 +10177,6 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                         _ => {}
                     }
                 });
-            if let Backing::System { pages, .. } = memory.backing {
-                let keep_orphan = (held_by_channel
-                    || !self
-                        .classes
-                        .memory
-                        .has_backing_ref(memory.gpu, memory.backing))
-                    && self.classes.channels.has_sysmem_userd(pages);
-                if keep_orphan && !self.classes.memory.has_system_orphan(pages) {
-                    let mut orphan = memory;
-                    orphan.client = 0;
-                    orphan.handle = 0;
-                    let _ = self.classes.memory.insert(orphan);
-                }
-            }
             let needs_release = !matches!(
                 memory.backing,
                 Backing::Video { scatter_id: 0, .. }

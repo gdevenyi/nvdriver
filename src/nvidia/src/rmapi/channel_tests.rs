@@ -57,6 +57,8 @@ pub(super) struct RecordingEngine {
     pub buffers: Vec<ContextBuffer>,
     /// The call with this name fails with the status.
     pub fail: Option<(&'static str, NvStatus)>,
+    /// Optional second failing call name for rollback tests (e.g. `runlist-begin` + `unbind`).
+    pub fail_extra: Option<(&'static str, NvStatus)>,
     /// Optional per-group failure for `preempt_group(group == target)`.
     pub fail_preempt_group: Option<(u32, NvStatus)>,
     pub scrub_rebuild_runlist: Option<u32>,
@@ -89,6 +91,7 @@ impl Default for RecordingEngine {
             words: BTreeMap::new(),
             buffers: Vec::new(),
             fail: None,
+            fail_extra: None,
             fail_preempt_group: None,
             scrub_rebuild_runlist: None,
             runlist_prefix: 0,
@@ -105,10 +108,17 @@ impl Default for RecordingEngine {
 
 impl RecordingEngine {
     fn result(&self, name: &str) -> NvStatus {
-        match self.fail {
-            Some((failing, status)) if failing == name => status,
-            _ => status::OK,
+        if let Some((failing, status)) = self.fail {
+            if failing == name {
+                return status;
+            }
         }
+        if let Some((failing, status)) = self.fail_extra {
+            if failing == name {
+                return status;
+            }
+        }
+        status::OK
     }
     pub fn word(&self, instance: u64, offset: u32) -> Option<u32> {
         self.words.get(&(instance, offset)).copied()
@@ -6672,6 +6682,11 @@ fn schedule_retries_retiring_runlist_before_rejecting_mismatch_and_blocks_matchi
             .0,
         0
     );
+    assert!(world
+        .node
+        .classes
+        .channels
+        .set_context_bound(world.client, CH_3B0, true));
 
     // 1. Mismatched default GR0 runlist (0 != 5): schedule must retry runlist 5 FIRST,
     //    and return INVALID_STATE only because preemption remains pending.
@@ -6818,6 +6833,11 @@ fn schedule_confirmed_retiring_retry_allows_replacement_default_runlist() {
             .0,
         0
     );
+    assert!(world
+        .node
+        .classes
+        .channels
+        .set_context_bound(world.client, CH_3B0, true));
 
     // Clear fault without manual recovery: `CMD_SCHEDULE` must retry runlist 5 first, confirm
     // retirement, and then let `CH_3B0` proceed with its default GR0 runlist (0).
@@ -7296,6 +7316,389 @@ fn group_free_with_channel_preempt_retains_group_for_sibling_channel_unbind() {
             .unwrap()
             .id,
         hw_tsg
+    );
+}
+
+#[test]
+fn schedule_rejects_flag_3b0_replacement_with_stale_runlist_resolving_to_gr0() {
+    let mut world = World::new();
+    world.engine.ce2_runlist = Some(5);
+    let client = world.client;
+    const TSG_GR: u32 = 0x5c00_0100;
+    const CH_OLD: u32 = 0x5c00_0101;
+    const COPY_OLD: u32 = 0x5c00_0102;
+    const CH_REP: u32 = 0x5c00_0103;
+    const TSG_CE: u32 = 0x5c00_0104;
+    const CH_CE_OLD: u32 = 0x5c00_0105;
+    const COPY_CE_OLD: u32 = 0x5c00_0106;
+    const CH_CE_REP: u32 = 0x5c00_0107;
+    const CH_CE_SIB: u32 = 0x5c00_0108;
+    const COPY_CE_SIB: u32 = 0x5c00_0109;
+
+    // 1. Schedule on non-GR runlist 5, then free the sole channel so `group.runlist_assigned`
+    //    resets to `false` while `group.runlist` still holds stale `5`.
+    assert_eq!(
+        world
+            .alloc(
+                DEVICE,
+                TSG_GR,
+                channel::CLASS_GROUP,
+                &group_params(0, SPACE, channel::ENGINE_COPY0 + 2),
+            )
+            .0,
+        0
+    );
+    let old_params = ChannelParams::workload(0, NOTIFIER, 0);
+    assert_eq!(world.channel(TSG_GR, CH_OLD, &old_params).0, 0);
+    assert_eq!(
+        world
+            .alloc(CH_OLD, COPY_OLD, channel::CLASS_COPY, &copy_params(0, 2))
+            .0,
+        0
+    );
+    assert_eq!(
+        world.control(TSG_GR, channel::CMD_SCHEDULE, &[1, 0, 0]).0,
+        0
+    );
+    assert_eq!(world.free(CH_OLD), 0);
+
+    // Allocate an unbound external-VA `flag_3b0` replacement: inherits stale `runlist == 5`
+    // with `runlist_set == false` and `context_bound == false`.
+    let mut rep_params = ChannelParams::workload(1, NOTIFIER, 0);
+    rep_params.flags |= 1 << 6;
+    assert_eq!(world.channel(TSG_GR, CH_REP, &rep_params).0, 0);
+    let rep_before = world.node.classes.channels.channel(client, CH_REP).unwrap();
+    assert!(rep_before.flag_3b0);
+    assert_eq!(rep_before.runlist, 5);
+    assert!(!rep_before.runlist_set);
+    assert!(!rep_before.context_bound);
+
+    // `schedule()` resolves the group's effective runlist to GR0 (0) BEFORE the
+    // `kchannelIsSchedulable` preflight and must reject with `INVALID_STATE` before
+    // binding, enabling, or submitting any member.
+    world.engine.take();
+    assert_eq!(
+        world.control(TSG_GR, channel::CMD_SCHEDULE, &[1, 0, 0]).0,
+        status::INVALID_STATE.0
+    );
+    assert!(
+        !world.engine.log.iter().any(|e| {
+            e.starts_with("bind ") || e.starts_with("enable ") || e.starts_with("runlist-submit ")
+        }),
+        "preflight must reject unbound GR0 replacement before staging: {:?}",
+        world.engine.log
+    );
+    let rep_rejected = world.node.classes.channels.channel(client, CH_REP).unwrap();
+    assert!(!rep_rejected.bound && !rep_rejected.enabled && !rep_rejected.on_runlist);
+
+    // Once `context_bound` is set, `schedule()` stages and submits cleanly on GR0.
+    assert!(world
+        .node
+        .classes
+        .channels
+        .set_context_bound(client, CH_REP, true));
+    world.engine.take();
+    assert_eq!(
+        world.control(TSG_GR, channel::CMD_SCHEDULE, &[1, 0, 0]).0,
+        0
+    );
+    let rep_sched = world.node.classes.channels.channel(client, CH_REP).unwrap();
+    assert_eq!(rep_sched.runlist, 0);
+    assert!(rep_sched.runlist_set && rep_sched.bound && rep_sched.enabled);
+    assert!(
+        world.engine.log.iter().any(|e| e == "runlist-submit rl=0"),
+        "expected GR0 runlist submit after context bind: {:?}",
+        world.engine.log
+    );
+
+    // 2. When the group's effective runlist resolves to non-GR runlist 5 (e.g. via a copy
+    //    sibling), an external-VA `flag_3b0` replacement with `runlist_set == false` and
+    //    `context_bound == false` still stages and schedules cleanly.
+    assert_eq!(
+        world
+            .alloc(
+                DEVICE,
+                TSG_CE,
+                channel::CLASS_GROUP,
+                &group_params(0, SPACE, channel::ENGINE_COPY0 + 2),
+            )
+            .0,
+        0
+    );
+    let ce_old = ChannelParams::workload(2, NOTIFIER, 0);
+    assert_eq!(world.channel(TSG_CE, CH_CE_OLD, &ce_old).0, 0);
+    assert_eq!(
+        world
+            .alloc(
+                CH_CE_OLD,
+                COPY_CE_OLD,
+                channel::CLASS_COPY,
+                &copy_params(0, 2)
+            )
+            .0,
+        0
+    );
+    assert_eq!(
+        world.control(TSG_CE, channel::CMD_SCHEDULE, &[1, 0, 0]).0,
+        0
+    );
+    assert_eq!(world.free(CH_CE_OLD), 0);
+
+    let mut ce_rep = ChannelParams::workload(3, NOTIFIER, 0);
+    ce_rep.flags |= 1 << 6;
+    assert_eq!(world.channel(TSG_CE, CH_CE_REP, &ce_rep).0, 0);
+    let mut ce_sib = ChannelParams::workload(4, NOTIFIER, 0);
+    ce_sib.flags |= 1 << 6;
+    assert_eq!(world.channel(TSG_CE, CH_CE_SIB, &ce_sib).0, 0);
+    assert_eq!(
+        world
+            .alloc(
+                CH_CE_SIB,
+                COPY_CE_SIB,
+                channel::CLASS_COPY,
+                &copy_params(0, 2)
+            )
+            .0,
+        0
+    );
+    let ce_rep_before = world
+        .node
+        .classes
+        .channels
+        .channel(client, CH_CE_REP)
+        .unwrap();
+    assert!(!ce_rep_before.runlist_set && !ce_rep_before.context_bound);
+
+    world.engine.take();
+    assert_eq!(
+        world.control(TSG_CE, channel::CMD_SCHEDULE, &[1, 0, 0]).0,
+        0
+    );
+    let ce_rep_after = world
+        .node
+        .classes
+        .channels
+        .channel(client, CH_CE_REP)
+        .unwrap();
+    assert_eq!(ce_rep_after.runlist, 5);
+    assert!(ce_rep_after.runlist_set && ce_rep_after.bound && ce_rep_after.enabled);
+    assert!(
+        world.engine.log.iter().any(|e| e == "runlist-submit rl=5"),
+        "expected copy runlist submit without context_bound: {:?}",
+        world.engine.log
+    );
+}
+
+#[test]
+fn schedule_rollback_unbind_and_disable_failure_retains_flag_3b0_channel_until_recovery() {
+    let mut world = World::new();
+    world.engine.ce2_runlist = Some(5);
+    let client = world.client;
+    const TSG_H: u32 = 0x5c00_0110;
+    const CH_A: u32 = 0x5c00_0111;
+    const COPY_A: u32 = 0x5c00_0112;
+    const CH_B: u32 = 0x5c00_0113;
+    const CH_C: u32 = 0x5c00_0114;
+
+    assert_eq!(
+        world
+            .alloc(
+                DEVICE,
+                TSG_H,
+                channel::CLASS_GROUP,
+                &group_params(0, SPACE, channel::ENGINE_COPY0 + 2),
+            )
+            .0,
+        0
+    );
+    let ch_a_params = ChannelParams::workload(0, NOTIFIER, 0);
+    assert_eq!(world.channel(TSG_H, CH_A, &ch_a_params).0, 0);
+    assert_eq!(
+        world
+            .alloc(CH_A, COPY_A, channel::CLASS_COPY, &copy_params(0, 2))
+            .0,
+        0
+    );
+    assert_eq!(world.control(TSG_H, channel::CMD_SCHEDULE, &[1, 0, 0]).0, 0);
+
+    // 1. Newly staged `flag_3b0` replacement `CH_B` fails runlist preparation AND fails
+    //    `unbind` during rollback -> must keep `bound == true` so `channel_free` retains it
+    //    as `retire_pending` without freeing its instance block until recovery succeeds.
+    let mut ch_b_params = ChannelParams::workload(1, NOTIFIER, 0);
+    ch_b_params.flags |= 1 << 6;
+    assert_eq!(world.channel(TSG_H, CH_B, &ch_b_params).0, 0);
+    let ch_b_id = world.id(CH_B);
+
+    world.engine.fail = Some(("runlist-begin", status::TIMEOUT));
+    world.engine.fail_extra = Some(("unbind", status::RESOURCE_LOST));
+    world.engine.take();
+    assert_eq!(
+        world.control(TSG_H, channel::CMD_SCHEDULE, &[1, 0, 0]).0,
+        status::TIMEOUT.0
+    );
+    let ch_b_after = world.node.classes.channels.channel(client, CH_B).unwrap();
+    assert!(
+        ch_b_after.bound && !ch_b_after.enabled && !ch_b_after.on_runlist,
+        "failed rollback unbind must preserve bound=true on flag_3b0 channel"
+    );
+
+    // Freeing `CH_B` skips HW stop (`flag_3b0`) and must retain it as `retire_pending`
+    // without calling `instance-free`.
+    world.engine.fail = Some(("unbind", status::RESOURCE_LOST));
+    world.engine.fail_extra = None;
+    world.engine.take();
+    assert_eq!(world.free(CH_B), 0);
+    assert!(
+        !world
+            .engine
+            .log
+            .iter()
+            .any(|e| e.starts_with("instance-free ")),
+        "freeing flag_3b0 channel with failed rollback unbind must not free instance: {:?}",
+        world.engine.log
+    );
+
+    // Recovery while `unbind` still fails must keep the instance retained.
+    world.engine.take();
+    world
+        .node
+        .classes
+        .channels
+        .recover_retired_channels(&mut world.engine, GPU);
+    assert!(
+        world
+            .engine
+            .log
+            .iter()
+            .any(|e| e == &format!("unbind ch={ch_b_id:x}")),
+        "expected deferred unbind retry: {:?}",
+        world.engine.log
+    );
+    assert!(
+        !world
+            .engine
+            .log
+            .iter()
+            .any(|e| e.starts_with("instance-free ")),
+        "deferred recovery must not free instance while unbind fails: {:?}",
+        world.engine.log
+    );
+
+    // Once `unbind` succeeds, recovery unbinds and frees `CH_B`'s instance.
+    world.engine.fail = None;
+    world.engine.take();
+    world
+        .node
+        .classes
+        .channels
+        .recover_retired_channels(&mut world.engine, GPU);
+    assert!(
+        world
+            .engine
+            .log
+            .iter()
+            .any(|e| e == &format!("unbind ch={ch_b_id:x}"))
+            && world
+                .engine
+                .log
+                .iter()
+                .any(|e| e.starts_with(&format!("instance-free ch={ch_b_id:x} "))),
+        "recovery must unbind and free flag_3b0 instance once unbind succeeds: {:?}",
+        world.engine.log
+    );
+
+    // 2. If rollback `disable` ALSO fails on a newly staged `flag_3b0` replacement `CH_C`,
+    //    both `enabled` and `bound` remain set and deferred recovery disables before unbinding
+    //    and freeing the instance.
+    let mut ch_c_params = ChannelParams::workload(2, NOTIFIER, 0);
+    ch_c_params.flags |= 1 << 6;
+    assert_eq!(world.channel(TSG_H, CH_C, &ch_c_params).0, 0);
+    let ch_c_id = world.id(CH_C);
+
+    world.engine.fail = Some(("runlist-begin", status::TIMEOUT));
+    world.engine.fail_extra = Some(("disable", status::RESOURCE_LOST));
+    world.engine.take();
+    assert_eq!(
+        world.control(TSG_H, channel::CMD_SCHEDULE, &[1, 0, 0]).0,
+        status::TIMEOUT.0
+    );
+    let ch_c_after = world.node.classes.channels.channel(client, CH_C).unwrap();
+    assert!(
+        ch_c_after.enabled && ch_c_after.bound,
+        "failed rollback disable must keep enabled=true and bound=true"
+    );
+
+    world.engine.fail = Some(("disable", status::RESOURCE_LOST));
+    world.engine.fail_extra = None;
+    world.engine.take();
+    assert_eq!(world.free(CH_C), 0);
+    assert!(
+        !world
+            .engine
+            .log
+            .iter()
+            .any(|e| e.starts_with("instance-free ")),
+        "freeing flag_3b0 channel with failed rollback disable must not free instance: {:?}",
+        world.engine.log
+    );
+
+    // Recovery while `disable` still fails must neither unbind nor free the instance.
+    world.engine.take();
+    world
+        .node
+        .classes
+        .channels
+        .recover_retired_channels(&mut world.engine, GPU);
+    assert!(
+        world
+            .engine
+            .log
+            .iter()
+            .any(|e| e == &format!("disable ch={ch_c_id:x}")),
+        "expected deferred disable retry: {:?}",
+        world.engine.log
+    );
+    assert!(
+        !world.engine.log.iter().any(|e| e.starts_with("unbind "))
+            && !world
+                .engine
+                .log
+                .iter()
+                .any(|e| e.starts_with("instance-free ")),
+        "deferred recovery must not unbind or free while disable fails: {:?}",
+        world.engine.log
+    );
+
+    // Once `disable` succeeds, recovery disables, then unbinds, then frees the instance.
+    world.engine.fail = None;
+    world.engine.take();
+    world
+        .node
+        .classes
+        .channels
+        .recover_retired_channels(&mut world.engine, GPU);
+    let disable_pos = world
+        .engine
+        .log
+        .iter()
+        .position(|e| e == &format!("disable ch={ch_c_id:x}"))
+        .expect("recovery must disable channel");
+    let unbind_pos = world
+        .engine
+        .log
+        .iter()
+        .position(|e| e == &format!("unbind ch={ch_c_id:x}"))
+        .expect("recovery must unbind channel");
+    let free_pos = world
+        .engine
+        .log
+        .iter()
+        .position(|e| e.starts_with(&format!("instance-free ch={ch_c_id:x} ")))
+        .expect("recovery must free channel instance");
+    assert!(
+        disable_pos < unbind_pos && unbind_pos < free_pos,
+        "expected disable -> unbind -> instance-free order: {:?}",
+        world.engine.log
     );
 }
 

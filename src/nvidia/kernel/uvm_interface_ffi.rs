@@ -32,7 +32,7 @@ unsafe extern "C" {
     #[cfg(not(nv_rs_edu_guest))]
     fn nv_rs_rmapi_os_page_dma(gpu_id: u32, token: u64, page_index: u64, dma_out: *mut u64) -> u32;
     #[cfg(not(nv_rs_edu_guest))]
-    fn nv_rs_uvm_release_retained_backing_uuid(uuid: *const u8, incarnation: u64);
+    fn nv_rs_uvm_release_retained_backing_uuid(gpu_id: u32, uuid: *const u8, incarnation: u64);
 }
 
 type KernelUvmRegistry = UvmInterfaceRegistry<crate::rmapi_node::kernel_alloc::KernelAlloc>;
@@ -259,6 +259,35 @@ pub unsafe extern "C" fn nv_rs_uvm_bridge_gpu_incarnation(uuid: *const [u8; 16])
     }
 }
 
+/// Returns `true` ONLY when `(gpu_id, incarnation)` (or, when `gpu_id == u32::MAX`, the GPU
+/// currently mapped to `uuid`) confirmed hardware quiescence (or verified same-PCI-device
+/// adopted successor quiescence). Validating against the record's own `gpu_id` avoids
+/// mis-resolving `uuid` to a relocated GPU at a different BDF.
+/// Acquires `nv_rs_rm_api_lock` before `nv_rs_rmapi_node_lock` (strict lock order).
+#[unsafe(no_mangle)]
+#[inline(never)]
+pub unsafe extern "C" fn nv_rs_uvm_bridge_gpu_is_quiesced_for_gpu(
+    gpu_id: u32,
+    uuid: *const [u8; 16],
+    incarnation: u64,
+) -> bool {
+    unsafe {
+        let _guard = LockGuard::acquire();
+        let gid = if gpu_id != u32::MAX {
+            gpu_id
+        } else {
+            if uuid.is_null() {
+                return false;
+            }
+            let Some(g) = iface_mut().gpu_id_for_uuid(&*uuid) else {
+                return false;
+            };
+            g
+        };
+        crate::rmapi_node::is_gpu_confirmed_quiesced(gid, incarnation)
+    }
+}
+
 /// Returns `true` ONLY when `(uuid, incarnation)` maps to a known GPU whose matching
 /// attachment (or verified same-PCI-device adopted successor) confirmed hardware quiescence.
 /// Acquires `nv_rs_rm_api_lock` before `nv_rs_rmapi_node_lock` (strict lock order).
@@ -268,16 +297,7 @@ pub unsafe extern "C" fn nv_rs_uvm_bridge_gpu_is_quiesced(
     uuid: *const [u8; 16],
     incarnation: u64,
 ) -> bool {
-    unsafe {
-        if uuid.is_null() {
-            return false;
-        }
-        let _guard = LockGuard::acquire();
-        match iface_mut().gpu_id_for_uuid(&*uuid) {
-            Some(gid) => crate::rmapi_node::is_gpu_confirmed_quiesced(gid, incarnation),
-            None => false,
-        }
-    }
+    unsafe { nv_rs_uvm_bridge_gpu_is_quiesced_for_gpu(u32::MAX, uuid, incarnation) }
 }
 
 /// Resolves the 16-byte GPU UUID for the current PCI attachment at `gpu_id`, preferring
@@ -306,22 +326,29 @@ pub unsafe extern "C" fn nv_rs_uvm_bridge_gpu_uuid_by_id(
     }
 }
 
-/// Atomically verifies confirmed quiescence for `(uuid, incarnation)` under `nv_rs_rm_api_lock`,
-/// purges non-frozen `teardown_failed` channels and GPU-scoped quarantined allocs BEFORE
+/// Atomically verifies confirmed quiescence for `(gpu_id, incarnation)` (falling back to
+/// `uuid` resolution only when `gpu_id == u32::MAX`) under `nv_rs_rm_api_lock`, purges
+/// non-frozen `teardown_failed` channels and GPU-scoped quarantined allocs BEFORE
 /// quarantined USERD/GPFIFO/sysmem backing is freed.
 #[unsafe(no_mangle)]
 #[inline(never)]
-pub unsafe extern "C" fn nv_rs_uvm_bridge_purge_quiesced_channels(
+pub unsafe extern "C" fn nv_rs_uvm_bridge_purge_quiesced_channels_for_gpu(
+    gpu_id: u32,
     uuid: *const [u8; 16],
     incarnation: u64,
 ) -> bool {
     unsafe {
-        if uuid.is_null() {
-            return false;
-        }
         let _guard = LockGuard::acquire();
-        let Some(gid) = iface_mut().gpu_id_for_uuid(&*uuid) else {
-            return false;
+        let gid = if gpu_id != u32::MAX {
+            gpu_id
+        } else {
+            if uuid.is_null() {
+                return false;
+            }
+            let Some(g) = iface_mut().gpu_id_for_uuid(&*uuid) else {
+                return false;
+            };
+            g
         };
         if !crate::rmapi_node::is_gpu_confirmed_quiesced(gid, incarnation) {
             return false;
@@ -331,6 +358,18 @@ pub unsafe extern "C" fn nv_rs_uvm_bridge_purge_quiesced_channels(
         iface.reclaim_quarantined_allocs_for_gpu(gid, incarnation);
         true
     }
+}
+
+/// Atomically verifies confirmed quiescence for `(uuid, incarnation)` under `nv_rs_rm_api_lock`,
+/// purges non-frozen `teardown_failed` channels and GPU-scoped quarantined allocs BEFORE
+/// quarantined USERD/GPFIFO/sysmem backing is freed.
+#[unsafe(no_mangle)]
+#[inline(never)]
+pub unsafe extern "C" fn nv_rs_uvm_bridge_purge_quiesced_channels(
+    uuid: *const [u8; 16],
+    incarnation: u64,
+) -> bool {
+    unsafe { nv_rs_uvm_bridge_purge_quiesced_channels_for_gpu(u32::MAX, uuid, incarnation) }
 }
 
 /// Returns `true` if `channel` is still retained in the UVM registry (live or `teardown_failed`),

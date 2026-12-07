@@ -305,6 +305,16 @@ pub struct ExternalUnmapFailure {
     pub ptes_cleared: bool,
 }
 
+/// Outcome of [`Backend::semaphore_pool_map_user`], distinguishing a clean failure or
+/// confirmed rollback from a failure whose internal rollback TLB invalidation could not be
+/// confirmed (requiring the pool backing and VA span to stay retained on that GPU).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SemaphorePoolMapOutcome {
+    Mapped,
+    FailedRollbackConfirmed(NvStatus),
+    FailedRollbackUnconfirmed(NvStatus),
+}
+
 /// The GPU- and RM-facing half of the module. Method comments name the calls of the stock
 /// module each one stands for; see `analysis/closed-driver-580/uvm.md` for their effects.
 pub trait Backend {
@@ -349,13 +359,15 @@ pub trait Backend {
         self.destroy_gpu_va_space(gpu_va_space)?;
         Ok(true)
     }
-    /// Infallibly pins the RM memory object `(memory_client, memory_object)` mapped in
-    /// `gpu_va_space` before `keep_gpu_va_space` detaches the tree and file bookkeeping drops
-    /// its external-map ledger, ensuring a kept page tree never retains live PTEs to an
-    /// unreferenced RM memory object.
+    /// Infallibly pins the external mapping `[base, base + length)` of RM memory object
+    /// `(memory_client, memory_object)` in `gpu_va_space` before `keep_gpu_va_space` detaches
+    /// the tree and file bookkeeping drops its external-map ledger, ensuring a kept page tree
+    /// never retains live PTEs to an unreferenced RM memory object.
     fn pin_external_for_kept_va_space(
         &mut self,
         _gpu_va_space: u64,
+        _base: u64,
+        _length: u64,
         _memory_client: u32,
         _memory_object: u32,
     ) -> Result<(), Unavailable> {
@@ -457,7 +469,7 @@ pub trait Backend {
         gpu_va_space: u64,
         protection: Protection,
         cacheable: bool,
-    ) -> Result<NvStatus, Unavailable>;
+    ) -> Result<SemaphorePoolMapOutcome, Unavailable>;
     fn semaphore_pool_unmap_user(
         &mut self,
         base: u64,
@@ -467,7 +479,13 @@ pub trait Backend {
     fn semaphore_pool_map_cpu(&mut self, base: u64) -> Result<NvStatus, Unavailable>;
     /// `uvm_mem_free`. While a GPU VA space of the file is held or kept
     /// (`hold_gpu_va_space`, `keep_gpu_va_space`), the pool stays allocated instead.
-    fn semaphore_pool_free(&mut self, base: u64) -> Result<(), Unavailable>;
+    /// Returns `Ok(true)` when the pool was retained on at least one still-attached (non-kept)
+    /// GPU VA space so the caller keeps the VA span reserved until those VA spaces detach.
+    fn semaphore_pool_free(&mut self, base: u64) -> Result<bool, Unavailable>;
+    /// Returns `true` when `gpu_va_space` still has a retained semaphore pool pending at `base`.
+    fn semaphore_pool_held_on_va_space(&self, _base: u64, _gpu_va_space: u64) -> bool {
+        false
+    }
     /// Retains a semaphore pool's backing pages keyed to the GPU VA-space trees in
     /// `pending_trees` that still owe unmap/invalidation or retirement confirmation. Once
     /// every tree in `pending_trees` confirms `semaphore_pool_unmap_user` or cleanly retires,
@@ -629,11 +647,13 @@ pub enum RangeKind {
         owner: Option<u8>,
     },
     /// Semaphore pool whose rollback unmap/invalidation could not be confirmed on one or
-    /// more attached GPU VA spaces (`pending_gpus`). Keeps the VA span reserved and
-    /// non-reusable until every GPU in `pending_gpus` confirms `semaphore_pool_unmap_user`
-    /// or detaches its GPU VA space.
+    /// more attached GPU VA spaces (`pending_gpus`), or whose backing remains mapped in still-
+    /// attached held GPU VA spaces (`held_gpus`). Keeps the VA span reserved and non-reusable
+    /// until every GPU in `pending_gpus` confirms `semaphore_pool_unmap_user` (or detaches) and
+    /// every GPU in `held_gpus` detaches its GPU VA space.
     RetainedSemaphorePool {
         pending_gpus: u32,
+        held_gpus: u32,
     },
 }
 
@@ -667,10 +687,59 @@ struct ExternalMap {
     client: u32,
     object: u32,
     offset: u64,
-    /// True when `unmap_external` already cleared the hardware PTEs and then failed TLB
-    /// invalidation: the entry and its backing identity stay retained for retry/cleanup,
-    /// but are excluded from live `external_object` lookups.
-    ptes_cleared: bool,
+    /// Inclusive sub-span `[cleared_start, cleared_end]` within `[start, end]` whose hardware
+    /// PTEs were cleared by a failed `unmap_external` TLB invalidation (`cleared_end == 0`
+    /// means no cleared sub-span, since valid UVM VAs are always `>= PAGE_SIZE_4K`).
+    cleared_start: u64,
+    cleared_end: u64,
+}
+
+impl ExternalMap {
+    fn has_cleared_span(&self) -> bool {
+        self.cleared_end != 0 && self.cleared_start <= self.cleared_end
+    }
+
+    fn overlaps_cleared(&self, lo: u64, hi: u64) -> bool {
+        self.has_cleared_span() && self.cleared_start <= hi && lo <= self.cleared_end
+    }
+
+    fn record_cleared(&mut self, lo: u64, hi: u64) {
+        let lo = lo.max(self.start);
+        let hi = hi.min(self.end);
+        if lo > hi {
+            return;
+        }
+        if !self.has_cleared_span() {
+            self.cleared_start = lo;
+            self.cleared_end = hi;
+        } else {
+            self.cleared_start = self.cleared_start.min(lo);
+            self.cleared_end = self.cleared_end.max(hi);
+        }
+    }
+
+    fn clipped(self, new_start: u64, new_end: u64) -> Self {
+        let (cleared_start, cleared_end) = if self.has_cleared_span() {
+            let cs = self.cleared_start.max(new_start);
+            let ce = self.cleared_end.min(new_end);
+            if cs <= ce {
+                (cs, ce)
+            } else {
+                (0, 0)
+            }
+        } else {
+            (0, 0)
+        };
+        Self {
+            start: new_start,
+            end: new_end,
+            // saturating: a bogus offset from user space then fails the export's bounds check
+            offset: self.offset.saturating_add(new_start - self.start),
+            cleared_start,
+            cleared_end,
+            ..self
+        }
+    }
 }
 
 const NO_MAP: ExternalMap = ExternalMap {
@@ -680,7 +749,8 @@ const NO_MAP: ExternalMap = ExternalMap {
     client: 0,
     object: 0,
     offset: 0,
-    ptes_cleared: false,
+    cleared_start: 0,
+    cleared_end: 0,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -802,7 +872,8 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
             let Some(map) = self.maps[..self.map_count].get(self.map_lower(gpu, va)) else {
                 continue;
             };
-            if map.gpu != gpu || map.ptes_cleared || map.start > va || last > map.end {
+            if map.gpu != gpu || map.start > va || last > map.end || map.overlaps_cleared(va, last)
+            {
                 continue;
             }
             let this = (
@@ -901,7 +972,7 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
                     map.object,
                 ) {
                     if failure.ptes_cleared {
-                        self.maps[index].ptes_cleared = true;
+                        self.maps[index].record_cleared(map.start, map.end);
                     }
                     self.remove_maps(first, index);
                     return Err(failure.error);
@@ -922,7 +993,13 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
     ) -> Result<(), Unavailable> {
         let (first, last) = self.maps_within(gpu, 0, u64::MAX);
         for &map in &self.maps[first..last] {
-            backend.pin_external_for_kept_va_space(token, map.client, map.object)?;
+            backend.pin_external_for_kept_va_space(
+                token,
+                map.start,
+                map.end - map.start + 1,
+                map.client,
+                map.object,
+            )?;
         }
         Ok(())
     }
@@ -1451,11 +1528,17 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
             if !matches!(range.kind, RangeKind::SemaphorePool { .. }) {
                 continue;
             }
-            let result =
-                self.map_pool_user(environment, backend, &range, &gpu.properties, token)?;
-            if result != status::OK {
-                self.remove_gpu_va_space(backend, id)?;
-                return Ok(result);
+            match self.map_pool_user(environment, backend, &range, &gpu.properties, token)? {
+                SemaphorePoolMapOutcome::Mapped => {}
+                SemaphorePoolMapOutcome::FailedRollbackConfirmed(result) => {
+                    self.remove_gpu_va_space(backend, id)?;
+                    return Ok(result);
+                }
+                SemaphorePoolMapOutcome::FailedRollbackUnconfirmed(result) => {
+                    self.uncertain_cleanup_gpus |= 1 << id;
+                    self.remove_gpu_va_space(backend, id)?;
+                    return Ok(result);
+                }
             }
         }
         Ok(status::OK)
@@ -1469,7 +1552,7 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
         range: &Range,
         gpu: &GpuProperties,
         token: u64,
-    ) -> Result<NvStatus, Unavailable> {
+    ) -> Result<SemaphorePoolMapOutcome, Unavailable> {
         let RangeKind::SemaphorePool {
             read_write,
             read_only,
@@ -1477,11 +1560,13 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
             ..
         } = range.kind
         else {
-            return Ok(status::OK);
+            return Ok(SemaphorePoolMapOutcome::Mapped);
         };
         let length = range.end - range.start + 1;
         if !can_address(environment, gpu, range.start, length) {
-            return Ok(status::OUT_OF_RANGE);
+            return Ok(SemaphorePoolMapOutcome::FailedRollbackConfirmed(
+                status::OUT_OF_RANGE,
+            ));
         }
         let protection = if read_only >> gpu.id & 1 != 0 {
             Protection::ReadOnly
@@ -1560,15 +1645,16 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
                     backend.semaphore_pool_unmap_user(range.start, token)?;
                     idx += 1;
                 }
-                RangeKind::RetainedSemaphorePool { pending_gpus }
-                    if !keep && ((*pending_gpus >> gpu) & 1 != 0) =>
-                {
+                RangeKind::RetainedSemaphorePool {
+                    pending_gpus,
+                    held_gpus,
+                } if !keep && ((*pending_gpus >> gpu) & 1 != 0) => {
                     if backend
                         .semaphore_pool_unmap_user(range.start, token)
                         .is_ok()
                     {
                         *pending_gpus &= !(1u32 << gpu);
-                        if *pending_gpus == 0 {
+                        if *pending_gpus == 0 && *held_gpus == 0 {
                             self.remove_range(idx);
                             continue;
                         }
@@ -1726,7 +1812,8 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
                     client: memory.client,
                     object: memory.object,
                     offset,
-                    ptes_cleared: false,
+                    cleared_start: 0,
+                    cleared_end: 0,
                 },
             );
             mapped |= 1 << gpu.id;
@@ -1801,7 +1888,22 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
             RangeKind::SemaphorePool {
                 cpu_mapped: true, ..
             } => return Ok(status::INVALID_ARGUMENT),
-            RangeKind::SemaphorePool { .. } => backend.semaphore_pool_free(base)?,
+            RangeKind::SemaphorePool { .. } => {
+                if backend.semaphore_pool_free(base)? {
+                    let held_gpus = self.attached_held_gpus_for_pool(backend, base);
+                    if held_gpus != 0 {
+                        self.ranges[index] = Some(Range {
+                            start: base,
+                            end: base + length - 1,
+                            kind: RangeKind::RetainedSemaphorePool {
+                                pending_gpus: 0,
+                                held_gpus,
+                            },
+                        });
+                        return Ok(status::OK);
+                    }
+                }
+            }
             RangeKind::SkedReflected { gpu } => {
                 if let Some(token) = gpu.and_then(|gpu| self.gpu_va_space(gpu)) {
                     backend.unmap_sked_reflected(token, base, length)?;
@@ -1846,41 +1948,19 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
             {
                 if failure.ptes_cleared {
                     if self.map_count + 2 <= R {
-                        self.maps[first].end = base - 1;
-                        self.insert_map(
-                            first + 1,
-                            ExternalMap {
-                                start: base,
-                                end,
-                                offset: head.offset.saturating_add(base - head.start),
-                                ptes_cleared: true,
-                                ..head
-                            },
-                        );
-                        self.insert_map(
-                            first + 2,
-                            ExternalMap {
-                                start: end + 1,
-                                offset: head.offset.saturating_add(end + 1 - head.start),
-                                ..head
-                            },
-                        );
+                        self.maps[first] = head.clipped(head.start, base - 1);
+                        let mut cleared_mid = head.clipped(base, end);
+                        cleared_mid.record_cleared(base, end);
+                        self.insert_map(first + 1, cleared_mid);
+                        self.insert_map(first + 2, head.clipped(end + 1, head.end));
                     } else {
-                        self.maps[first].ptes_cleared = true;
+                        self.maps[first].record_cleared(base, end);
                     }
                 }
                 return Err(failure.error);
             }
-            self.maps[first].end = base - 1;
-            self.insert_map(
-                first + 1,
-                ExternalMap {
-                    start: end + 1,
-                    // saturating: a bogus offset from user space then fails the export's bounds check
-                    offset: head.offset.saturating_add(end + 1 - head.start),
-                    ..head
-                },
-            );
+            self.maps[first] = head.clipped(head.start, base - 1);
+            self.insert_map(first + 1, head.clipped(end + 1, head.end));
             return Ok(status::OK);
         }
         let mut whole = first;
@@ -1891,24 +1971,17 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
             {
                 if failure.ptes_cleared {
                     if self.map_count < R {
-                        self.maps[first].end = base - 1;
-                        self.insert_map(
-                            first + 1,
-                            ExternalMap {
-                                start: base,
-                                end: head.end,
-                                offset: head.offset.saturating_add(base - head.start),
-                                ptes_cleared: true,
-                                ..head
-                            },
-                        );
+                        self.maps[first] = head.clipped(head.start, base - 1);
+                        let mut cleared_tail = head.clipped(base, head.end);
+                        cleared_tail.record_cleared(base, head.end);
+                        self.insert_map(first + 1, cleared_tail);
                     } else {
-                        self.maps[first].ptes_cleared = true;
+                        self.maps[first].record_cleared(base, head.end);
                     }
                 }
                 return Err(failure.error);
             }
-            self.maps[first].end = base - 1;
+            self.maps[first] = head.clipped(head.start, base - 1);
             whole += 1;
         }
         // Mappings fully covered by [base, end], then a tail that runs past `end`.
@@ -1926,29 +1999,17 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
             ) {
                 if failure.ptes_cleared {
                     if self.map_count < R {
-                        self.maps[whole].end = end;
-                        self.maps[whole].ptes_cleared = true;
-                        self.insert_map(
-                            whole + 1,
-                            ExternalMap {
-                                start: end + 1,
-                                end: tail.end,
-                                offset: tail.offset.saturating_add(end + 1 - tail.start),
-                                ..tail
-                            },
-                        );
+                        let mut cleared_head = tail.clipped(tail.start, end);
+                        cleared_head.record_cleared(tail.start, end);
+                        self.maps[whole] = cleared_head;
+                        self.insert_map(whole + 1, tail.clipped(end + 1, tail.end));
                     } else {
-                        self.maps[whole].ptes_cleared = true;
+                        self.maps[whole].record_cleared(tail.start, end);
                     }
                 }
                 return Err(failure.error);
             }
-            self.maps[whole] = ExternalMap {
-                start: end + 1,
-                end: tail.end,
-                offset: tail.offset.saturating_add(end + 1 - tail.start),
-                ..tail
-            };
+            self.maps[whole] = tail.clipped(end + 1, tail.end);
         }
         Ok(status::OK)
     }
@@ -2029,8 +2090,8 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
     }
 
     /// Retries `semaphore_pool_unmap_user` on every `RangeKind::RetainedSemaphorePool`
-    /// overlapping `[base, end]`. Removes the VA reservation once every pending GPU confirms
-    /// unmap/invalidation (or has already detached its GPU VA space).
+    /// overlapping `[base, end]` for `pending_gpus` (never unmapping `held_gpus`). Removes the
+    /// VA reservation once both `pending_gpus` and `held_gpus` are empty.
     #[inline(never)]
     fn reclaim_retained_semaphore_pools_in(
         &mut self,
@@ -2051,7 +2112,11 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
             if range.start > end {
                 break;
             }
-            let RangeKind::RetainedSemaphorePool { pending_gpus } = &mut range.kind else {
+            let RangeKind::RetainedSemaphorePool {
+                pending_gpus,
+                held_gpus,
+            } = &mut range.kind
+            else {
                 idx += 1;
                 continue;
             };
@@ -2073,7 +2138,7 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
                     }
                 }
             }
-            if *pending_gpus == 0 {
+            if *pending_gpus == 0 && *held_gpus == 0 {
                 self.remove_range(idx);
             } else {
                 self.ranges[idx] = Some(range);
@@ -2092,18 +2157,45 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
             let Some(mut range) = self.ranges[idx] else {
                 continue;
             };
-            let RangeKind::RetainedSemaphorePool { pending_gpus } = &mut range.kind else {
+            let RangeKind::RetainedSemaphorePool {
+                pending_gpus,
+                held_gpus,
+            } = &mut range.kind
+            else {
                 continue;
             };
-            if (*pending_gpus & bit) == 0 {
+            if ((*pending_gpus | *held_gpus) & bit) == 0 {
                 continue;
             }
             *pending_gpus &= !bit;
-            if *pending_gpus == 0 {
+            *held_gpus &= !bit;
+            if *pending_gpus == 0 && *held_gpus == 0 {
                 self.remove_range(idx);
             } else {
                 self.ranges[idx] = Some(range);
             }
+        }
+    }
+
+    /// Computes the bitmask of attached GPU VA spaces holding a retained semaphore pool at
+    /// `base` (falling back to all attached GPU VA spaces if the backend reported active
+    /// retention without identifying a specific VA space).
+    fn attached_held_gpus_for_pool(&self, backend: &impl Backend, base: u64) -> u32 {
+        let mut held_gpus = 0u32;
+        let mut all_attached = 0u32;
+        for gpu in self.gpus.iter().flatten() {
+            if let Some(token) = gpu.va_space {
+                let bit = 1u32 << gpu.properties.id;
+                all_attached |= bit;
+                if backend.semaphore_pool_held_on_va_space(base, token) {
+                    held_gpus |= bit;
+                }
+            }
+        }
+        if held_gpus != 0 {
+            held_gpus
+        } else {
+            all_attached
         }
     }
 
@@ -2117,6 +2209,7 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
         base: u64,
         length: u64,
         mapped_user_gpus: u32,
+        unconfirmed_failing_gpu: Option<(u8, u64)>,
     ) -> Result<(), Unavailable> {
         let mut pending_gpus = 0u32;
         let mut pending_tokens = [core::hint::black_box(0u64); MAX_GPUS];
@@ -2139,15 +2232,41 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
                 }
             }
         }
+        if let Some((gpu_id, token)) = unconfirmed_failing_gpu {
+            let bit = 1u32 << gpu_id;
+            if (pending_gpus & bit) == 0 {
+                pending_gpus |= bit;
+                if pending_count < MAX_GPUS {
+                    pending_tokens[pending_count] = token;
+                    pending_count += 1;
+                }
+            }
+        }
         if pending_gpus == 0 {
-            backend.semaphore_pool_free(base)?;
+            if backend.semaphore_pool_free(base)? {
+                let held_gpus = self.attached_held_gpus_for_pool(backend, base);
+                if held_gpus != 0 {
+                    self.ranges[index] = Some(Range {
+                        start: base,
+                        end: base + length - 1,
+                        kind: RangeKind::RetainedSemaphorePool {
+                            pending_gpus: 0,
+                            held_gpus,
+                        },
+                    });
+                    return Ok(());
+                }
+            }
             self.remove_range(index);
         } else {
             backend.semaphore_pool_retain(base, &pending_tokens[..pending_count])?;
             self.ranges[index] = Some(Range {
                 start: base,
                 end: base + length - 1,
-                kind: RangeKind::RetainedSemaphorePool { pending_gpus },
+                kind: RangeKind::RetainedSemaphorePool {
+                    pending_gpus,
+                    held_gpus: 0,
+                },
             });
         }
         Ok(())
@@ -2236,6 +2355,7 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
         // BEFORE freeing the pool backing (retaining both the backing and VA span if any
         // rollback unmap cannot be confirmed).
         let mut mapped_user_gpus = 0u32;
+        let mut unconfirmed_failing_gpu: Option<(u8, u64)> = None;
         let mut err_unavail: Option<Unavailable> = None;
         for slot in 0..MAX_GPUS {
             let Some(gpu) = self.gpus[slot] else { continue };
@@ -2249,11 +2369,15 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
             if result == status::OK {
                 if let Some(token) = gpu.va_space {
                     match self.map_pool_user(environment, backend, &range, &gpu.properties, token) {
-                        Ok(status::OK) => {
+                        Ok(SemaphorePoolMapOutcome::Mapped) => {
                             mapped_user_gpus |= 1u32 << slot;
                         }
-                        Ok(st) => {
+                        Ok(SemaphorePoolMapOutcome::FailedRollbackConfirmed(st)) => {
                             result = st;
+                        }
+                        Ok(SemaphorePoolMapOutcome::FailedRollbackUnconfirmed(st)) => {
+                            result = st;
+                            unconfirmed_failing_gpu = Some((gpu.properties.id, token));
                         }
                         Err(u) => {
                             err_unavail = Some(u);
@@ -2267,7 +2391,14 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
             }
         }
         if err_unavail.is_some() || result != status::OK {
-            self.rollback_semaphore_pool_alloc(backend, index, base, length, mapped_user_gpus)?;
+            self.rollback_semaphore_pool_alloc(
+                backend,
+                index,
+                base,
+                length,
+                mapped_user_gpus,
+                unconfirmed_failing_gpu,
+            )?;
             if let Some(u) = err_unavail {
                 return Err(u);
             }
@@ -3274,8 +3405,7 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
                     } else {
                         backend.try_retire_gpu_va_space(token).unwrap_or(false)
                     };
-                    if !retired {
-                        let _ = self.pin_maps_for_kept_va_space(backend, gpu, token);
+                    if !retired && self.pin_maps_for_kept_va_space(backend, gpu, token).is_ok() {
                         let _ = backend.keep_gpu_va_space(token);
                     }
                     self.unstopped_gpus &= !(1 << gpu);

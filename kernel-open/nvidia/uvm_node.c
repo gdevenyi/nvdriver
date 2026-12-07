@@ -45,6 +45,7 @@ extern void nv_rs_uvm_file_release(void *file);
 extern void nv_rs_uvm_node_cleanup(void);
 extern void nv_rs_uvm_iface_release_storage(void);
 extern bool nv_rs_uvm_drain_deferred_frees(void);
+extern void nv_rs_uvm_reclaim_kept_trees_locked(void);
 extern u32 nv_rs_uvm_service_replayable_faults(u32 *pages_mapped_out, u32 *replays_out,
                                                u32 *cancelled_gpu_id_out,
                                                u64 *cancelled_inst_ptr_out,
@@ -100,6 +101,13 @@ void nv_rs_uvm_schedule_deferred_drain(void)
         return;
     atomic_set(&nv_rs_uvm_drain_retries, 0);
     mod_delayed_work(system_wq, &nv_rs_uvm_drain_work, 0);
+}
+
+void nv_rs_uvm_reclaim_kept_trees_rmapi_locked(void)
+{
+    mutex_lock(&nv_rs_uvm_lock);
+    nv_rs_uvm_reclaim_kept_trees_locked();
+    mutex_unlock(&nv_rs_uvm_lock);
 }
 static atomic_t nv_rs_uvm_fault_poll_active = ATOMIC_INIT(0);
 static void nv_rs_uvm_fault_work_fn(struct work_struct *work);

@@ -2714,9 +2714,10 @@ pub struct DmaMapping {
 pub const OBJECTS: usize = 2560;
 pub const MAPPINGS: usize = 3072;
 
-/// Owning UVM range for a quarantine pin committed by a failed `unmap_external` TLB
-/// invalidation, allowing a subsequent confirmed unmap of that range to release ONLY its own
-/// pin without disturbing pins owned by other ranges sharing the same backing.
+/// Owning UVM range for a backing pin committed by `map_external` (`uvm_live_mapping: true`)
+/// or by a failed `unmap_external` TLB invalidation / kept page tree (`uvm_live_mapping: false`),
+/// allowing a subsequent confirmed unmap or VA-space teardown to release ONLY its own pin
+/// without disturbing pins owned by other ranges sharing the same backing.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct UvmPinRange {
     pub gpu_va_space: u64,
@@ -2727,6 +2728,8 @@ pub struct UvmPinRange {
 /// Slot in `Table::dma_quarantine_pins`: either pre-reserved before PTE writes so
 /// unconfirmed rollback can retain backings without allocating on failure, or actively pinned
 /// against `quarantine_gpu` (which may differ from `obj.gpu` for sysmem or peer VRAM).
+/// Keeps `uvm_live_mapping` alongside `permanently_frozen` so `QuarantinePinSlot` payload stays
+/// <= 128 bytes (zero compiler-emitted `memcpy` in kernel builds).
 #[derive(Clone, Copy)]
 enum QuarantinePinSlot {
     Reserved,
@@ -2736,6 +2739,7 @@ enum QuarantinePinSlot {
         incarnation: u64,
         obj: Object,
         permanently_frozen: bool,
+        uvm_live_mapping: bool,
         uvm_range: Option<UvmPinRange>,
     },
 }
@@ -2754,6 +2758,10 @@ pub struct DmaPinReservation {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct InlineQuarantinePin {
     active: bool,
+    /// True when this `(0, 0)` orphan slot is also retained for a live channel's sysmem USERD,
+    /// so GPU quiescence must not free OS pages while the channel lives, and channel exit must
+    /// not free OS pages while `active` is still set.
+    userd_orphan: bool,
     quarantine_gpu: u32,
     incarnation: u64,
     permanently_frozen: bool,
@@ -2762,6 +2770,7 @@ struct InlineQuarantinePin {
 impl InlineQuarantinePin {
     const EMPTY: Self = Self {
         active: false,
+        userd_orphan: false,
         quarantine_gpu: 0,
         incarnation: 0,
         permanently_frozen: false,
@@ -4105,12 +4114,14 @@ impl<A: RmAlloc> Table<A> {
             }
         }
     }
+    #[allow(clippy::too_many_arguments)]
     fn pin_dma_quarantine_into(
         &mut self,
         quarantine_gpu: u32,
         incarnation: u64,
         obj: Object,
         permanently_frozen: bool,
+        uvm_live_mapping: bool,
         uvm_range: Option<UvmPinRange>,
         res: &mut DmaPinReservation,
     ) {
@@ -4136,13 +4147,17 @@ impl<A: RmAlloc> Table<A> {
                     && backing_shares_resource(existing.gpu, existing.backing, obj.gpu, obj.backing)
             )
         }) {
-            if permanently_frozen {
-                if let QuarantinePinSlot::Pinned {
-                    permanently_frozen: pf,
-                    ..
-                } = existing_slot
-                {
+            if let QuarantinePinSlot::Pinned {
+                permanently_frozen: pf,
+                uvm_live_mapping: live,
+                ..
+            } = existing_slot
+            {
+                if permanently_frozen {
                     *pf = true;
+                }
+                if !uvm_live_mapping {
+                    *live = false;
                 }
             }
             return;
@@ -4164,6 +4179,7 @@ impl<A: RmAlloc> Table<A> {
                 ..obj
             },
             permanently_frozen,
+            uvm_live_mapping,
             uvm_range,
         });
         self.video_cache_on_add(obj.gpu, obj.backing);
@@ -4183,6 +4199,7 @@ impl<A: RmAlloc> Table<A> {
             incarnation,
             obj,
             permanently_frozen,
+            false,
             None,
             &mut pin_res,
         );
@@ -4260,6 +4277,7 @@ impl<A: RmAlloc> Table<A> {
                     ..obj
                 },
                 permanently_frozen,
+                uvm_live_mapping: false,
                 uvm_range: None,
             });
             self.video_cache_on_add(obj.gpu, obj.backing);
@@ -4268,8 +4286,10 @@ impl<A: RmAlloc> Table<A> {
         if slot < self.inline_quarantine.len() {
             let pin = &mut self.inline_quarantine[slot];
             if !pin.active {
+                let userd_orphan = pin.userd_orphan;
                 *pin = InlineQuarantinePin {
                     active: true,
+                    userd_orphan,
                     quarantine_gpu,
                     incarnation,
                     permanently_frozen,
@@ -4284,6 +4304,28 @@ impl<A: RmAlloc> Table<A> {
             return true;
         }
         false
+    }
+    /// Pins `obj`'s backing into a pre-reserved independent reference (`uvm_live_mapping: true`)
+    /// owned by a live UVM external mapping on `(quarantine_gpu, incarnation)`.
+    pub fn pin_object_for_uvm_live_mapping_incarnation(
+        &mut self,
+        quarantine_gpu: u32,
+        incarnation: u64,
+        permanently_frozen: bool,
+        range: UvmPinRange,
+        obj: Object,
+        mut pin_res: DmaPinReservation,
+    ) {
+        self.pin_dma_quarantine_into(
+            quarantine_gpu,
+            incarnation,
+            obj,
+            permanently_frozen,
+            true,
+            Some(range),
+            &mut pin_res,
+        );
+        self.release_dma_pin_reservation(pin_res);
     }
     /// Pins `obj`'s backing into a pre-reserved quarantine slot owned by a specific unconfirmed
     /// UVM `unmap_external` range on `(quarantine_gpu, incarnation)` so confirming that range
@@ -4303,6 +4345,7 @@ impl<A: RmAlloc> Table<A> {
             incarnation,
             obj,
             permanently_frozen,
+            false,
             Some(range),
             &mut pin_res,
         );
@@ -4354,6 +4397,7 @@ impl<A: RmAlloc> Table<A> {
                 incarnation: pin_inc,
                 obj,
                 permanently_frozen,
+                uvm_live_mapping,
                 uvm_range: Some(r),
             }) = self.dma_quarantine_pins[i]
             else {
@@ -4392,6 +4436,7 @@ impl<A: RmAlloc> Table<A> {
                     incarnation: pin_inc,
                     obj,
                     permanently_frozen: false,
+                    uvm_live_mapping,
                     uvm_range: Some(UvmPinRange {
                         gpu_va_space,
                         base: end,
@@ -4405,6 +4450,7 @@ impl<A: RmAlloc> Table<A> {
                     incarnation: pin_inc,
                     obj,
                     permanently_frozen: false,
+                    uvm_live_mapping,
                     uvm_range: Some(UvmPinRange {
                         gpu_va_space,
                         base: r_base,
@@ -4422,6 +4468,7 @@ impl<A: RmAlloc> Table<A> {
                         incarnation: pin_inc,
                         obj,
                         permanently_frozen: false,
+                        uvm_live_mapping,
                         uvm_range: Some(UvmPinRange {
                             gpu_va_space,
                             base: end,
@@ -4433,6 +4480,7 @@ impl<A: RmAlloc> Table<A> {
                         incarnation: pin_inc,
                         obj,
                         permanently_frozen: false,
+                        uvm_live_mapping,
                         uvm_range: Some(UvmPinRange {
                             gpu_va_space,
                             base: r_base,
@@ -4462,6 +4510,445 @@ impl<A: RmAlloc> Table<A> {
             length,
             os,
         );
+    }
+    /// Returns `true` when existing `dma_quarantine_pins` entries for `(quarantine_gpu,
+    /// incarnation, gpu_va_space)` completely cover `[base, end)` without gaps.
+    fn uvm_range_covered(
+        &self,
+        quarantine_gpu: u32,
+        incarnation: u64,
+        gpu_va_space: u64,
+        base: u64,
+        end: u64,
+    ) -> bool {
+        if base >= end {
+            return true;
+        }
+        let mut covered_until = base;
+        loop {
+            let mut next_covered = covered_until;
+            for slot in self.dma_quarantine_pins.iter().flatten() {
+                let QuarantinePinSlot::Pinned {
+                    quarantine_gpu: qgpu,
+                    incarnation: pin_inc,
+                    uvm_range: Some(r),
+                    ..
+                } = *slot
+                else {
+                    continue;
+                };
+                if qgpu != quarantine_gpu
+                    || r.gpu_va_space != gpu_va_space
+                    || (incarnation != 0 && pin_inc != 0 && pin_inc != incarnation)
+                    || r.length == 0
+                {
+                    continue;
+                }
+                let r_end = r.base.saturating_add(r.length);
+                if r.base <= covered_until && r_end > next_covered {
+                    next_covered = r_end;
+                }
+            }
+            if next_covered >= end {
+                return true;
+            }
+            if next_covered == covered_until {
+                return false;
+            }
+            covered_until = next_covered;
+        }
+    }
+    /// Flips overlapping `uvm_live_mapping: true` pins on `(quarantine_gpu, incarnation,
+    /// gpu_va_space)` covering `[base, base + length)` to `uvm_live_mapping: false` without
+    /// inserting any new fallback pin (used when the incarnation is already confirmed quiesced).
+    pub fn demote_uvm_live_pins_for_range(
+        &mut self,
+        quarantine_gpu: u32,
+        incarnation: u64,
+        gpu_va_space: u64,
+        base: u64,
+        length: u64,
+    ) {
+        if length == 0 {
+            return;
+        }
+        let end = base.saturating_add(length);
+        for slot in self.dma_quarantine_pins.iter_mut() {
+            let Some(QuarantinePinSlot::Pinned {
+                quarantine_gpu: qgpu,
+                incarnation: pin_inc,
+                uvm_live_mapping,
+                uvm_range: Some(r),
+                ..
+            }) = slot.as_mut()
+            else {
+                continue;
+            };
+            if *qgpu != quarantine_gpu
+                || r.gpu_va_space != gpu_va_space
+                || (incarnation != 0 && *pin_inc != 0 && *pin_inc != incarnation)
+                || r.length == 0
+            {
+                continue;
+            }
+            let r_end = r.base.saturating_add(r.length);
+            if end > r.base && base < r_end {
+                *uvm_live_mapping = false;
+            }
+        }
+    }
+    /// Quarantines `[range.base, range.base + range.length)` on `(quarantine_gpu, incarnation,
+    /// range.gpu_va_space)` after a failed `unmap_external` TLB invalidation:
+    /// - Converts overlapping `uvm_live_mapping: true` pins into `uvm_live_mapping: false`
+    ///   quarantine pins (splitting off surviving non-overlapping tails as `uvm_live_mapping:
+    ///   true`, or failing closed on OOM by converting the whole overlapping pin to
+    ///   `uvm_live_mapping: false`).
+    /// - Propagates `permanently_frozen` onto overlapping already-quarantined pins.
+    /// - If existing pins do not cover the range and `fallback_obj` is present, commits a new
+    ///   `uvm_live_mapping: false` quarantine pin using `pin_res`.
+    #[inline(never)]
+    pub fn quarantine_uvm_live_range_or_pin(
+        &mut self,
+        quarantine_gpu: u32,
+        incarnation: u64,
+        permanently_frozen: bool,
+        range: UvmPinRange,
+        fallback_obj: Option<Object>,
+        mut pin_res: DmaPinReservation,
+    ) {
+        if range.length == 0 {
+            self.release_dma_pin_reservation(pin_res);
+            return;
+        }
+        let gpu_va_space = range.gpu_va_space;
+        let base = range.base;
+        let end = base.saturating_add(range.length);
+        let orig_len = self.dma_quarantine_pins.len();
+        for i in 0..orig_len {
+            let Some(QuarantinePinSlot::Pinned {
+                quarantine_gpu: qgpu,
+                incarnation: pin_inc,
+                obj,
+                permanently_frozen: pin_frozen,
+                uvm_live_mapping,
+                uvm_range: Some(r),
+            }) = self.dma_quarantine_pins[i]
+            else {
+                continue;
+            };
+            if qgpu != quarantine_gpu
+                || r.gpu_va_space != gpu_va_space
+                || (incarnation != 0 && pin_inc != 0 && pin_inc != incarnation)
+                || r.length == 0
+            {
+                continue;
+            }
+            let r_base = r.base;
+            let r_end = r_base.saturating_add(r.length);
+            if end <= r_base || base >= r_end {
+                continue;
+            }
+            let merged_frozen = pin_frozen || permanently_frozen;
+            if !uvm_live_mapping {
+                if permanently_frozen && !pin_frozen {
+                    self.dma_quarantine_pins[i] = Some(QuarantinePinSlot::Pinned {
+                        quarantine_gpu: qgpu,
+                        incarnation: pin_inc,
+                        obj,
+                        permanently_frozen: true,
+                        uvm_live_mapping: false,
+                        uvm_range: Some(r),
+                    });
+                }
+                continue;
+            }
+            if base <= r_base && r_end <= end {
+                // Exact/subset cover: flip in-place (zero allocation).
+                self.dma_quarantine_pins[i] = Some(QuarantinePinSlot::Pinned {
+                    quarantine_gpu: qgpu,
+                    incarnation: pin_inc,
+                    obj,
+                    permanently_frozen: merged_frozen,
+                    uvm_live_mapping: false,
+                    uvm_range: Some(r),
+                });
+            } else if base <= r_base && end < r_end {
+                // Prefix overlap: quarantine `[r_base, end)`, keep `[end, r_end)` live.
+                let new_slot = pin_res
+                    .slots
+                    .iter_mut()
+                    .find_map(Option::take)
+                    .or_else(|| self.dma_quarantine_pins.alloc_slot());
+                if let Some(tail_slot) = new_slot {
+                    self.dma_quarantine_pins[tail_slot] = Some(QuarantinePinSlot::Pinned {
+                        quarantine_gpu: qgpu,
+                        incarnation: pin_inc,
+                        obj,
+                        permanently_frozen: pin_frozen,
+                        uvm_live_mapping: true,
+                        uvm_range: Some(UvmPinRange {
+                            gpu_va_space,
+                            base: end,
+                            length: r_end - end,
+                        }),
+                    });
+                    self.dma_quarantine_pins[i] = Some(QuarantinePinSlot::Pinned {
+                        quarantine_gpu: qgpu,
+                        incarnation: pin_inc,
+                        obj,
+                        permanently_frozen: merged_frozen,
+                        uvm_live_mapping: false,
+                        uvm_range: Some(UvmPinRange {
+                            gpu_va_space,
+                            base: r_base,
+                            length: end - r_base,
+                        }),
+                    });
+                    self.video_cache_on_add(obj.gpu, obj.backing);
+                } else {
+                    // Fail closed on OOM: flip the whole overlapping slot to quarantined.
+                    self.dma_quarantine_pins[i] = Some(QuarantinePinSlot::Pinned {
+                        quarantine_gpu: qgpu,
+                        incarnation: pin_inc,
+                        obj,
+                        permanently_frozen: merged_frozen,
+                        uvm_live_mapping: false,
+                        uvm_range: Some(r),
+                    });
+                }
+            } else if base > r_base && r_end <= end {
+                // Suffix overlap: keep `[r_base, base)` live, quarantine `[base, r_end)`.
+                let new_slot = pin_res
+                    .slots
+                    .iter_mut()
+                    .find_map(Option::take)
+                    .or_else(|| self.dma_quarantine_pins.alloc_slot());
+                if let Some(head_slot) = new_slot {
+                    self.dma_quarantine_pins[head_slot] = Some(QuarantinePinSlot::Pinned {
+                        quarantine_gpu: qgpu,
+                        incarnation: pin_inc,
+                        obj,
+                        permanently_frozen: pin_frozen,
+                        uvm_live_mapping: true,
+                        uvm_range: Some(UvmPinRange {
+                            gpu_va_space,
+                            base: r_base,
+                            length: base - r_base,
+                        }),
+                    });
+                    self.dma_quarantine_pins[i] = Some(QuarantinePinSlot::Pinned {
+                        quarantine_gpu: qgpu,
+                        incarnation: pin_inc,
+                        obj,
+                        permanently_frozen: merged_frozen,
+                        uvm_live_mapping: false,
+                        uvm_range: Some(UvmPinRange {
+                            gpu_va_space,
+                            base,
+                            length: r_end - base,
+                        }),
+                    });
+                    self.video_cache_on_add(obj.gpu, obj.backing);
+                } else {
+                    self.dma_quarantine_pins[i] = Some(QuarantinePinSlot::Pinned {
+                        quarantine_gpu: qgpu,
+                        incarnation: pin_inc,
+                        obj,
+                        permanently_frozen: merged_frozen,
+                        uvm_live_mapping: false,
+                        uvm_range: Some(r),
+                    });
+                }
+            } else if base > r_base && end < r_end {
+                // Interior overlap: keep `[r_base, base)` and `[end, r_end)` live, quarantine
+                // `[base, end)`.
+                let left_slot = pin_res
+                    .slots
+                    .iter_mut()
+                    .find_map(Option::take)
+                    .or_else(|| self.dma_quarantine_pins.alloc_slot());
+                let right_slot = if left_slot.is_some() {
+                    pin_res
+                        .slots
+                        .iter_mut()
+                        .find_map(Option::take)
+                        .or_else(|| self.dma_quarantine_pins.alloc_slot())
+                } else {
+                    None
+                };
+                if let (Some(l_slot), Some(r_slot)) = (left_slot, right_slot) {
+                    self.dma_quarantine_pins[l_slot] = Some(QuarantinePinSlot::Pinned {
+                        quarantine_gpu: qgpu,
+                        incarnation: pin_inc,
+                        obj,
+                        permanently_frozen: pin_frozen,
+                        uvm_live_mapping: true,
+                        uvm_range: Some(UvmPinRange {
+                            gpu_va_space,
+                            base: r_base,
+                            length: base - r_base,
+                        }),
+                    });
+                    self.dma_quarantine_pins[r_slot] = Some(QuarantinePinSlot::Pinned {
+                        quarantine_gpu: qgpu,
+                        incarnation: pin_inc,
+                        obj,
+                        permanently_frozen: pin_frozen,
+                        uvm_live_mapping: true,
+                        uvm_range: Some(UvmPinRange {
+                            gpu_va_space,
+                            base: end,
+                            length: r_end - end,
+                        }),
+                    });
+                    self.dma_quarantine_pins[i] = Some(QuarantinePinSlot::Pinned {
+                        quarantine_gpu: qgpu,
+                        incarnation: pin_inc,
+                        obj,
+                        permanently_frozen: merged_frozen,
+                        uvm_live_mapping: false,
+                        uvm_range: Some(UvmPinRange {
+                            gpu_va_space,
+                            base,
+                            length: end - base,
+                        }),
+                    });
+                    self.video_cache_on_add(obj.gpu, obj.backing);
+                    self.video_cache_on_add(obj.gpu, obj.backing);
+                } else {
+                    if let Some(l_slot) = left_slot {
+                        let _ = self.dma_quarantine_pins.clear_slot(l_slot);
+                    }
+                    self.dma_quarantine_pins[i] = Some(QuarantinePinSlot::Pinned {
+                        quarantine_gpu: qgpu,
+                        incarnation: pin_inc,
+                        obj,
+                        permanently_frozen: merged_frozen,
+                        uvm_live_mapping: false,
+                        uvm_range: Some(r),
+                    });
+                }
+            }
+        }
+        if !self.uvm_range_covered(quarantine_gpu, incarnation, gpu_va_space, base, end) {
+            if let Some(obj) = fallback_obj {
+                self.pin_object_for_uvm_range_quarantine_incarnation(
+                    quarantine_gpu,
+                    incarnation,
+                    permanently_frozen,
+                    range,
+                    obj,
+                    pin_res,
+                );
+                return;
+            }
+        }
+        self.release_dma_pin_reservation(pin_res);
+    }
+    /// Promotes independent UVM external-mapping pins covering `[base, base + length)` on
+    /// `(quarantine_gpu, incarnation, gpu_va_space)` to `uvm_live_mapping: false` quarantine pins
+    /// when keeping a GPU VA space whole, returning `true` if covered (even after the RM handle
+    /// `(client, handle)` was already freed) or falling back to
+    /// [`Self::pin_object_for_gpu_quarantine_infallible`].
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn promote_uvm_external_range_for_kept_va_space(
+        &mut self,
+        quarantine_gpu: u32,
+        incarnation: u64,
+        permanently_frozen: bool,
+        gpu_va_space: u64,
+        base: u64,
+        length: u64,
+        client: u32,
+        handle: u32,
+    ) -> bool {
+        if length == 0 {
+            return true;
+        }
+        let end = base.saturating_add(length);
+        for slot in self.dma_quarantine_pins.iter_mut() {
+            let Some(QuarantinePinSlot::Pinned {
+                quarantine_gpu: qgpu,
+                incarnation: pin_inc,
+                permanently_frozen: pf,
+                uvm_live_mapping,
+                uvm_range: Some(r),
+                ..
+            }) = slot.as_mut()
+            else {
+                continue;
+            };
+            if *qgpu != quarantine_gpu
+                || r.gpu_va_space != gpu_va_space
+                || (incarnation != 0 && *pin_inc != 0 && *pin_inc != incarnation)
+                || r.length == 0
+            {
+                continue;
+            }
+            let r_end = r.base.saturating_add(r.length);
+            if end > r.base && base < r_end {
+                *uvm_live_mapping = false;
+                if permanently_frozen {
+                    *pf = true;
+                }
+            }
+        }
+        if self.uvm_range_covered(quarantine_gpu, incarnation, gpu_va_space, base, end) {
+            return true;
+        }
+        if client != 0 && handle != 0 {
+            return self.pin_object_for_gpu_quarantine_infallible(
+                client,
+                handle,
+                quarantine_gpu,
+                incarnation,
+                permanently_frozen,
+            );
+        }
+        false
+    }
+    /// Releases all non-frozen `dma_quarantine_pins` entries owned by `(quarantine_gpu,
+    /// incarnation, gpu_va_space)` (both `live_mapping: true` and `live_mapping: false`) once
+    /// that page tree is destroyed/retired, freeing backing only if unreferenced.
+    #[inline(never)]
+    pub fn release_uvm_pins_for_va_space(
+        &mut self,
+        quarantine_gpu: u32,
+        incarnation: u64,
+        gpu_va_space: u64,
+        os: &mut dyn OsMemory,
+    ) {
+        if gpu_va_space == 0 {
+            return;
+        }
+        for i in 0..self.dma_quarantine_pins.len() {
+            if matches!(
+                self.dma_quarantine_pins[i],
+                Some(QuarantinePinSlot::Pinned {
+                    quarantine_gpu: qgpu,
+                    incarnation: pin_inc,
+                    permanently_frozen: false,
+                    uvm_range: Some(r),
+                    ..
+                }) if qgpu == quarantine_gpu
+                    && r.gpu_va_space == gpu_va_space
+                    && (incarnation == 0 || pin_inc == 0 || pin_inc == incarnation)
+            ) {
+                if let Some(QuarantinePinSlot::Pinned { obj, .. }) =
+                    self.dma_quarantine_pins.clear_slot(i)
+                {
+                    self.video_cache_on_remove(obj.gpu, obj.backing);
+                    if !self.has_backing_ref(obj.gpu, obj.backing) {
+                        release(&obj, os);
+                        if matches!(obj.backing, Backing::Video { scatter_id, .. } if scatter_id != 0)
+                        {
+                            self.release_video_scatter(obj.backing);
+                        }
+                    }
+                }
+            }
+        }
     }
     /// Releases `b`'s OS pages / user locks / scatter chain when no remaining live object,
     /// live hardware-mapped `DmaMapping`, export pin, or quarantine pin still references it.
@@ -4507,10 +4994,10 @@ impl<A: RmAlloc> Table<A> {
         m.backing = None;
         let _ = self.insert_dma_mapping(m);
         if let Some(obj) = attempted {
-            self.pin_dma_quarantine_into(qgpu, 0, obj, frozen, None, &mut pin_res);
+            self.pin_dma_quarantine_into(qgpu, 0, obj, frozen, false, None, &mut pin_res);
         }
         if let Some(prev_obj) = previous {
-            self.pin_dma_quarantine_into(qgpu, 0, prev_obj, frozen, None, &mut pin_res);
+            self.pin_dma_quarantine_into(qgpu, 0, prev_obj, frozen, false, None, &mut pin_res);
         }
         self.release_dma_pin_reservation(pin_res);
     }
@@ -4528,8 +5015,11 @@ impl<A: RmAlloc> Table<A> {
                     QuarantinePinSlot::Pinned {
                         quarantine_gpu,
                         permanently_frozen,
+                        uvm_live_mapping,
                         ..
-                    } if *quarantine_gpu == gpu && !*permanently_frozen
+                    } if *quarantine_gpu == gpu
+                        && !*permanently_frozen
+                        && !*uvm_live_mapping
                 )
             })
             || self
@@ -4661,9 +5151,11 @@ impl<A: RmAlloc> Table<A> {
                     quarantine_gpu,
                     incarnation,
                     permanently_frozen,
+                    uvm_live_mapping,
                     ..
                 }) if quarantine_gpu == gpu
                     && !permanently_frozen
+                    && !uvm_live_mapping
                     && (incarnation == 0 || incarnation_matches(incarnation))
             ) {
                 if let Some(QuarantinePinSlot::Pinned { obj, .. }) =
@@ -4688,8 +5180,12 @@ impl<A: RmAlloc> Table<A> {
                 && !pin.permanently_frozen
                 && (pin.incarnation == 0 || incarnation_matches(pin.incarnation))
             {
-                self.inline_quarantine[i] = InlineQuarantinePin::EMPTY;
-                if self.objects[i].is_some_and(|o| o.client == 0 && o.handle == 0) {
+                let keep_userd = pin.userd_orphan;
+                self.inline_quarantine[i] = InlineQuarantinePin {
+                    userd_orphan: keep_userd,
+                    ..InlineQuarantinePin::EMPTY
+                };
+                if !keep_userd && self.objects[i].is_some_and(|o| o.client == 0 && o.handle == 0) {
                     if let Some(obj) = self.objects.clear_slot(i) {
                         self.video_cache_on_remove(obj.gpu, obj.backing);
                         if !self.has_backing_ref(obj.gpu, obj.backing) {
@@ -5344,7 +5840,7 @@ impl<A: RmAlloc> Table<A> {
             && self
                 .inline_quarantine
                 .get(slot)
-                .is_some_and(|pin| pin.active)
+                .is_some_and(|pin| pin.active || pin.userd_orphan)
     }
     fn obj_slot(&self, client: u32, handle: u32) -> Option<usize> {
         if self.obj_index.is_active() {
@@ -5420,6 +5916,18 @@ impl<A: RmAlloc> Table<A> {
         self.objects.has_room()
     }
     pub fn remove(&mut self, client: u32, handle: u32) -> Option<Object> {
+        self.remove_preserving_system_userd(client, handle, |_| false)
+    }
+    /// Removes `(client, handle)` from the object table, converting the slot in-place into a
+    /// zero-allocation `(0, 0)` orphan when it holds an inline quarantine pin under OOM and/or
+    /// when `has_sysmem_userd(pages)` reports a live channel still referencing its system-memory
+    /// USERD pages (and no separate system orphan for `pages` already exists).
+    pub fn remove_preserving_system_userd(
+        &mut self,
+        client: u32,
+        handle: u32,
+        has_sysmem_userd: impl FnOnce(OsToken) -> bool,
+    ) -> Option<Object> {
         let obj_slot = self.obj_slot(client, handle);
         let need_dma_scan = self.dma_refs_disabled
             || obj_slot.is_none_or(|s| s >= self.dma_refs.len() || self.dma_refs[s] > 0);
@@ -5433,23 +5941,27 @@ impl<A: RmAlloc> Table<A> {
             }
         }
         let slot = obj_slot?;
+        let removed = self.objects[slot]?;
+        let keep_userd_orphan = match removed.backing {
+            Backing::System { pages, .. } => {
+                pages != 0 && has_sysmem_userd(pages) && !self.has_system_orphan(pages)
+            }
+            _ => false,
+        };
         let inline_pin = self
             .inline_quarantine
             .get(slot)
             .copied()
             .unwrap_or(InlineQuarantinePin::EMPTY);
+        self.obj_index.remove(client, handle, slot);
+        if !self.dma_refs_disabled && slot < self.dma_refs.len() {
+            self.dma_refs[slot] = 0;
+        }
         if inline_pin.active {
-            let removed = self.objects[slot]?;
-            self.obj_index.remove(client, handle, slot);
-            if !self.dma_refs_disabled && slot < self.dma_refs.len() {
-                self.dma_refs[slot] = 0;
-            }
             // Promote to `dma_quarantine_pins` if memory is available; otherwise keep the
             // backing in-place as a `(0, 0)` inline-quarantined orphan (zero allocation) so
             // `has_backing_ref()` and `video_cache` remain intact until GPU quiescence.
             if let Some(pin_idx) = self.dma_quarantine_pins.alloc_slot() {
-                let _ = self.objects.clear_slot(slot);
-                self.inline_quarantine[slot] = InlineQuarantinePin::EMPTY;
                 self.dma_quarantine_pins[pin_idx] = Some(QuarantinePinSlot::Pinned {
                     quarantine_gpu: inline_pin.quarantine_gpu,
                     incarnation: inline_pin.incarnation,
@@ -5459,22 +5971,54 @@ impl<A: RmAlloc> Table<A> {
                         ..removed
                     },
                     permanently_frozen: inline_pin.permanently_frozen,
+                    uvm_live_mapping: false,
                     uvm_range: None,
                 });
+                if keep_userd_orphan {
+                    self.objects[slot] = Some(Object {
+                        client: 0,
+                        handle: 0,
+                        ..removed
+                    });
+                    if slot < self.inline_quarantine.len() {
+                        self.inline_quarantine[slot] = InlineQuarantinePin {
+                            userd_orphan: true,
+                            ..InlineQuarantinePin::EMPTY
+                        };
+                    }
+                } else {
+                    let _ = self.objects.clear_slot(slot);
+                    if slot < self.inline_quarantine.len() {
+                        self.inline_quarantine[slot] = InlineQuarantinePin::EMPTY;
+                    }
+                }
             } else {
                 self.objects[slot] = Some(Object {
                     client: 0,
                     handle: 0,
                     ..removed
                 });
+                if keep_userd_orphan && slot < self.inline_quarantine.len() {
+                    self.inline_quarantine[slot].userd_orphan = true;
+                }
             }
             return Some(removed);
         }
-        let removed = self.objects.clear_slot(slot)?;
-        self.obj_index.remove(client, handle, slot);
-        if !self.dma_refs_disabled && slot < self.dma_refs.len() {
-            self.dma_refs[slot] = 0;
+        if keep_userd_orphan {
+            self.objects[slot] = Some(Object {
+                client: 0,
+                handle: 0,
+                ..removed
+            });
+            if slot < self.inline_quarantine.len() {
+                self.inline_quarantine[slot] = InlineQuarantinePin {
+                    userd_orphan: true,
+                    ..InlineQuarantinePin::EMPTY
+                };
+            }
+            return Some(removed);
         }
+        let _ = self.objects.clear_slot(slot);
         self.video_cache_on_remove(removed.gpu, removed.backing);
         if let Backing::Virtual {
             space,
@@ -5603,33 +6147,42 @@ impl<A: RmAlloc> Table<A> {
     /// Returns whether an orphaned (`handle == 0`) system-memory allocation for `pages` is
     /// still retained in the table.
     pub fn has_system_orphan(&self, pages: OsToken) -> bool {
-        pages != 0
-            && self.objects.iter().enumerate().any(|(slot, entry)| {
-                !self
-                    .inline_quarantine
-                    .get(slot)
-                    .is_some_and(|pin| pin.active) && entry.is_some_and(|object| {
+        if pages == 0 {
+            return false;
+        }
+        self.objects.iter().enumerate().any(|(slot, entry)| {
+            self.inline_quarantine
+                .get(slot)
+                .is_none_or(|pin| pin.userd_orphan || !pin.active)
+                && entry.is_some_and(|object| {
                     object.handle == 0
                         && matches!(object.backing, Backing::System { pages: p, .. } if p == pages)
                 })
-            })
+        })
     }
     /// Removes and returns the orphaned (`handle == 0`) system-memory allocation for `pages`
-    /// so the caller can release its OS pages once the last channel exits.
+    /// so the caller can release its OS pages once the last channel exits. When the same slot
+    /// also carries an active inline quarantine pin under OOM, clears only `userd_orphan` and
+    /// returns `None` so GPU quiescence releases the backing later.
     pub fn take_system_orphan(&mut self, pages: OsToken) -> Option<Object> {
         if pages == 0 {
             return None;
         }
         let slot = self.objects.iter().enumerate().position(|(slot, entry)| {
-            !self
-                .inline_quarantine
+            self.inline_quarantine
                 .get(slot)
-                .is_some_and(|pin| pin.active)
+                .is_none_or(|pin| pin.userd_orphan || !pin.active)
                 && entry.is_some_and(|object| {
                     object.handle == 0
                         && matches!(object.backing, Backing::System { pages: p, .. } if p == pages)
                 })
         })?;
+        if slot < self.inline_quarantine.len() {
+            self.inline_quarantine[slot].userd_orphan = false;
+            if self.inline_quarantine[slot].active {
+                return None;
+            }
+        }
         let obj = self.objects.clear_slot(slot)?;
         self.obj_index.remove(obj.client, obj.handle, slot);
         Some(obj)
@@ -7810,5 +8363,378 @@ mod tests {
         assert_eq!(os.freed_tokens, std::vec![0xbeef_1000]);
         assert_eq!(table.video_allocated_bytes(gpu_id).unwrap(), 0);
         OOM_ACTIVE.with(|f| f.set(false));
+    }
+
+    #[test]
+    fn inline_quarantine_and_sysmem_userd_orphan_coexist_infallibly_under_oom_in_both_orders() {
+        use crate::rmapi::slab::{SlotStorage, VecStorage};
+        use core::cell::Cell;
+
+        std::thread_local! {
+            static OOM_ACTIVE: Cell<bool> = const { Cell::new(false) };
+        }
+        struct OomAlloc;
+        struct OomSlots<T>(std::vec::Vec<Option<T>>);
+        struct OomVec<T>(std::vec::Vec<T>);
+
+        impl<T> SlotStorage<T> for OomSlots<T> {
+            const EMPTY: Self = Self(std::vec::Vec::new());
+            fn as_slice(&self) -> &[Option<T>] {
+                self.0.as_slice()
+            }
+            fn as_mut_slice(&mut self) -> &mut [Option<T>] {
+                self.0.as_mut_slice()
+            }
+            fn push_none(&mut self) -> Option<usize> {
+                if OOM_ACTIVE.with(Cell::get) {
+                    return None;
+                }
+                let idx = self.0.len();
+                self.0.push(None);
+                Some(idx)
+            }
+        }
+        impl<T> VecStorage<T> for OomVec<T> {
+            const EMPTY: Self = Self(std::vec::Vec::new());
+            fn as_slice(&self) -> &[T] {
+                self.0.as_slice()
+            }
+            fn as_mut_slice(&mut self) -> &mut [T] {
+                self.0.as_mut_slice()
+            }
+            fn capacity(&self) -> usize {
+                self.0.capacity()
+            }
+            fn clear(&mut self) {
+                self.0.clear();
+            }
+            fn try_reserve(&mut self, min_cap: usize) -> bool {
+                if self.0.capacity() >= min_cap {
+                    return true;
+                }
+                if OOM_ACTIVE.with(Cell::get) {
+                    return false;
+                }
+                self.0
+                    .try_reserve(min_cap.saturating_sub(self.0.len()))
+                    .is_ok()
+            }
+            fn try_push(&mut self, value: T) -> bool {
+                if self.0.len() == self.0.capacity() && OOM_ACTIVE.with(Cell::get) {
+                    return false;
+                }
+                self.0.push(value);
+                true
+            }
+        }
+        impl RmAlloc for OomAlloc {
+            type Slots<T> = OomSlots<T>;
+            type Vec<T> = OomVec<T>;
+        }
+        struct TrackOs {
+            freed_tokens: std::vec::Vec<OsToken>,
+        }
+        impl OsMemory for TrackOs {
+            fn alloc_pages(
+                &mut self,
+                _: u32,
+                _: u64,
+                _: u64,
+                _: bool,
+                _: u32,
+                _: i32,
+            ) -> Result<OsToken, NvStatus> {
+                Err(status::NOT_SUPPORTED)
+            }
+            fn free_pages(&mut self, _: u32, pages: OsToken, _: u64, _: bool, _: u32) {
+                self.freed_tokens.push(pages);
+            }
+            fn kernel_map(&mut self, _: u32, _: OsToken, _: u64) -> Result<(), NvStatus> {
+                Err(status::NOT_SUPPORTED)
+            }
+            fn kernel_unmap(&mut self, _: u32, _: OsToken) {}
+            fn user_map(
+                &mut self,
+                _: OsToken,
+                _: u64,
+                _: u32,
+                _: u64,
+                _: u32,
+            ) -> Result<u64, NvStatus> {
+                Err(status::NOT_SUPPORTED)
+            }
+            fn user_unmap(&mut self, _: OsToken, _: u64) {}
+            fn match_offset(&mut self, _: OsToken, _: u64) -> Option<u64> {
+                None
+            }
+            fn add_context(&mut self, _: &MappingContext) -> NvStatus {
+                status::NOT_SUPPORTED
+            }
+            fn lock_user_pages(&mut self, _: u64, _: u64, _: bool) -> Result<OsToken, NvStatus> {
+                Err(status::NOT_SUPPORTED)
+            }
+            fn unlock_user_pages(&mut self, _: OsToken, _: u64, _: bool) {}
+            fn lookup_user_io(&mut self, _: u64, _: u64) -> NvStatus {
+                status::NOT_SUPPORTED
+            }
+            fn register_user_pages(
+                &mut self,
+                _: u32,
+                _: OsToken,
+                _: u64,
+                _: bool,
+            ) -> Result<OsToken, NvStatus> {
+                Err(status::NOT_SUPPORTED)
+            }
+            fn unregister_user_pages(&mut self, _: u32, _: OsToken, _: u64) {}
+            fn reserve_page_tables(&mut self, _: u32, _: u64, _: u64) -> NvStatus {
+                status::NOT_SUPPORTED
+            }
+            fn flush_gpu_cache(&mut self, _: u32) {}
+            fn map_video(&mut self, _: u32, _: u64, _: u64, _: i32) -> Result<u64, NvStatus> {
+                Err(status::NOT_SUPPORTED)
+            }
+            fn unmap_video(&mut self, _: u32, _: u64) {}
+        }
+
+        let make_sys = |handle: u32, gpu: u32, pages: OsToken| Object {
+            client: 1,
+            handle,
+            gpu,
+            size: PAGE_4K,
+            backing: Backing::System {
+                pages,
+                contiguous: true,
+                cache: 0,
+                gpu_cacheable: false,
+                kernel_mapped: false,
+                shared: false,
+            },
+            p2p: 0,
+            duped: false,
+        };
+
+        // Order 1: GPU B quiesces FIRST -> OS pages MUST stay allocated for the live channel
+        // USERD until `take_system_orphan` runs when the channel exits.
+        let gpu_a = 0x100u32;
+        let gpu_b = 0x200u32;
+        let pages1 = 0xface_1000u64;
+        OOM_ACTIVE.with(|f| f.set(false));
+        let mut table1: Table<OomAlloc> = Table::new();
+        table1.insert(make_sys(0x10, gpu_a, pages1)).unwrap();
+
+        OOM_ACTIVE.with(|f| f.set(true));
+        assert!(table1.reserve_dma_quarantine_pins(1).is_none());
+        assert!(table1.pin_object_for_gpu_quarantine_infallible(1, 0x10, gpu_b, 9, false));
+        let removed1 = table1
+            .remove_preserving_system_userd(1, 0x10, |p| p == pages1)
+            .unwrap();
+        assert!(table1.find(1, 0x10).is_none());
+        assert!(table1.has_backing_ref(removed1.gpu, removed1.backing));
+        assert!(table1.has_system_orphan(pages1));
+        assert!(table1.has_quarantined_dma_for_gpu(gpu_b));
+
+        let mut os1 = TrackOs {
+            freed_tokens: std::vec::Vec::new(),
+        };
+        table1.release_dma_quarantine_for_gpu_matching(gpu_b, &mut os1, |inc| inc == 9);
+        assert!(os1.freed_tokens.is_empty());
+        assert!(table1.has_system_orphan(pages1));
+        assert!(table1.has_backing_ref(removed1.gpu, removed1.backing));
+        assert!(!table1.has_quarantined_dma_for_gpu(gpu_b));
+
+        let orphan1 = table1
+            .take_system_orphan(pages1)
+            .expect("live channel exit must take USERD orphan after GPU B quiesced");
+        assert!(!table1.has_system_orphan(pages1));
+        assert!(!table1.has_backing_ref(orphan1.gpu, orphan1.backing));
+        release(&orphan1, &mut os1);
+        assert_eq!(os1.freed_tokens, std::vec![pages1]);
+
+        // Order 2: live channel exits FIRST (`take_system_orphan` returns `None`, keeping pages
+        // alive for GPU B's inline quarantine pin), then GPU B quiesces and frees the OS pages.
+        let pages2 = 0xface_2000u64;
+        OOM_ACTIVE.with(|f| f.set(false));
+        let mut table2: Table<OomAlloc> = Table::new();
+        table2.insert(make_sys(0x20, gpu_a, pages2)).unwrap();
+
+        OOM_ACTIVE.with(|f| f.set(true));
+        assert!(table2.reserve_dma_quarantine_pins(1).is_none());
+        assert!(table2.pin_object_for_gpu_quarantine_infallible(1, 0x20, gpu_b, 11, false));
+        let removed2 = table2
+            .remove_preserving_system_userd(1, 0x20, |p| p == pages2)
+            .unwrap();
+        assert!(table2.has_system_orphan(pages2));
+        assert!(table2.has_backing_ref(removed2.gpu, removed2.backing));
+
+        let mut os2 = TrackOs {
+            freed_tokens: std::vec::Vec::new(),
+        };
+        assert!(
+            table2.take_system_orphan(pages2).is_none(),
+            "channel exit must not free OS pages while GPU B inline quarantine pin is active"
+        );
+        assert!(!table2.has_system_orphan(pages2));
+        assert!(table2.has_backing_ref(removed2.gpu, removed2.backing));
+        assert!(table2.has_quarantined_dma_for_gpu(gpu_b));
+        assert!(os2.freed_tokens.is_empty());
+
+        table2.release_dma_quarantine_for_gpu_matching(gpu_b, &mut os2, |inc| inc == 11);
+        assert!(!table2.has_backing_ref(removed2.gpu, removed2.backing));
+        assert!(!table2.has_quarantined_dma_for_gpu(gpu_b));
+        assert_eq!(os2.freed_tokens, std::vec![pages2]);
+        OOM_ACTIVE.with(|f| f.set(false));
+    }
+
+    #[test]
+    fn uvm_live_mapping_pin_survives_rm_free_and_gpu_suspend_until_kept_tree_destroy() {
+        struct TrackOs {
+            freed_tokens: std::vec::Vec<OsToken>,
+        }
+        impl OsMemory for TrackOs {
+            fn alloc_pages(
+                &mut self,
+                _: u32,
+                _: u64,
+                _: u64,
+                _: bool,
+                _: u32,
+                _: i32,
+            ) -> Result<OsToken, NvStatus> {
+                Err(status::NOT_SUPPORTED)
+            }
+            fn free_pages(&mut self, _: u32, pages: OsToken, _: u64, _: bool, _: u32) {
+                self.freed_tokens.push(pages);
+            }
+            fn kernel_map(&mut self, _: u32, _: OsToken, _: u64) -> Result<(), NvStatus> {
+                Err(status::NOT_SUPPORTED)
+            }
+            fn kernel_unmap(&mut self, _: u32, _: OsToken) {}
+            fn user_map(
+                &mut self,
+                _: OsToken,
+                _: u64,
+                _: u32,
+                _: u64,
+                _: u32,
+            ) -> Result<u64, NvStatus> {
+                Err(status::NOT_SUPPORTED)
+            }
+            fn user_unmap(&mut self, _: OsToken, _: u64) {}
+            fn match_offset(&mut self, _: OsToken, _: u64) -> Option<u64> {
+                None
+            }
+            fn add_context(&mut self, _: &MappingContext) -> NvStatus {
+                status::NOT_SUPPORTED
+            }
+            fn lock_user_pages(&mut self, _: u64, _: u64, _: bool) -> Result<OsToken, NvStatus> {
+                Err(status::NOT_SUPPORTED)
+            }
+            fn unlock_user_pages(&mut self, _: OsToken, _: u64, _: bool) {}
+            fn lookup_user_io(&mut self, _: u64, _: u64) -> NvStatus {
+                status::NOT_SUPPORTED
+            }
+            fn register_user_pages(
+                &mut self,
+                _: u32,
+                _: OsToken,
+                _: u64,
+                _: bool,
+            ) -> Result<OsToken, NvStatus> {
+                Err(status::NOT_SUPPORTED)
+            }
+            fn unregister_user_pages(&mut self, _: u32, _: OsToken, _: u64) {}
+            fn reserve_page_tables(&mut self, _: u32, _: u64, _: u64) -> NvStatus {
+                status::NOT_SUPPORTED
+            }
+            fn flush_gpu_cache(&mut self, _: u32) {}
+            fn map_video(&mut self, _: u32, _: u64, _: u64, _: i32) -> Result<u64, NvStatus> {
+                Err(status::NOT_SUPPORTED)
+            }
+            fn unmap_video(&mut self, _: u32, _: u64) {}
+        }
+
+        let mut table: Table = Table::new();
+        let gpu_id = 0x300u32;
+        let inc = 5u64;
+        let vas = 0x5000_0001u64;
+        let pages = 0xdeaf_1000u64;
+        let obj = Object {
+            client: 1,
+            handle: 0x40,
+            gpu: gpu_id,
+            size: 0x2000,
+            backing: Backing::System {
+                pages,
+                contiguous: true,
+                cache: 0,
+                gpu_cacheable: false,
+                kernel_mapped: false,
+                shared: false,
+            },
+            p2p: 0,
+            duped: false,
+        };
+        table.insert(obj).unwrap();
+
+        // Establish independent live UVM external-mapping pin (`uvm_live_mapping: true`).
+        let res = table.reserve_dma_quarantine_pins(1).unwrap();
+        table.pin_object_for_uvm_live_mapping_incarnation(
+            gpu_id,
+            inc,
+            false,
+            UvmPinRange {
+                gpu_va_space: vas,
+                base: 0x1000_0000,
+                length: 0x2000,
+            },
+            obj,
+            res,
+        );
+
+        // (a) Live UVM pin survives RM handle removal AND GPU runtime suspend/quiescence while
+        // the UVM VA space remains open (and does NOT count as quarantined DMA).
+        let removed = table.remove(1, 0x40).unwrap();
+        assert!(table.find(1, 0x40).is_none());
+        assert!(table.has_backing_ref(removed.gpu, removed.backing));
+        assert!(!table.has_quarantined_dma_for_gpu(gpu_id));
+
+        let mut os = TrackOs {
+            freed_tokens: std::vec::Vec::new(),
+        };
+        table.release_dma_quarantine_for_gpu_matching(gpu_id, &mut os, |p| p == inc);
+        assert!(os.freed_tokens.is_empty());
+        assert!(table.has_backing_ref(removed.gpu, removed.backing));
+
+        // (b) `promote_uvm_external_range_for_kept_va_space` succeeds AFTER RM handle removal,
+        // flipping `live_mapping` to `false`, and returns `false` when neither independent pin
+        // nor live RM handle exists.
+        assert!(table.promote_uvm_external_range_for_kept_va_space(
+            gpu_id,
+            inc,
+            false,
+            vas,
+            0x1000_0000,
+            0x2000,
+            1,
+            0x40,
+        ));
+        assert!(table.has_quarantined_dma_for_gpu(gpu_id));
+        assert!(!table.promote_uvm_external_range_for_kept_va_space(
+            gpu_id,
+            inc,
+            false,
+            vas,
+            0x9000_0000,
+            0x1000,
+            1,
+            0x40,
+        ));
+
+        // (c) Destroying the kept page tree releases its VA-space pins and frees the backing.
+        table.release_uvm_pins_for_va_space(gpu_id, inc, vas, &mut os);
+        assert!(!table.has_backing_ref(removed.gpu, removed.backing));
+        assert!(!table.has_quarantined_dma_for_gpu(gpu_id));
+        assert_eq!(os.freed_tokens, std::vec![pages]);
     }
 }
