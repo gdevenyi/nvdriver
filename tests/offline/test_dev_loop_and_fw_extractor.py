@@ -306,6 +306,21 @@ class TestExtractGv100Firmware(unittest.TestCase):
             self.assertFalse(mod.pack_has_valid_gm107_netlist(write_pack(td, "dummy_raw.fw", b"\x02" * 32, False)))
             self.assertFalse(mod.pack_has_valid_gm107_netlist(write_pack(td, "dummy_cmp.fw", b"\x02" * 32, True)))
 
+            # The stock GPCCS IMEM region has 0x245d bytes. Only complete words are uploaded.
+            gpccs_tail = valid_specs()
+            gpccs_tail[3] = (3, b"\x44" * 0x245D, None)
+            self.assertTrue(
+                mod.pack_has_valid_gm107_netlist(
+                    write_pack(td, "gpccs_tail.fw", build_netlist(gpccs_tail), True)
+                )
+            )
+            gpccs_tail[3] = (3, b"\x44" * 3, None)
+            self.assertFalse(
+                mod.pack_has_valid_gm107_netlist(
+                    write_pack(td, "gpccs_no_word.fw", build_netlist(gpccs_tail), True)
+                )
+            )
+
             # Falcon IMEM regions (1 = FECS IMEM, 3 = GPCCS IMEM): 0xff00 fits hardware cap,
             # while 0xff04 exceeds the 8-bit*256 HWCFG capacity field and must be rejected.
             for imem_region in (1, 3):

@@ -518,9 +518,14 @@ def validate_gm107_netlist(decoded: bytes) -> bool:
             first_sizes[region_id] = region_size
     for region_id, align in GM107_NETLIST_REQUIRED_REGIONS:
         size = first_sizes.get(region_id)
-        if size is None or size == 0 or (size % align) != 0:
+        if size is None:
             return False
-        if region_id in GM107_FALCON_IMEM_REGIONS and size > GM107_FALCON_IMEM_MAX_BYTES:
+        if region_id in GM107_FALCON_IMEM_REGIONS:
+            # The loaders upload complete words from the IMEM region.
+            size -= size % 4
+            if size > GM107_FALCON_IMEM_MAX_BYTES:
+                return False
+        if size == 0 or (size % align) != 0:
             return False
     return True
 

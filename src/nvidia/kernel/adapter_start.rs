@@ -1821,7 +1821,10 @@ fn load_gm107_falcon_dmem_imem(
     }
     let imem_blocks = imem_cap & 0xff;
     let imem_limit_bytes = (imem_blocks as usize) << 8;
-    if imem_limit_bytes == 0 || imem.len() > imem_limit_bytes || !imem.len().is_multiple_of(4) {
+    // The non-secure loaders use complete words. The GM107 GPCCS image has a trailing byte.
+    let code_words = imem.len() / 4;
+    let code_bytes = code_words * 4;
+    if code_words == 0 || code_bytes > imem_limit_bytes {
         return Err(-22);
     }
 
@@ -1831,8 +1834,7 @@ fn load_gm107_falcon_dmem_imem(
         guard.write(base + 0x1c4, w)?;
     }
 
-    let code_words = imem.len() / 4;
-    let padded_bytes = ((imem.len() & !0xff) + 0x200).min(imem_limit_bytes);
+    let padded_bytes = ((code_bytes & !0xff) + 0x200).min(imem_limit_bytes);
     let padded_words = padded_bytes / 4;
 
     guard.write(base + 0x180, 0x0100_0000)?;
@@ -1925,12 +1927,10 @@ fn boot_gm107_gr_nonsecure(
     let method_init = parsed.get(7).ok_or(-22)?.bytes;
     if fecs_dmem.is_empty()
         || !fecs_dmem.len().is_multiple_of(4)
-        || fecs_imem.is_empty()
-        || !fecs_imem.len().is_multiple_of(4)
+        || fecs_imem.len() < 4
         || gpccs_dmem.is_empty()
         || !gpccs_dmem.len().is_multiple_of(4)
-        || gpccs_imem.is_empty()
-        || !gpccs_imem.len().is_multiple_of(4)
+        || gpccs_imem.len() < 4
         || bundle_init.is_empty()
         || !bundle_init.len().is_multiple_of(8)
         || ctx_load.is_empty()
