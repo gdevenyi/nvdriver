@@ -6422,12 +6422,22 @@ fn tsg_with_pending_ce_preempt_rejects_video_reclassification() {
     );
 
     // Joining an already-scheduled retiring TSG without `flag_3b0` must be rejected with a
-    // retryable status (`NV_ERR_BUSY_RETRY` / `0x0c`) instead of copying the retiring reservation.
+    // retryable status (`NV_ERR_BUSY_RETRY` / `0x0c`) BEFORE allocating or writing an instance.
+    world.engine.take();
     assert_eq!(
         world
             .alloc(TSG_H, CH_VID, channel::CLASS_CHANNEL, &ch_params.bytes())
             .0,
         0x0c
+    );
+    assert!(
+        !world
+            .engine
+            .log
+            .iter()
+            .any(|e| e.starts_with("instance-alloc ")),
+        "NV_ERR_BUSY_RETRY on a retiring TSG must not allocate a replacement instance: {:?}",
+        world.engine.log
     );
     // Allocating a `flag_3b0` channel on the same TSG succeeds with `runlist_set == false`,
     // and attempting NVDEC allocation must still be rejected with `IN_USE` without invoking
@@ -6484,6 +6494,103 @@ fn tsg_with_pending_ce_preempt_rejects_video_reclassification() {
                 .iter()
                 .any(|e| e.starts_with("instance-free ")),
         "retired CE channel must finalize once real preemption confirms: {:?}",
+        world.engine.log
+    );
+}
+
+#[test]
+fn deferred_preempt_channel_join_reaps_and_succeeds_on_retry_without_manual_recovery() {
+    let mut world = World::new();
+    const TSG_H: u32 = 0x5c00_00b0;
+    const CH_CE: u32 = 0x5c00_00b1;
+    const CH_RETRY: u32 = 0x5c00_00b2;
+    assert_eq!(
+        world
+            .alloc(
+                DEVICE,
+                TSG_H,
+                channel::CLASS_GROUP,
+                &group_params(0, SPACE, channel::ENGINE_COPY0 + 2),
+            )
+            .0,
+        0
+    );
+    let ch_params = ChannelParams::workload(0, NOTIFIER, 0);
+    assert_eq!(
+        world
+            .alloc(TSG_H, CH_CE, channel::CLASS_CHANNEL, &ch_params.bytes())
+            .0,
+        0
+    );
+    assert_eq!(
+        world
+            .alloc(CH_CE, 0x5c00_00b3, channel::CLASS_COPY, &copy_params(0, 2))
+            .0,
+        0
+    );
+    assert_eq!(world.control(TSG_H, channel::CMD_SCHEDULE, &[1, 0, 0]).0, 0);
+
+    // Inject preempt failure on CH_CE free so TSG_H enters retiring_runlist.
+    world.engine.fail = Some(("preempt", NvStatus(0x65)));
+    assert_eq!(world.free(CH_CE), 0);
+
+    // While preempt still fails, ordinary channel join returns NV_ERR_BUSY_RETRY without
+    // allocating any channel instance.
+    world.engine.take();
+    assert_eq!(
+        world
+            .alloc(TSG_H, CH_RETRY, channel::CLASS_CHANNEL, &ch_params.bytes())
+            .0,
+        0x0c
+    );
+    assert!(
+        !world
+            .engine
+            .log
+            .iter()
+            .any(|e| e.starts_with("instance-alloc ")),
+        "failed retry must not allocate an instance: {:?}",
+        world.engine.log
+    );
+
+    // Clear the injected fault and retry the allocation directly (WITHOUT calling
+    // recover_retired_channels): channel_alloc must reap the retired channel and succeed.
+    world.engine.fail = None;
+    world.engine.take();
+    assert_eq!(
+        world
+            .alloc(TSG_H, CH_RETRY, channel::CLASS_CHANNEL, &ch_params.bytes())
+            .0,
+        0
+    );
+    let client = world.client;
+    assert_eq!(
+        world
+            .node
+            .classes
+            .channels
+            .group(client, TSG_H)
+            .unwrap()
+            .retiring_runlist,
+        None
+    );
+    assert!(
+        world
+            .node
+            .classes
+            .channels
+            .channel(client, CH_RETRY)
+            .unwrap()
+            .enabled
+    );
+    assert!(
+        world.engine.log.iter().any(|e| e.starts_with("unbind "))
+            && world
+                .engine
+                .log
+                .iter()
+                .any(|e| e.starts_with("instance-alloc ")),
+        "direct retry must reap the retired channel and then allocate/schedule the replacement: {:?}",
         world.engine.log
     );
 }

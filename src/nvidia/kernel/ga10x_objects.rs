@@ -2285,6 +2285,8 @@ pub(crate) fn channel_info(
 
 /// The binding: PROMOTE_CTX with each buffer's GPU VA (bInitialize 0, bNonmapped 0) on the client's subdevice, as
 /// NVIDIA's UVM `BindChannelResources` did (hChanClient = the channel's client, hObject = the channel).
+/// Returns `Ok(rm_status)` when GSP-RM replied, or `Err((errno, published))` indicating whether the
+/// RPC was already published to GSP-RM before the failure occurred.
 #[inline(never)]
 pub(crate) fn bind_channel(
     g: &mut Ga10xGpu,
@@ -2293,14 +2295,14 @@ pub(crate) fn bind_channel(
     handle: u32,
     ids: &[u32],
     vas: &[u64],
-) -> Result<u32, i32> {
+) -> Result<u32, (i32, bool)> {
     let n = ids.len().min(vas.len());
     if n > 16 {
-        return Err(EINVAL);
+        return Err((EINVAL, false));
     }
-    let mut pb = crate::ga10x_mem::params(0x230)?;
+    let mut pb = crate::ga10x_mem::params(0x230).map_err(|e| (e, false))?;
     let p = &mut pb.get()[..0x230];
-    let e = |_| EINVAL;
+    let e = |_| (EINVAL, false);
     fw::wr32(p, 0x00, 1).map_err(e)?;
     fw::wr32(p, 0x0c, client).map_err(e)?;
     fw::wr32(p, 0x10, handle).map_err(e)?;
@@ -2309,7 +2311,7 @@ pub(crate) fn bind_channel(
         fw::wr64(p, 0x30 + 0x20 * i + 0x08, vas[i]).map_err(e)?;
         fw::wr16(p, 0x30 + 0x20 * i + 0x1c, ids[i] as u16).map_err(e)?;
     }
-    g.rm_control(client, subdevice, 0x2080_012b, p)
+    g.rm_control_staged(client, subdevice, 0x2080_012b, p)
 }
 
 /// Controls whose answer NVIDIA's kernel side shapes from GSP-RM's: `NV2080_CTRL_CMD_GPU_GET_ENGINES_V2`

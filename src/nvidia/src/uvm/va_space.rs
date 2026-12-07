@@ -1444,19 +1444,24 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
                 self.hold_unstopped(backend, gpu)?;
             }
         }
-        let mut keep = ((self.unstopped_gpus | self.uncertain_cleanup_gpus) >> gpu) & 1 != 0;
+        let mut unstopped = (self.unstopped_gpus >> gpu) & 1 != 0;
         for index in 0..C {
             if self.channels[index]
                 .as_ref()
                 .is_some_and(|channel| channel.gpu == gpu)
             {
-                self.detach_channel(backend, index, keep)?;
-                keep = ((self.unstopped_gpus | self.uncertain_cleanup_gpus) >> gpu) & 1 != 0;
+                self.detach_channel(backend, index, unstopped)?;
+                unstopped = (self.unstopped_gpus >> gpu) & 1 != 0;
             }
         }
-        keep = ((self.unstopped_gpus | self.uncertain_cleanup_gpus) >> gpu) & 1 != 0;
         self.release_retained_unstopped_channel_ranges(gpu);
-        self.unmap_maps_within(backend, gpu, (!keep).then_some(token), 0, u64::MAX)?;
+        // Only suppress unrelated external unmaps when an unstopped channel may still be
+        // using the VA space (`unstopped`). When only `uncertain_cleanup_gpus` is set
+        // (e.g. an unconfirmed channel-resource rollback with no live unstopped channel),
+        // clean up unrelated external mappings normally so their backing ownership is
+        // never silently discarded, while still keeping the page tree whole below.
+        self.unmap_maps_within(backend, gpu, (!unstopped).then_some(token), 0, u64::MAX)?;
+        let keep = ((self.unstopped_gpus | self.uncertain_cleanup_gpus) >> gpu) & 1 != 0;
         for range in self.ranges[..self.range_count].iter_mut().flatten() {
             let length = range.end - range.start + 1;
             match &mut range.kind {

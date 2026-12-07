@@ -224,80 +224,87 @@ struct nv_rs_retained_uvm_backing {
 	bool pages_exact;
 };
 
-#define NV_RS_MAX_FROZEN_UVM_UUIDS 64
-
 struct nv_rs_frozen_uvm_uuid {
-	bool used;
+	struct list_head node;
 	bool freeze_unspecified;
 	u8 uuid[16];
 	u64 max_frozen_incarnation;
 };
 
-typedef void (*nv_rs_uvm_remove_cb_t)(const u8 *uuid);
+typedef void (*nv_rs_uvm_remove_cb_t)(const u8 *uuid, u64 incarnation);
 typedef void (*nv_rs_uvm_incarnation_cb_t)(const u8 *uuid, u64 incarnation);
 
 static DEFINE_MUTEX(nv_rs_retained_uvm_lock);
 static LIST_HEAD(nv_rs_retained_uvm_list);
-static struct nv_rs_frozen_uvm_uuid nv_rs_frozen_uvm_uuids[NV_RS_MAX_FROZEN_UVM_UUIDS];
-static u64 nv_rs_uvm_global_frozen_floor;
-static bool nv_rs_uvm_global_freeze_unspecified;
+static LIST_HEAD(nv_rs_frozen_uvm_list);
 static DEFINE_MUTEX(nv_rs_quiesce_cb_lock);
 static nv_rs_uvm_incarnation_cb_t nv_rs_uvm_quiesce_cb;
 static nv_rs_uvm_remove_cb_t nv_rs_uvm_remove_cb;
 static nv_rs_uvm_incarnation_cb_t nv_rs_uvm_freeze_cb;
 
-static void nv_rs_uvm_record_frozen_locked(const u8 *uuid, u64 incarnation)
+void *nv_rs_uvm_freeze_slot_alloc(void);
+void *nv_rs_uvm_freeze_slot_alloc(void)
 {
-	int i, free_slot = -1;
+	return kzalloc(sizeof(struct nv_rs_frozen_uvm_uuid), GFP_KERNEL);
+}
+
+void nv_rs_uvm_freeze_slot_free(void *slot);
+void nv_rs_uvm_freeze_slot_free(void *slot)
+{
+	kfree(slot);
+}
+
+void nv_rs_uvm_freeze_cleanup_all(void);
+void nv_rs_uvm_freeze_cleanup_all(void)
+{
+	struct nv_rs_frozen_uvm_uuid *slot, *tmp;
+
+	mutex_lock(&nv_rs_retained_uvm_lock);
+	list_for_each_entry_safe(slot, tmp, &nv_rs_frozen_uvm_list, node) {
+		list_del(&slot->node);
+		kfree(slot);
+	}
+	mutex_unlock(&nv_rs_retained_uvm_lock);
+}
+
+/* Records a per-UUID frozen incarnation cutoff strictly scoped to `uuid` (never affecting
+ * unrelated GPUs). Consumes `*slot_inout` only when inserting a new UUID entry; callers
+ * pre-allocate a slot before an attachment can publish DMA backing so freeze never overflows. */
+static void nv_rs_uvm_record_frozen_locked(const u8 *uuid, u64 incarnation,
+					   struct nv_rs_frozen_uvm_uuid **slot_inout)
+{
+	struct nv_rs_frozen_uvm_uuid *slot;
 
 	if (!uuid)
 		return;
-	for (i = 0; i < NV_RS_MAX_FROZEN_UVM_UUIDS; i++) {
-		struct nv_rs_frozen_uvm_uuid *slot = &nv_rs_frozen_uvm_uuids[i];
-
-		if (slot->used && memcmp(slot->uuid, uuid, sizeof(slot->uuid)) == 0) {
+	list_for_each_entry(slot, &nv_rs_frozen_uvm_list, node) {
+		if (memcmp(slot->uuid, uuid, sizeof(slot->uuid)) == 0) {
 			if (incarnation == 0)
 				slot->freeze_unspecified = true;
 			else if (incarnation > slot->max_frozen_incarnation)
 				slot->max_frozen_incarnation = incarnation;
 			return;
 		}
-		if (free_slot < 0 && !slot->used)
-			free_slot = i;
 	}
-	if (free_slot >= 0) {
-		struct nv_rs_frozen_uvm_uuid *slot = &nv_rs_frozen_uvm_uuids[free_slot];
-
-		slot->used = true;
+	if (slot_inout && *slot_inout) {
+		slot = *slot_inout;
+		*slot_inout = NULL;
+		INIT_LIST_HEAD(&slot->node);
 		slot->freeze_unspecified = (incarnation == 0);
 		memcpy(slot->uuid, uuid, sizeof(slot->uuid));
 		slot->max_frozen_incarnation = incarnation;
-		return;
+		list_add_tail(&slot->node, &nv_rs_frozen_uvm_list);
 	}
-	/* Overflow fallback: fail closed for all incarnations <= incarnation (and
-	 * unspecified incarnations) so table saturation can never unfreeze old backing. */
-	if (incarnation == 0)
-		nv_rs_uvm_global_freeze_unspecified = true;
-	else if (incarnation > nv_rs_uvm_global_frozen_floor)
-		nv_rs_uvm_global_frozen_floor = incarnation;
 }
 
 static bool nv_rs_uvm_backing_is_frozen_locked(const u8 *uuid, u64 incarnation)
 {
-	int i;
+	const struct nv_rs_frozen_uvm_uuid *slot;
 
 	if (!uuid)
 		return false;
-	if (incarnation == 0) {
-		if (nv_rs_uvm_global_freeze_unspecified || nv_rs_uvm_global_frozen_floor != 0)
-			return true;
-	} else if (incarnation <= nv_rs_uvm_global_frozen_floor) {
-		return true;
-	}
-	for (i = 0; i < NV_RS_MAX_FROZEN_UVM_UUIDS; i++) {
-		const struct nv_rs_frozen_uvm_uuid *slot = &nv_rs_frozen_uvm_uuids[i];
-
-		if (!slot->used || memcmp(slot->uuid, uuid, sizeof(slot->uuid)) != 0)
+	list_for_each_entry(slot, &nv_rs_frozen_uvm_list, node) {
+		if (memcmp(slot->uuid, uuid, sizeof(slot->uuid)) != 0)
 			continue;
 		if (incarnation == 0)
 			return slot->freeze_unspecified || slot->max_frozen_incarnation != 0;
@@ -305,6 +312,30 @@ static bool nv_rs_uvm_backing_is_frozen_locked(const u8 *uuid, u64 incarnation)
 	}
 	return false;
 }
+
+/* Serializes bridge confirmed-cleanup freeze check + record ownership transfer atomically
+ * with freeze cutoff publication under `nv_rs_retained_uvm_lock` (strict lock order:
+ * `g_bridge_lock` -> `nv_rs_retained_uvm_lock`). */
+void nv_rs_uvm_freeze_check_lock(void);
+void nv_rs_uvm_freeze_check_lock(void)
+{
+	mutex_lock(&nv_rs_retained_uvm_lock);
+}
+EXPORT_SYMBOL(nv_rs_uvm_freeze_check_lock);
+
+void nv_rs_uvm_freeze_check_unlock(void);
+void nv_rs_uvm_freeze_check_unlock(void)
+{
+	mutex_unlock(&nv_rs_retained_uvm_lock);
+}
+EXPORT_SYMBOL(nv_rs_uvm_freeze_check_unlock);
+
+bool nv_rs_uvm_backing_is_frozen_held(const u8 *uuid, u64 incarnation);
+bool nv_rs_uvm_backing_is_frozen_held(const u8 *uuid, u64 incarnation)
+{
+	return nv_rs_uvm_backing_is_frozen_locked(uuid, incarnation);
+}
+EXPORT_SYMBOL(nv_rs_uvm_backing_is_frozen_held);
 
 bool nv_rs_uvm_backing_is_frozen(const u8 *uuid, u64 incarnation);
 bool nv_rs_uvm_backing_is_frozen(const u8 *uuid, u64 incarnation)
@@ -347,14 +378,14 @@ void nv_rs_uvm_bridge_register_freeze_cb(nv_rs_uvm_incarnation_cb_t cb)
 }
 EXPORT_SYMBOL(nv_rs_uvm_bridge_register_freeze_cb);
 
-void nv_rs_uvm_notify_gpu_remove_uuid(const u8 *uuid);
-void nv_rs_uvm_notify_gpu_remove_uuid(const u8 *uuid)
+void nv_rs_uvm_notify_gpu_remove_uuid(const u8 *uuid, u64 incarnation);
+void nv_rs_uvm_notify_gpu_remove_uuid(const u8 *uuid, u64 incarnation)
 {
 	if (!uuid)
 		return;
 	mutex_lock(&nv_rs_quiesce_cb_lock);
 	if (nv_rs_uvm_remove_cb)
-		nv_rs_uvm_remove_cb(uuid);
+		nv_rs_uvm_remove_cb(uuid, incarnation);
 	mutex_unlock(&nv_rs_quiesce_cb_lock);
 }
 
@@ -395,11 +426,10 @@ static void nv_rs_uvm_release_retained_list_uuid(const u8 *uuid, u64 incarnation
 				entry->permanently_frozen = true;
 				continue;
 			}
-			if (incarnation == 0 || entry->incarnation == 0 ||
-			    entry->incarnation == incarnation) {
+			if (entry->incarnation == incarnation) {
 				inc_ok = true;
 			} else {
-				/* Allow release of an earlier incarnation ONLY if RM verified
+				/* Allow release of another incarnation ONLY if RM verified
 				 * same-PCI-device adoption or independent quiescence for it. */
 				inc_ok = nv_rs_uvm_bridge_gpu_is_quiesced(entry->uuid,
 									  entry->incarnation);
@@ -426,20 +456,32 @@ static void nv_rs_uvm_release_retained_list_uuid(const u8 *uuid, u64 incarnation
 	}
 }
 
-void nv_rs_uvm_freeze_retained_backing_uuid(const u8 *uuid, u64 incarnation);
-void nv_rs_uvm_freeze_retained_backing_uuid(const u8 *uuid, u64 incarnation)
+void nv_rs_uvm_freeze_retained_backing_uuid_slot(const u8 *uuid, u64 incarnation,
+						 void **slot_inout);
+void nv_rs_uvm_freeze_retained_backing_uuid_slot(const u8 *uuid, u64 incarnation,
+						 void **slot_inout)
 {
 	struct nv_rs_retained_uvm_backing *entry;
+	struct nv_rs_frozen_uvm_uuid *fresh = NULL;
+	struct nv_rs_frozen_uvm_uuid *cand = NULL;
+	bool from_caller = false;
 
 	if (!uuid)
 		return;
+	if (slot_inout && *slot_inout) {
+		cand = *slot_inout;
+		from_caller = true;
+	} else {
+		fresh = kzalloc(sizeof(*fresh), GFP_KERNEL);
+		cand = fresh;
+	}
 	/* Record the frozen incarnation cutoff FIRST under nv_rs_retained_uvm_lock so any
 	 * concurrent retain_commit or bridge quarantine/free check immediately sees this
 	 * attachment as frozen, then notify the bridge under nv_rs_quiesce_cb_lock (strict
 	 * lock order: never hold nv_rs_retained_uvm_lock across nv_rs_quiesce_cb_lock), then
 	 * re-scan nv_rs_retained_uvm_list for any concurrent handoffs. */
 	mutex_lock(&nv_rs_retained_uvm_lock);
-	nv_rs_uvm_record_frozen_locked(uuid, incarnation);
+	nv_rs_uvm_record_frozen_locked(uuid, incarnation, &cand);
 	list_for_each_entry(entry, &nv_rs_retained_uvm_list, node) {
 		if (entry->has_uuid &&
 		    memcmp(entry->uuid, uuid, sizeof(entry->uuid)) == 0 &&
@@ -448,6 +490,12 @@ void nv_rs_uvm_freeze_retained_backing_uuid(const u8 *uuid, u64 incarnation)
 			entry->permanently_frozen = true;
 	}
 	mutex_unlock(&nv_rs_retained_uvm_lock);
+	if (from_caller) {
+		if (!cand)
+			*slot_inout = NULL;
+	} else {
+		kfree(cand);
+	}
 
 	mutex_lock(&nv_rs_quiesce_cb_lock);
 	if (nv_rs_uvm_freeze_cb)
@@ -463,6 +511,12 @@ void nv_rs_uvm_freeze_retained_backing_uuid(const u8 *uuid, u64 incarnation)
 			entry->permanently_frozen = true;
 	}
 	mutex_unlock(&nv_rs_retained_uvm_lock);
+}
+
+void nv_rs_uvm_freeze_retained_backing_uuid(const u8 *uuid, u64 incarnation);
+void nv_rs_uvm_freeze_retained_backing_uuid(const u8 *uuid, u64 incarnation)
+{
+	nv_rs_uvm_freeze_retained_backing_uuid_slot(uuid, incarnation, NULL);
 }
 
 void nv_rs_uvm_release_retained_backing_uuid(const u8 *uuid, u64 incarnation);

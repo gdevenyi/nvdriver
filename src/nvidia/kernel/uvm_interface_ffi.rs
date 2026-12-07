@@ -202,28 +202,28 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_register_gpu(
     }
 }
 
-/// Reclaims non-frozen quarantined UVM sysmem allocation records for `gpu_id` once the GPU has
-/// been deactivated/quiesced.
+/// Reclaims non-frozen quarantined UVM sysmem allocation records for `(gpu_id, incarnation)`
+/// once that GPU attachment incarnation has confirmed quiescence.
 ///
 /// # Safety
 /// Caller must hold `nv_rs_rm_api_lock`.
 #[inline(never)]
 #[allow(dead_code)]
-pub(crate) unsafe fn reclaim_quarantined_allocs_for_gpu(gpu_id: u32) {
+pub(crate) unsafe fn reclaim_quarantined_allocs_for_gpu(gpu_id: u32, incarnation: u64) {
     unsafe {
-        iface_mut().reclaim_quarantined_allocs_for_gpu(gpu_id);
+        iface_mut().reclaim_quarantined_allocs_for_gpu(gpu_id, incarnation);
     }
 }
 
-/// Permanently freezes currently quarantined UVM registry records for `gpu_id` so later
-/// replacement incarnations' quiescence cannot reclaim them.
+/// Permanently freezes currently quarantined UVM registry records for `(gpu_id, <= incarnation)`
+/// so later replacement incarnations' quiescence cannot reclaim them.
 ///
 /// # Safety
 /// Caller must hold `nv_rs_rm_api_lock`.
 #[inline(never)]
 #[allow(dead_code)]
-pub(crate) unsafe fn freeze_quarantined_for_gpu(gpu_id: u32) -> bool {
-    unsafe { iface_mut().freeze_quarantined_for_gpu(gpu_id) }
+pub(crate) unsafe fn freeze_quarantined_for_gpu(gpu_id: u32, incarnation: u64) -> bool {
+    unsafe { iface_mut().freeze_quarantined_for_gpu(gpu_id, incarnation) }
 }
 
 /// Resolves the 16-byte GPU UUID registered for the exact current PCI attachment
@@ -327,8 +327,8 @@ pub unsafe extern "C" fn nv_rs_uvm_bridge_purge_quiesced_channels(
             return false;
         }
         let iface = iface_mut();
-        let _ = iface.purge_teardown_failed_channels(gid);
-        iface.reclaim_quarantined_allocs_for_gpu(gid);
+        let _ = iface.purge_teardown_failed_channels(gid, incarnation);
+        iface.reclaim_quarantined_allocs_for_gpu(gid, incarnation);
         true
     }
 }
@@ -447,9 +447,18 @@ unsafe fn unmap_and_free_alloc(
     if let Some((gpu_id, pde3, pde0, length, hw_mapped)) =
         iface.live_alloc_hw_info(va_space, gpu_va)
     {
-        if iface.is_live_alloc_frozen(va_space, gpu_va) {
+        let frozen = iface.is_live_alloc_frozen(va_space, gpu_va)
+            || iface
+                .live_alloc_gpu_incarnation(va_space, gpu_va)
+                .is_some_and(|(gid, inc)| unsafe {
+                    crate::rmapi_node::is_gpu_incarnation_frozen(gid, inc)
+                });
+        if frozen {
             // Live allocation frozen by an unconfirmed prior PCI incarnation: never touch
             // replacement BAR0 or release its internal GPU VA / host backing.
+            if let Some((gid, inc)) = iface.live_alloc_gpu_incarnation(va_space, gpu_va) {
+                let _ = iface.freeze_quarantined_for_gpu(gid, inc);
+            }
             if !iface.quarantine_memory_alloc(va_space, gpu_va, gpu_id, false) {
                 iface.mark_vas_quarantine_overflow(va_space);
             }
@@ -1427,6 +1436,20 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_channel_allocate(
 unsafe fn destroy_channel_hw(iface: &mut KernelUvmRegistry, channel: u64) -> u32 {
     unsafe {
         let vas = iface.channel_va_space(channel);
+        let frozen = iface.is_channel_frozen(channel)
+            || iface
+                .channel_gpu_incarnation(channel)
+                .is_some_and(|(gid, inc)| crate::rmapi_node::is_gpu_incarnation_frozen(gid, inc));
+        if frozen {
+            // Channel belongs to a permanently-frozen prior PCI incarnation: skip all
+            // hardware dispatch (disable/preempt/runlist/unbind/unmap) and retain the
+            // channel record and GPFIFO VA reservation indefinitely.
+            iface.channel_mark_frozen_teardown_failed(channel);
+            if let Some(v) = vas {
+                iface.mark_vas_quarantine_overflow(v);
+            }
+            return NvStatus(0x65).0;
+        }
         let gpfifo_info = iface.channel_hw_gpfifo_info(channel);
         if let Some((gpu_id, runlist, hw_tsg_id, hw_chid)) = iface.channel_hw_info(channel) {
             let st = crate::rmapi_node::uvm_hw_disable_preempt_ce_channel(

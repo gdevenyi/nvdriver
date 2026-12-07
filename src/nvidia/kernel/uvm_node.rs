@@ -1871,12 +1871,25 @@ impl Backend for KernelUvmBackend {
         let handle = channel as u32;
         // GA10x: GSP-RM binds the buffers at UVM's VAs (PROMOTE_CTX); the mappings are in place
         #[cfg(not(nv_rs_edu_guest))]
-        if let Some(st) = crate::gsp_route::ga10x_bind(client, handle, resources) {
-            return Ok(if st == 0 {
-                ChannelBindOutcome::Bound
-            } else {
-                ChannelBindOutcome::FailedStopped(NvStatus(st))
-            });
+        if let Some((st, published)) = crate::gsp_route::ga10x_bind(client, handle, resources) {
+            if st == 0 {
+                return Ok(ChannelBindOutcome::Bound);
+            }
+            if published {
+                // PROMOTE_CTX was already published to GSP-RM before the reply failed/timed out:
+                // confirm the channel is stopped before allowing rollback to unmap resources.
+                let stop = unsafe { rmapi_node::stop_channel_context(client, handle, true) };
+                if stop == ChannelStop::Unconfirmed {
+                    if let Some(tree) = find_tree_mut(gpu_va_space) {
+                        if tree.hold == TreeHold::Normal {
+                            tree.hold = TreeHold::Unstopped;
+                        }
+                        tree.keep_channel_mappings = true;
+                    }
+                    return Ok(ChannelBindOutcome::FailedUnstopped(NvStatus(st)));
+                }
+            }
+            return Ok(ChannelBindOutcome::FailedStopped(NvStatus(st)));
         }
         let gpu_id = match unsafe { rmapi_node::channel_gpu_id(client, handle) } {
             Ok(id) => id,

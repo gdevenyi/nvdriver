@@ -5838,7 +5838,22 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         space: u32,
     ) -> memory::DmaRoot {
         if !uses_gsp_rm {
-            return memory::DmaRoot::SharedPdb(0);
+            if space != 0 {
+                if let Some(dir) = self.space_directory(client, space) {
+                    return memory::DmaRoot::SharedPdb(dir.address);
+                }
+            }
+            let default_pdb = self
+                .entries
+                .iter()
+                .flatten()
+                .find(|e| e.client == client && e.handle == device && e.kind == Kind::Device)
+                .copied()
+                .or_else(|| self.ancestor_device(client, device))
+                .or_else(|| self.ancestor_device(client, space))
+                .and_then(|d| d.default_pdb)
+                .map_or(0, |dir| dir.address);
+            return memory::DmaRoot::SharedPdb(default_pdb);
         }
         match self.explicit_kernel_space_id(client, space) {
             Some(space_id) => memory::DmaRoot::ExplicitSpace(space_id),
@@ -6393,6 +6408,7 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
                             space_pdb: q_pdb,
                             space_id: q_sid,
                             range: ext,
+                            ..
                         } if memory::hw_space_matches(
                             obj.gpu, q_pdb, q_sid, gpu, space_pdb, space_id,
                         ) =>
@@ -6443,6 +6459,7 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
                     space_pdb: q_pdb,
                     space_id: q_sid,
                     range: ext,
+                    ..
                 } = obj.backing
                 {
                     if memory::hw_space_matches(obj.gpu, q_pdb, q_sid, gpu, space_pdb, space_id)
@@ -6716,7 +6733,7 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
     /// by an unconfirmed prior incarnation, while leaving records created after the freeze free to
     /// clean up normally. Returns `true` iff any record for `gpu` is frozen.
     pub fn freeze_pending_dma_for_gpu(&mut self, gpu: u32) -> bool {
-        let mut any_frozen = false;
+        let mut any_frozen = self.memory.freeze_sparse_virtual_for_gpu(gpu);
         for slot in self.dma_maps.iter_mut() {
             if let Some(rec) = slot.as_mut() {
                 if rec.gpu == gpu {
@@ -7867,6 +7884,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
                         pte_kind: virt_kind,
                         page_size: virt_page,
                         sparse: false,
+                        permanently_frozen: false,
                     },
                     p2p: 0,
                     duped: false,
@@ -7903,6 +7921,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
                     pte_kind: virt_kind,
                     page_size: virt_page,
                     sparse,
+                    permanently_frozen: false,
                 },
                 p2p: 0,
                 duped: false,
@@ -9121,6 +9140,7 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                                 pte_kind: 0,
                                 page_size: memory::PAGE_4K,
                                 sparse: false,
+                                permanently_frozen: false,
                             },
                             p2p: 0,
                             duped: false,
@@ -9514,6 +9534,7 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                     space,
                     range: Some(ext),
                     sparse: true,
+                    permanently_frozen,
                     ..
                 } = mem.backing
                 else {
@@ -9551,9 +9572,17 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                     ext,
                     mem.duped,
                 );
-                Some((mem.gpu, ext, len, space_pdb_opt, space_id, other_ref))
+                Some((
+                    mem.gpu,
+                    ext,
+                    len,
+                    space_pdb_opt,
+                    space_id,
+                    other_ref,
+                    permanently_frozen,
+                ))
             });
-        let other_sparse_ref = sparse_cleanup_target.and_then(|(_, _, _, _, _, other)| other);
+        let other_sparse_ref = sparse_cleanup_target.and_then(|(_, _, _, _, _, other, _)| other);
         let sparse_has_other_ref = other_sparse_ref.is_some();
         // If this object is a sparse virtual DMA allocation being destroyed, retarget any existing
         // pending_cleanup records to a surviving duplicate handle (preserving sparse restoration)
@@ -9574,11 +9603,12 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                         rec.dma_sparse = false;
                     }
                 }
-                if let Some((gpu, ext, len, Some(space_pdb), space_id, None)) =
+                if let Some((gpu, ext, len, Some(space_pdb), space_id, None, false)) =
                     sparse_cleanup_target
                 {
                     let ext_end = ext.base.saturating_add(len);
                     if rec.pending_cleanup
+                        && !rec.permanently_frozen
                         && rec.dma_sparse
                         && rec.size != 0
                         && dma_record_matches_space(rec, gpu, space_pdb, space_id)
@@ -9684,13 +9714,22 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
         // unconfirmed unmap can record a retryable `pending_cleanup` entry; if recording still
         // fails, retain a `client: 0, handle: 0` quarantined virtual reservation keyed by
         // `(gpu, space_pdb, space_id)` so no client sharing that root can reuse the VA range.
-        let mut keep_sparse_orphan: Option<(u64, u64)> = None;
-        if self.engine.has_engine() {
-            if let Some((gpu, ext, len, Some(space_pdb), space_id, None)) = sparse_cleanup_target {
+        let mut keep_sparse_orphan: Option<(u64, u64, bool)> = None;
+        if let Some((gpu, ext, len, Some(space_pdb), space_id, None, sparse_frozen)) =
+            sparse_cleanup_target
+        {
+            if sparse_frozen || self.engine.has_engine() {
                 let _ = self.classes.dma_maps.reserve_extra(1);
-                let st = self.unmap_range_for_space(gpu, space_pdb, space_id, ext.base, len, false);
-                let retired =
-                    st == status::OK || !self.engine.space_active(gpu, space_pdb, space_id);
+                let retired = if sparse_frozen {
+                    // Frozen FLAG_SPARSE reservation belonging to an unconfirmed prior
+                    // incarnation: skip hardware unmap against any replacement engine and
+                    // keep the VA range permanently reserved as a frozen orphan record.
+                    false
+                } else {
+                    let st =
+                        self.unmap_range_for_space(gpu, space_pdb, space_id, ext.base, len, false);
+                    st == status::OK || !self.engine.space_active(gpu, space_pdb, space_id)
+                };
                 if !retired
                     && self
                         .classes
@@ -9708,18 +9747,18 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                             phys_size: 0,
                             phys_backing: None,
                             pending_cleanup: true,
-                            permanently_frozen: false,
+                            permanently_frozen: sparse_frozen,
                             hw_mapped: true,
                             dma_sparse: false,
                         })
                         .is_err()
                 {
-                    keep_sparse_orphan = Some((space_pdb, space_id));
+                    keep_sparse_orphan = Some((space_pdb, space_id, sparse_frozen));
                 }
             }
         }
         if let Some(memory) = self.classes.memory.remove(object.client, object.handle) {
-            if let Some((orphan_pdb, orphan_sid)) = keep_sparse_orphan {
+            if let Some((orphan_pdb, orphan_sid, orphan_frozen)) = keep_sparse_orphan {
                 if let Backing::Virtual {
                     range: Some(ext), ..
                 } = memory.backing
@@ -9733,6 +9772,7 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                             space_pdb: orphan_pdb,
                             space_id: orphan_sid,
                             range: ext,
+                            permanently_frozen: orphan_frozen,
                         },
                         p2p: 0,
                         duped: false,

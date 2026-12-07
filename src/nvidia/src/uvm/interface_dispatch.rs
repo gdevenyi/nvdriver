@@ -342,6 +342,8 @@ struct RegisteredGpu {
     pma_next_phys: u64,
     pma_allocated_pages: usize,
     pma_quarantine_overflow: bool,
+    pma_quarantine_overflow_incarnation: u64,
+    pma_quarantine_overflow_frozen: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -408,6 +410,7 @@ struct ChannelSlot {
     handle: u64,
     tsg_handle: u64,
     num_gp_fifo_entries: u32,
+    gpu_incarnation: u64,
     hw_gpu_id: u32,
     hw_runlist: u32,
     hw_tsg_id: u16,
@@ -441,6 +444,7 @@ struct MemoryAllocSlot {
     phys_handle: u32,
     quarantined: bool,
     quarantined_gpu_id: u32,
+    gpu_incarnation: u64,
     ptes_cleared: bool,
     permanently_frozen: bool,
 }
@@ -453,6 +457,7 @@ struct MemoryAllocSlot {
 struct QuarantinedAllocSlot {
     va_space_handle: u64,
     gpu_id: u32,
+    gpu_incarnation: u64,
     gpu_va: u64,
     length: u64,
     ptes_cleared: bool,
@@ -467,6 +472,7 @@ struct QuarantinedAllocSlot {
 struct QuarantinedPdbSlot {
     va_space_handle: u64,
     gpu_id: u32,
+    gpu_incarnation: u64,
     phys_address: u64,
     bytes: u64,
     permanently_frozen: bool,
@@ -597,8 +603,8 @@ impl<A: RmAlloc> PmaExtentPool<A> {
 }
 
 struct PmaQuarantinePool<A: RmAlloc = DefaultAlloc> {
-    /// `(phys_start, length, permanently_frozen)` (`length == 0` = reusable empty slot).
-    extents: DynVec<(u64, u64, bool), A>,
+    /// `(phys_start, length, gpu_incarnation, permanently_frozen)` (`length == 0` = empty slot).
+    extents: DynVec<(u64, u64, u64, bool), A>,
     max_slots: usize,
 }
 
@@ -829,6 +835,8 @@ impl<A: RmAlloc> UvmInterfaceRegistry<A> {
                     pma_next_phys,
                     pma_allocated_pages: 0,
                     pma_quarantine_overflow: false,
+                    pma_quarantine_overflow_incarnation: 0,
+                    pma_quarantine_overflow_frozen: false,
                 });
                 copy_desc(&mut g.desc, &desc);
                 self.pma_free_extents[idx].clear();
@@ -1574,9 +1582,16 @@ impl<A: RmAlloc> UvmInterfaceRegistry<A> {
         if params.num_gp_fifo_entries == 0 || !params.num_gp_fifo_entries.is_power_of_two() {
             return Err(NvStatus::INVALID_ARGUMENT);
         }
-        if !self.tsgs.iter().flatten().any(|t| t.handle == tsg) {
+        let Some(va_space) = self
+            .tsgs
+            .iter()
+            .flatten()
+            .find(|t| t.handle == tsg)
+            .map(|t| t.va_space_handle)
+        else {
             return Err(NV_ERR_INVALID_OBJECT_HANDLE);
-        }
+        };
+        let gpu_incarnation = self.vas_gpu_incarnation(va_space);
         let handle = self.alloc_handle();
         for slot in self.channels.iter_mut() {
             if slot.is_none() {
@@ -1584,6 +1599,7 @@ impl<A: RmAlloc> UvmInterfaceRegistry<A> {
                     handle,
                     tsg_handle: tsg,
                     num_gp_fifo_entries: params.num_gp_fifo_entries,
+                    gpu_incarnation,
                     hw_gpu_id: 0,
                     hw_runlist: 0,
                     hw_tsg_id: 0,
@@ -1775,6 +1791,7 @@ impl<A: RmAlloc> UvmInterfaceRegistry<A> {
         let gpu_va = self
             .alloc_internal_gpu_va(length, align)
             .ok_or(NV_ERR_INSUFFICIENT_RESOURCES)?;
+        let gpu_incarnation = self.vas_gpu_incarnation(va_space);
         let phys_handle = if alloc_info.h_phys_handle != 0 {
             alloc_info.h_phys_handle
         } else {
@@ -1789,6 +1806,7 @@ impl<A: RmAlloc> UvmInterfaceRegistry<A> {
             phys_handle,
             quarantined: false,
             quarantined_gpu_id: 0,
+            gpu_incarnation,
             ptes_cleared: false,
             permanently_frozen: false,
         });
@@ -2412,6 +2430,26 @@ impl<A: RmAlloc> UvmInterfaceRegistry<A> {
         Some((gpu_id, bar0, vas.hw_pde3, vas.hw_pde0))
     }
 
+    /// Returns the attachment incarnation captured on the device owning `va_space` (`0` if none).
+    fn vas_gpu_incarnation(&self, va_space: u64) -> u64 {
+        self.address_spaces
+            .iter()
+            .flatten()
+            .find(|v| v.handle == va_space)
+            .and_then(|v| {
+                self.devices
+                    .iter()
+                    .flatten()
+                    .find(|d| d.handle == v.device_handle)
+            })
+            .map_or(0, |d| d.gpu_incarnation)
+    }
+
+    #[inline]
+    fn incarnation_matches_freeze(rec_inc: u64, freeze_inc: u64) -> bool {
+        freeze_inc == 0 || rec_inc == 0 || rec_inc <= freeze_inc
+    }
+
     /// Moves a failed sysmem allocation whose GPU rollback was unconfirmed (`0x65`) out of
     /// `self.allocs` and into `self.quarantined_allocs` so caller-visible slots are not leaked.
     /// If `self.quarantined_allocs` is full, keeps the existing record in `self.allocs` marked
@@ -2424,6 +2462,7 @@ impl<A: RmAlloc> UvmInterfaceRegistry<A> {
         gpu_id: u32,
         ptes_cleared: bool,
     ) -> bool {
+        let vas_inc = self.vas_gpu_incarnation(va_space);
         let alloc_idx = self.allocs.iter().position(|slot| {
             slot.is_some_and(|a| {
                 !a.quarantined && a.va_space_handle == va_space && a.gpu_va == gpu_va
@@ -2431,12 +2470,20 @@ impl<A: RmAlloc> UvmInterfaceRegistry<A> {
         });
         let q_idx = self.quarantined_allocs.iter().position(Option::is_none);
         if let Some(qi) = q_idx {
-            let (length, permanently_frozen) = alloc_idx
+            let (length, gpu_incarnation, permanently_frozen) = alloc_idx
                 .and_then(|ai| self.allocs[ai].take())
-                .map_or((0, false), |a| (a.length, a.permanently_frozen));
+                .map_or((0, vas_inc, false), |a| {
+                    let inc = if a.gpu_incarnation != 0 {
+                        a.gpu_incarnation
+                    } else {
+                        vas_inc
+                    };
+                    (a.length, inc, a.permanently_frozen)
+                });
             self.quarantined_allocs[qi] = Some(QuarantinedAllocSlot {
                 va_space_handle: va_space,
                 gpu_id,
+                gpu_incarnation,
                 gpu_va,
                 length,
                 ptes_cleared,
@@ -2450,6 +2497,9 @@ impl<A: RmAlloc> UvmInterfaceRegistry<A> {
             if let Some(a) = self.allocs[ai].as_mut() {
                 a.quarantined = true;
                 a.quarantined_gpu_id = gpu_id;
+                if a.gpu_incarnation == 0 {
+                    a.gpu_incarnation = vas_inc;
+                }
                 a.ptes_cleared = ptes_cleared;
             }
         }
@@ -2551,9 +2601,11 @@ impl<A: RmAlloc> UvmInterfaceRegistry<A> {
             idx += 1;
         }
         // Record or merge the physical range in `quarantined_pdbs`.
+        let gpu_incarnation = self.vas_gpu_incarnation(va_space);
         for slot in self.quarantined_pdbs.iter_mut().flatten() {
             if !slot.permanently_frozen
                 && slot.gpu_id == gpu_id
+                && slot.gpu_incarnation == gpu_incarnation
                 && slot.phys_address == phys_address
             {
                 slot.va_space_handle = va_space;
@@ -2566,6 +2618,7 @@ impl<A: RmAlloc> UvmInterfaceRegistry<A> {
                 *slot = Some(QuarantinedPdbSlot {
                     va_space_handle: va_space,
                     gpu_id,
+                    gpu_incarnation,
                     phys_address,
                     bytes,
                     permanently_frozen: false,
@@ -2578,6 +2631,9 @@ impl<A: RmAlloc> UvmInterfaceRegistry<A> {
         for g in self.gpus.iter_mut().flatten() {
             if g.desc.gpu_id == gpu_id {
                 g.pma_quarantine_overflow = true;
+                if gpu_incarnation > g.pma_quarantine_overflow_incarnation {
+                    g.pma_quarantine_overflow_incarnation = gpu_incarnation;
+                }
             }
         }
         false
@@ -2683,6 +2739,22 @@ impl<A: RmAlloc> UvmInterfaceRegistry<A> {
                 && a.gpu_va == gpu_va
                 && a.permanently_frozen
         })
+    }
+
+    /// Returns `(gpu_id, gpu_incarnation)` for a live allocation `(va_space, gpu_va)`.
+    pub fn live_alloc_gpu_incarnation(&self, va_space: u64, gpu_va: u64) -> Option<(u32, u64)> {
+        let alloc = self
+            .allocs
+            .iter()
+            .flatten()
+            .find(|a| !a.quarantined && a.va_space_handle == va_space && a.gpu_va == gpu_va)?;
+        let (gpu_id, _, _, _) = self.vas_hw_info(va_space)?;
+        let inc = if alloc.gpu_incarnation != 0 {
+            alloc.gpu_incarnation
+        } else {
+            self.vas_gpu_incarnation(va_space)
+        };
+        Some((gpu_id, inc))
     }
 
     /// Marks a live allocation as having installed hardware PTEs in its VA space.
@@ -2848,20 +2920,24 @@ impl<A: RmAlloc> UvmInterfaceRegistry<A> {
         }
     }
 
-    /// Permanently freezes all currently quarantined UVM registry records for `gpu_id`
-    /// (in-place, zero allocation) so a later replacement incarnation's quiescence cannot
-    /// release VA ranges, PDBs, PMA extents, or teardown-failed channel GPFIFO ranges owned
-    /// by an unconfirmed prior incarnation, while leaving later entries reclaimable.
-    pub fn freeze_quarantined_for_gpu(&mut self, gpu_id: u32) -> bool {
+    /// Permanently freezes currently quarantined and live UVM registry records belonging to
+    /// `(gpu_id, <= incarnation)` (in-place, zero allocation) so a later replacement
+    /// incarnation's quiescence cannot release VA ranges, PDBs, PMA extents, or
+    /// teardown-failed channel GPFIFO ranges owned by an unconfirmed prior incarnation, while
+    /// leaving newer incarnations' entries reclaimable.
+    pub fn freeze_quarantined_for_gpu(&mut self, gpu_id: u32, incarnation: u64) -> bool {
         let mut any_frozen = false;
         for q in self.quarantined_allocs.iter_mut().flatten() {
-            if q.gpu_id == gpu_id {
+            if q.gpu_id == gpu_id
+                && Self::incarnation_matches_freeze(q.gpu_incarnation, incarnation)
+            {
                 q.permanently_frozen = true;
                 any_frozen = true;
             }
         }
         // Freeze BOTH already-quarantined and still-live allocations/channels belonging to
-        // `gpu_id` so records that enter quarantine after freeze retain `permanently_frozen`.
+        // `(gpu_id, <= incarnation)` so records entering quarantine after freeze retain
+        // `permanently_frozen`.
         let devices = &self.devices;
         let gpus = &self.gpus;
         let address_spaces = &self.address_spaces;
@@ -2882,13 +2958,17 @@ impl<A: RmAlloc> UvmInterfaceRegistry<A> {
                     .is_some_and(|g| g.desc.gpu_id == gpu_id)
         };
         for a in self.allocs.iter_mut().flatten() {
-            if (a.quarantined && a.quarantined_gpu_id == gpu_id) || vas_on_gpu(a.va_space_handle) {
+            if ((a.quarantined && a.quarantined_gpu_id == gpu_id) || vas_on_gpu(a.va_space_handle))
+                && Self::incarnation_matches_freeze(a.gpu_incarnation, incarnation)
+            {
                 a.permanently_frozen = true;
                 any_frozen = true;
             }
         }
         for q in self.quarantined_pdbs.iter_mut().flatten() {
-            if q.gpu_id == gpu_id {
+            if q.gpu_id == gpu_id
+                && Self::incarnation_matches_freeze(q.gpu_incarnation, incarnation)
+            {
                 q.permanently_frozen = true;
                 any_frozen = true;
             }
@@ -2900,20 +2980,30 @@ impl<A: RmAlloc> UvmInterfaceRegistry<A> {
                     .flatten()
                     .find(|t| t.handle == c.tsg_handle)
                     .is_some_and(|t| vas_on_gpu(t.va_space_handle));
-            if c.hw_gpu_id == gpu_id || tsg_on_gpu {
+            if (c.hw_gpu_id == gpu_id || tsg_on_gpu)
+                && Self::incarnation_matches_freeze(c.gpu_incarnation, incarnation)
+            {
                 c.permanently_frozen = true;
                 any_frozen = true;
             }
         }
         for gpu_idx in 0..MAX_UVM_GPUS {
-            if self.gpus[gpu_idx]
-                .as_ref()
-                .is_some_and(|g| g.desc.gpu_id == gpu_id)
-            {
-                for ext in self.pma_quarantined_extents[gpu_idx].extents.iter_mut() {
-                    if ext.1 != 0 {
-                        ext.2 = true;
+            if let Some(g) = self.gpus[gpu_idx].as_mut() {
+                if g.desc.gpu_id == gpu_id {
+                    if g.pma_quarantine_overflow
+                        && Self::incarnation_matches_freeze(
+                            g.pma_quarantine_overflow_incarnation,
+                            incarnation,
+                        )
+                    {
+                        g.pma_quarantine_overflow_frozen = true;
                         any_frozen = true;
+                    }
+                    for ext in self.pma_quarantined_extents[gpu_idx].extents.iter_mut() {
+                        if ext.1 != 0 && Self::incarnation_matches_freeze(ext.2, incarnation) {
+                            ext.3 = true;
+                            any_frozen = true;
+                        }
                     }
                 }
             }
@@ -2921,13 +3011,14 @@ impl<A: RmAlloc> UvmInterfaceRegistry<A> {
         any_frozen
     }
 
-    /// Reclaims non-frozen quarantined UVM sysmem allocation records belonging strictly to
-    /// `gpu_id` (matching `gpu_id` exactly, including `0`, never treating `0` as an all-GPU
-    /// wildcard) and returns each saved VA range to the allocator before clearing its record.
-    pub fn reclaim_quarantined_allocs_for_gpu(&mut self, gpu_id: u32) {
+    /// Reclaims non-frozen quarantined UVM sysmem allocation records, PDB quarantines, PMA
+    /// quarantined extents, and VA-space quarantine flags belonging strictly to
+    /// `(gpu_id, incarnation)` — never letting an older attachment's quiescence proof release
+    /// records belonging to a newer incarnation at the same `gpu_id`.
+    pub fn reclaim_quarantined_allocs_for_gpu(&mut self, gpu_id: u32, incarnation: u64) {
         for idx in 0..MAX_UVM_QUARANTINED_ALLOCS {
             if let Some(q) = self.quarantined_allocs[idx] {
-                if !q.permanently_frozen && q.gpu_id == gpu_id {
+                if !q.permanently_frozen && q.gpu_id == gpu_id && q.gpu_incarnation == incarnation {
                     self.release_internal_gpu_va(q.gpu_va, q.length);
                     self.quarantined_allocs[idx] = None;
                 }
@@ -2935,14 +3026,20 @@ impl<A: RmAlloc> UvmInterfaceRegistry<A> {
         }
         for idx in 0..MAX_UVM_ALLOCS {
             if let Some(a) = self.allocs[idx] {
-                if a.quarantined && !a.permanently_frozen && a.quarantined_gpu_id == gpu_id {
+                if a.quarantined
+                    && !a.permanently_frozen
+                    && a.quarantined_gpu_id == gpu_id
+                    && a.gpu_incarnation == incarnation
+                {
                     self.release_internal_gpu_va(a.gpu_va, a.length);
                     self.allocs[idx] = None;
                 }
             }
         }
         for slot in self.quarantined_pdbs.iter_mut() {
-            if slot.is_some_and(|q| !q.permanently_frozen && q.gpu_id == gpu_id) {
+            if slot.is_some_and(|q| {
+                !q.permanently_frozen && q.gpu_id == gpu_id && q.gpu_incarnation == incarnation
+            }) {
                 *slot = None;
             }
         }
@@ -2953,26 +3050,45 @@ impl<A: RmAlloc> UvmInterfaceRegistry<A> {
             if !matches {
                 continue;
             }
-            let mut next_phys = self.gpus[gpu_idx].as_ref().unwrap().pma_next_phys;
-            self.gpus[gpu_idx].as_mut().unwrap().pma_quarantine_overflow = false;
-            Self::reclaim_pma_quarantined_pool(
-                &mut self.pma_free_extents[gpu_idx],
-                &mut self.pma_quarantined_extents[gpu_idx],
-                &mut next_phys,
-                false,
-            );
+            let (mut next_phys, overflow_blocks_reclaim) = {
+                let g = self.gpus[gpu_idx].as_mut().unwrap();
+                if g.pma_quarantine_overflow
+                    && !g.pma_quarantine_overflow_frozen
+                    && g.pma_quarantine_overflow_incarnation == incarnation
+                {
+                    g.pma_quarantine_overflow = false;
+                    g.pma_quarantine_overflow_incarnation = 0;
+                }
+                (g.pma_next_phys, g.pma_quarantine_overflow)
+            };
+            if !overflow_blocks_reclaim {
+                Self::reclaim_pma_quarantined_pool(
+                    &mut self.pma_free_extents[gpu_idx],
+                    &mut self.pma_quarantined_extents[gpu_idx],
+                    &self.quarantined_pdbs,
+                    gpu_id,
+                    Some(incarnation),
+                    &mut next_phys,
+                    false,
+                );
+            }
             self.gpus[gpu_idx].as_mut().unwrap().pma_next_phys = next_phys;
         }
         let devices = &self.devices;
         let gpus = &self.gpus;
         for vas in self.address_spaces.iter_mut().flatten() {
-            let owned_by_gpu = devices
+            let owned_by_inc = devices
                 .iter()
                 .flatten()
                 .find(|d| d.handle == vas.device_handle)
-                .and_then(|d| gpus.get(d.gpu_index).and_then(Option::as_ref))
-                .is_some_and(|g| g.desc.gpu_id == gpu_id);
-            if owned_by_gpu {
+                .is_some_and(|d| {
+                    d.gpu_incarnation == incarnation
+                        && gpus
+                            .get(d.gpu_index)
+                            .and_then(Option::as_ref)
+                            .is_some_and(|g| g.desc.gpu_id == gpu_id)
+                });
+            if owned_by_inc {
                 vas.has_quarantine_overflow = false;
                 vas.has_unstopped_channels = false;
                 vas.unstopped_pdb_phys = 0;
@@ -2994,11 +3110,17 @@ impl<A: RmAlloc> UvmInterfaceRegistry<A> {
         }
         for gpu_idx in 0..MAX_UVM_GPUS {
             if let Some(g) = self.gpus[gpu_idx].as_mut() {
+                let gpu_id = g.desc.gpu_id;
                 g.pma_quarantine_overflow = false;
+                g.pma_quarantine_overflow_incarnation = 0;
+                g.pma_quarantine_overflow_frozen = false;
                 let mut next_phys = g.pma_next_phys;
                 Self::reclaim_pma_quarantined_pool(
                     &mut self.pma_free_extents[gpu_idx],
                     &mut self.pma_quarantined_extents[gpu_idx],
+                    &self.quarantined_pdbs,
+                    gpu_id,
+                    None,
                     &mut next_phys,
                     true,
                 );
@@ -3365,6 +3487,53 @@ impl<A: RmAlloc> UvmInterfaceRegistry<A> {
             .map(|t| t.va_space_handle)
     }
 
+    /// Returns `true` when `channel` belongs to a permanently-frozen prior incarnation and
+    /// must not issue any hardware teardown writes against replacement hardware.
+    pub fn is_channel_frozen(&self, channel: u64) -> bool {
+        channel != 0
+            && self
+                .channels
+                .iter()
+                .flatten()
+                .any(|c| c.handle == channel && c.permanently_frozen)
+    }
+
+    /// Returns `(gpu_id, gpu_incarnation)` for `channel` if resolvable.
+    pub fn channel_gpu_incarnation(&self, channel: u64) -> Option<(u32, u64)> {
+        let c = self
+            .channels
+            .iter()
+            .flatten()
+            .find(|c| c.handle == channel)?;
+        let gpu_id = if c.hw_inst_phys != 0 {
+            c.hw_gpu_id
+        } else {
+            let vas = self.channel_va_space(channel)?;
+            self.vas_hw_info(vas)?.0
+        };
+        let inc = if c.gpu_incarnation != 0 {
+            c.gpu_incarnation
+        } else {
+            self.channel_va_space(channel)
+                .map_or(0, |vas| self.vas_gpu_incarnation(vas))
+        };
+        Some((gpu_id, inc))
+    }
+
+    /// Marks `channel` as permanently frozen and teardown-failed without touching hardware so
+    /// its record and GPFIFO VA reservation remain retained indefinitely.
+    pub fn channel_mark_frozen_teardown_failed(&mut self, channel: u64) {
+        for slot in self.channels.iter_mut() {
+            if let Some(c) = slot.as_mut() {
+                if c.handle == channel {
+                    c.permanently_frozen = true;
+                    c.teardown_failed = true;
+                    break;
+                }
+            }
+        }
+    }
+
     /// Marks `channel` as having failed hardware teardown so it is excluded from all future
     /// runlist submissions and teardown loops while retaining its GPFIFO VA reservation until
     /// confirmed GPU quiescence purges it.
@@ -3379,8 +3548,6 @@ impl<A: RmAlloc> UvmInterfaceRegistry<A> {
         }
     }
 
-    /// Purges every `teardown_failed` channel for `gpu_id` after GPU quiescence is confirmed,
-    /// returning any retained GPFIFO VA reservations to the internal allocator.
     /// Records an unpublished channel's unconfirmed GPFIFO VA reservation in GPU-scoped
     /// quarantine before discarding (or detaching on overflow) `channel`, so confirmed GPU
     /// quiescence always returns `(gpfifo_va, gpfifo_len)` to the internal GPU VA window.
@@ -3391,15 +3558,22 @@ impl<A: RmAlloc> UvmInterfaceRegistry<A> {
         gpfifo_va: u64,
         gpfifo_len: u64,
     ) {
+        let (gpu_incarnation, permanently_frozen) = self
+            .channels
+            .iter()
+            .flatten()
+            .find(|c| c.handle == channel)
+            .map_or((0, false), |c| (c.gpu_incarnation, c.permanently_frozen));
         if gpfifo_va != 0 && gpfifo_len != 0 {
             if let Some(qi) = self.quarantined_allocs.iter().position(Option::is_none) {
                 self.quarantined_allocs[qi] = Some(QuarantinedAllocSlot {
                     va_space_handle: 0,
                     gpu_id,
+                    gpu_incarnation,
                     gpu_va: gpfifo_va,
                     length: gpfifo_len,
                     ptes_cleared: false,
-                    permanently_frozen: false,
+                    permanently_frozen,
                 });
                 let _ = self.channel_destroy(channel);
                 return;
@@ -3423,11 +3597,18 @@ impl<A: RmAlloc> UvmInterfaceRegistry<A> {
         let _ = self.channel_destroy(channel);
     }
 
-    pub fn purge_teardown_failed_channels(&mut self, gpu_id: u32) -> usize {
+    /// Purges every non-frozen `teardown_failed` channel belonging strictly to
+    /// `(gpu_id, incarnation)` after GPU quiescence is confirmed, returning any retained
+    /// GPFIFO VA reservations to the internal allocator.
+    pub fn purge_teardown_failed_channels(&mut self, gpu_id: u32, incarnation: u64) -> usize {
         let mut purged = 0usize;
         for idx in 0..self.channels.len() {
             if let Some(c) = self.channels[idx] {
-                if c.teardown_failed && !c.permanently_frozen && c.hw_gpu_id == gpu_id {
+                if c.teardown_failed
+                    && !c.permanently_frozen
+                    && c.hw_gpu_id == gpu_id
+                    && c.gpu_incarnation == incarnation
+                {
                     self.channels[idx] = None;
                     if c.hw_gpfifo_va != 0 && c.hw_gpfifo_len != 0 {
                         self.release_internal_gpu_va(c.hw_gpfifo_va, c.hw_gpfifo_len);
@@ -3738,20 +3919,40 @@ impl<A: RmAlloc> UvmInterfaceRegistry<A> {
     fn reclaim_pma_quarantined_pool(
         free_pool: &mut PmaExtentPool<A>,
         quarantined_pool: &mut PmaQuarantinePool<A>,
+        quarantined_pdbs: &[Option<QuarantinedPdbSlot>],
+        gpu_id: u32,
+        target_incarnation: Option<u64>,
         pma_next_phys: &mut u64,
         include_frozen: bool,
     ) {
         // Iterate to fixed point so ranges adjacent to `pma_next_phys` rewind even under
-        // tight slot caps, leaving any frozen or un-returnable range recorded rather than dropping it.
+        // tight slot caps, leaving any frozen, other-incarnation, PDB-overlapping, or
+        // un-returnable range recorded rather than dropping it.
         loop {
             let mut progress = false;
             for idx in 0..quarantined_pool.extents.len() {
-                let (start, len, frozen) = quarantined_pool.extents[idx];
+                let (start, len, ext_inc, frozen) = quarantined_pool.extents[idx];
                 if len == 0 || (frozen && !include_frozen) {
                     continue;
                 }
+                if let Some(target_inc) = target_incarnation {
+                    if ext_inc != target_inc {
+                        continue;
+                    }
+                }
+                if !include_frozen
+                    && Self::pma_range_overlaps_quarantined_pdb(
+                        quarantined_pdbs,
+                        gpu_id,
+                        start,
+                        start.saturating_add(len),
+                    )
+                    .is_some()
+                {
+                    continue;
+                }
                 if Self::pma_return_extent(free_pool, pma_next_phys, start, len) {
-                    quarantined_pool.extents[idx] = (0, 0, false);
+                    quarantined_pool.extents[idx] = (0, 0, 0, false);
                     progress = true;
                 }
             }
@@ -3759,7 +3960,11 @@ impl<A: RmAlloc> UvmInterfaceRegistry<A> {
                 break;
             }
         }
-        if quarantined_pool.extents.iter().all(|&(_, len, _)| len == 0) {
+        if quarantined_pool
+            .extents
+            .iter()
+            .all(|&(_, len, _, _)| len == 0)
+        {
             quarantined_pool.clear();
         }
     }
@@ -3958,14 +4163,16 @@ impl<A: RmAlloc> UvmInterfaceRegistry<A> {
         true
     }
 
-    /// Two-pointer O(M + K) coalescing merge of sorted existing non-frozen quarantined extents
-    /// and sorted newly quarantined page addresses into `out` (after any frozen entries have
-    /// already been copied into `out`).
+    /// Two-pointer O(M + K) coalescing merge of sorted existing quarantined extents for
+    /// `(incarnation, frozen)` and sorted newly quarantined page addresses into `out` (after
+    /// any unrelated-incarnation or frozen entries have already been copied into `out`).
     #[inline(never)]
     fn pma_merge_quarantined_sorted(
         existing: &[(u64, u64)],
         pages: &[u64],
         page_size: u64,
+        incarnation: u64,
+        frozen: bool,
         out: &mut PmaQuarantinePool<A>,
     ) -> bool {
         let mut ei = 0usize;
@@ -3986,7 +4193,8 @@ impl<A: RmAlloc> UvmInterfaceRegistry<A> {
                 None => cur = Some((next_s, next_e)),
                 Some((cs, ce)) if next_s <= ce => cur = Some((cs, ce.max(next_e))),
                 Some((cs, ce)) => {
-                    if !out.can_push() || !out.extents.try_push((cs, ce - cs, false)) {
+                    if !out.can_push() || !out.extents.try_push((cs, ce - cs, incarnation, frozen))
+                    {
                         return false;
                     }
                     cur = Some((next_s, next_e));
@@ -3994,11 +4202,48 @@ impl<A: RmAlloc> UvmInterfaceRegistry<A> {
             }
         }
         if let Some((cs, ce)) = cur {
-            if !out.can_push() || !out.extents.try_push((cs, ce - cs, false)) {
+            if !out.can_push() || !out.extents.try_push((cs, ce - cs, incarnation, frozen)) {
                 return false;
             }
         }
         true
+    }
+
+    fn pma_page_quarantine_tag(
+        quarantined_pdbs: &[Option<QuarantinedPdbSlot>],
+        gpu_id: u32,
+        overflow: bool,
+        overflow_inc: u64,
+        overflow_frozen: bool,
+        dev_inc: u64,
+        start: u64,
+        end: u64,
+    ) -> Option<(u64, bool)> {
+        let mut hit = overflow;
+        let mut frozen = overflow && overflow_frozen;
+        let mut inc = if overflow { overflow_inc } else { 0 };
+        for q in quarantined_pdbs.iter().flatten() {
+            if q.gpu_id != gpu_id || q.bytes == 0 {
+                continue;
+            }
+            let q_end = q.phys_address.saturating_add(q.bytes);
+            if q.phys_address < end && start < q_end {
+                hit = true;
+                if q.permanently_frozen {
+                    frozen = true;
+                }
+                if q.gpu_incarnation > inc {
+                    inc = q.gpu_incarnation;
+                }
+            }
+        }
+        if !hit {
+            return None;
+        }
+        if inc == 0 {
+            inc = dev_inc;
+        }
+        Some((inc, frozen))
     }
 
     /// Attempts to absorb `[start, start + len)` into `pool` / `pma_next_phys` ONLY if it
@@ -4195,7 +4440,7 @@ impl<A: RmAlloc> UvmInterfaceRegistry<A> {
         let live_quar = self.pma_quarantined_extents[gpu_idx]
             .extents
             .iter()
-            .filter(|&&(_, l, _)| l != 0)
+            .filter(|&&(_, l, _, _)| l != 0)
             .count();
         let new_alloc_pages = prev_alloc_pages.saturating_add(out_pages.len());
         let raw_free_cap = live_free
@@ -4264,12 +4509,12 @@ impl<A: RmAlloc> UvmInterfaceRegistry<A> {
     /// quiescence returns them. Never silently drops a free or mutates committed state on error.
     #[inline(never)]
     pub fn pma_free_pages(&mut self, pma: u64, pages: &[u64], page_size: u64) -> NvStatus {
-        let Some(gpu_idx) = self
+        let Some((gpu_idx, dev_inc)) = self
             .devices
             .iter()
             .flatten()
             .find(|d| d.handle == pma)
-            .map(|d| d.gpu_index)
+            .map(|d| (d.gpu_index, d.gpu_incarnation))
         else {
             return NV_ERR_INVALID_OBJECT_HANDLE;
         };
@@ -4282,6 +4527,8 @@ impl<A: RmAlloc> UvmInterfaceRegistry<A> {
         let gpu_id = gpu.desc.gpu_id;
         let fb_size_bytes = gpu.desc.fb_size_bytes;
         let overflow = gpu.pma_quarantine_overflow;
+        let overflow_inc = gpu.pma_quarantine_overflow_incarnation;
+        let overflow_frozen = gpu.pma_quarantine_overflow_frozen;
         let mut pma_next_phys = gpu.pma_next_phys;
         for &addr in pages {
             let Some(end) = addr.checked_add(page_size) else {
@@ -4298,40 +4545,53 @@ impl<A: RmAlloc> UvmInterfaceRegistry<A> {
             return NvStatus::OK;
         }
 
-        // Pass 1: sort and coalesce any quarantined pages with existing non-frozen quarantined
-        // extents in O((M_q + K_q) log(M_q + K_q)), leaving frozen entries untouched.
-        let mut touched_quarantined = false;
-        self.pma_scratch_pages.clear();
+        // Pass 1: classify quarantined pages by `(incarnation, frozen)` so frozen or
+        // different-incarnation extents stay isolated and are never merged into an older
+        // incarnation's reclaimable bucket.
+        let mut has_live_quar = false;
+        let mut live_quar_inc = 0u64;
+        let mut has_frozen_quar = false;
+        let mut frozen_quar_inc = 0u64;
         for &addr in pages {
-            let quarantined = overflow
-                || Self::pma_range_overlaps_quarantined_pdb(
-                    &self.quarantined_pdbs,
-                    gpu_id,
-                    addr,
-                    addr + page_size,
-                )
-                .is_some();
-            if quarantined && !self.pma_scratch_pages.try_push(addr) {
-                return NV_ERR_INSUFFICIENT_RESOURCES;
+            if let Some((inc, frozen)) = Self::pma_page_quarantine_tag(
+                &self.quarantined_pdbs,
+                gpu_id,
+                overflow,
+                overflow_inc,
+                overflow_frozen,
+                dev_inc,
+                addr,
+                addr + page_size,
+            ) {
+                if frozen {
+                    has_frozen_quar = true;
+                    if inc > frozen_quar_inc {
+                        frozen_quar_inc = inc;
+                    }
+                } else {
+                    has_live_quar = true;
+                    if inc > live_quar_inc {
+                        live_quar_inc = inc;
+                    }
+                }
             }
         }
-        if !self.pma_scratch_pages.is_empty() {
-            touched_quarantined = true;
-            Self::heapsort_u64(self.pma_scratch_pages.as_mut_slice());
+        let touched_quarantined = has_live_quar || has_frozen_quar;
+        if touched_quarantined {
             self.pma_scratch_quarantined[gpu_idx].clear();
             self.pma_scratch_quarantined[gpu_idx].max_slots =
                 self.pma_quarantined_extents[gpu_idx].max_slots;
             self.pma_scratch_extents[gpu_idx].clear();
             self.pma_scratch_extents[gpu_idx].max_slots = 0;
-            for &(s, l, frozen) in self.pma_quarantined_extents[gpu_idx].extents.iter() {
+            for &(s, l, ext_inc, frozen) in self.pma_quarantined_extents[gpu_idx].extents.iter() {
                 if l == 0 {
                     continue;
                 }
-                if frozen {
+                if frozen || !has_live_quar || ext_inc != live_quar_inc {
                     if !self.pma_scratch_quarantined[gpu_idx].can_push()
                         || !self.pma_scratch_quarantined[gpu_idx]
                             .extents
-                            .try_push((s, l, true))
+                            .try_push((s, l, ext_inc, frozen))
                     {
                         return NV_ERR_INSUFFICIENT_RESOURCES;
                     }
@@ -4339,14 +4599,66 @@ impl<A: RmAlloc> UvmInterfaceRegistry<A> {
                     return NV_ERR_INSUFFICIENT_RESOURCES;
                 }
             }
-            Self::heapsort_extents(self.pma_scratch_extents[gpu_idx].extents.as_mut_slice());
-            if !Self::pma_merge_quarantined_sorted(
-                self.pma_scratch_extents[gpu_idx].extents.as_slice(),
-                self.pma_scratch_pages.as_slice(),
-                page_size,
-                &mut self.pma_scratch_quarantined[gpu_idx],
-            ) {
-                return NV_ERR_INSUFFICIENT_RESOURCES;
+            if has_live_quar {
+                self.pma_scratch_pages.clear();
+                for &addr in pages {
+                    if let Some((_, false)) = Self::pma_page_quarantine_tag(
+                        &self.quarantined_pdbs,
+                        gpu_id,
+                        overflow,
+                        overflow_inc,
+                        overflow_frozen,
+                        dev_inc,
+                        addr,
+                        addr + page_size,
+                    ) {
+                        if !self.pma_scratch_pages.try_push(addr) {
+                            return NV_ERR_INSUFFICIENT_RESOURCES;
+                        }
+                    }
+                }
+                Self::heapsort_u64(self.pma_scratch_pages.as_mut_slice());
+                Self::heapsort_extents(self.pma_scratch_extents[gpu_idx].extents.as_mut_slice());
+                if !Self::pma_merge_quarantined_sorted(
+                    self.pma_scratch_extents[gpu_idx].extents.as_slice(),
+                    self.pma_scratch_pages.as_slice(),
+                    page_size,
+                    live_quar_inc,
+                    false,
+                    &mut self.pma_scratch_quarantined[gpu_idx],
+                ) {
+                    return NV_ERR_INSUFFICIENT_RESOURCES;
+                }
+            }
+            if has_frozen_quar {
+                self.pma_scratch_pages.clear();
+                for &addr in pages {
+                    if let Some((_, true)) = Self::pma_page_quarantine_tag(
+                        &self.quarantined_pdbs,
+                        gpu_id,
+                        overflow,
+                        overflow_inc,
+                        overflow_frozen,
+                        dev_inc,
+                        addr,
+                        addr + page_size,
+                    ) {
+                        if !self.pma_scratch_pages.try_push(addr) {
+                            return NV_ERR_INSUFFICIENT_RESOURCES;
+                        }
+                    }
+                }
+                Self::heapsort_u64(self.pma_scratch_pages.as_mut_slice());
+                if !Self::pma_merge_quarantined_sorted(
+                    &[],
+                    self.pma_scratch_pages.as_slice(),
+                    page_size,
+                    frozen_quar_inc,
+                    true,
+                    &mut self.pma_scratch_quarantined[gpu_idx],
+                ) {
+                    return NV_ERR_INSUFFICIENT_RESOURCES;
+                }
             }
         }
 
@@ -5819,7 +6131,7 @@ mod tests {
         assert!(!reg.vas_quarantined_ptes_all_cleared(vas));
 
         // GPU ID 0 must NOT act as an all-GPU wildcard when reclaiming GPU 42's records.
-        reg.reclaim_quarantined_allocs_for_gpu(0);
+        reg.reclaim_quarantined_allocs_for_gpu(0, 0);
         assert_eq!(reg.quarantined_allocs.iter().flatten().count(), 2);
 
         // Detaching on unconfirmed VAS teardown keeps GPU-owned quarantine AND preserves
@@ -5857,6 +6169,7 @@ mod tests {
                 *slot = Some(QuarantinedAllocSlot {
                     va_space_handle: 0,
                     gpu_id: 99,
+                    gpu_incarnation: 0,
                     gpu_va: 0x9000,
                     length: 0x1000,
                     ptes_cleared: false,
@@ -5883,7 +6196,7 @@ mod tests {
         );
         reg.detach_quarantined_allocs_for_vas(vas);
         assert_eq!(reg.allocs.iter().flatten().count(), 1);
-        reg.reclaim_quarantined_allocs_for_gpu(42);
+        reg.reclaim_quarantined_allocs_for_gpu(42, 0);
         assert_eq!(reg.allocs.iter().flatten().count(), 0);
         assert!(reg
             .quarantined_allocs
@@ -6007,7 +6320,7 @@ mod tests {
 
         // Cannot reuse the full 512 MiB window while gp_va is held by the failed channel.
         assert_eq!(reg.alloc_internal_gpu_va(0x2000_0000, 0x1000), None);
-        assert_eq!(reg.purge_teardown_failed_channels(0), 1);
+        assert_eq!(reg.purge_teardown_failed_channels(0, 0), 1);
         assert!(!reg.channel_exists(ch));
         assert_eq!(
             reg.alloc_internal_gpu_va(0x2000_0000, 0x1000),
@@ -6036,6 +6349,7 @@ mod tests {
             *slot = Some(QuarantinedAllocSlot {
                 va_space_handle: 0,
                 gpu_id: 99,
+                gpu_incarnation: 0,
                 gpu_va: 0,
                 length: 0,
                 ptes_cleared: false,
@@ -6057,18 +6371,18 @@ mod tests {
         assert!(reg.channel_exists(ch_q));
         assert_eq!(reg.alloc_internal_gpu_va(0x2000_0000, 0x1000), None);
         // Purging a different GPU must NOT release ch_q's unpublished GPFIFO span.
-        assert_eq!(reg.purge_teardown_failed_channels(8), 0);
-        reg.reclaim_quarantined_allocs_for_gpu(8);
+        assert_eq!(reg.purge_teardown_failed_channels(8, 0), 0);
+        reg.reclaim_quarantined_allocs_for_gpu(8, 0);
         assert_eq!(reg.alloc_internal_gpu_va(0x2000_0000, 0x1000), None);
         // Purging matching GPU 7 releases ch_q and restores the full 512 MiB window.
-        assert_eq!(reg.purge_teardown_failed_channels(7), 1);
+        assert_eq!(reg.purge_teardown_failed_channels(7, 0), 1);
         assert!(!reg.channel_exists(ch_q));
         assert_eq!(
             reg.alloc_internal_gpu_va(0x2000_0000, 0x1000),
             Some(0x1_0000_0000)
         );
         reg.release_internal_gpu_va(0x1_0000_0000, 0x2000_0000);
-        reg.reclaim_quarantined_allocs_for_gpu(99);
+        reg.reclaim_quarantined_allocs_for_gpu(99, 0);
 
         // Repeated 64 MiB unmapped FB alloc + address_space_destroy without memory_free must not
         // exhaust the 512 MiB internal VA window across >8 cycles.
@@ -6201,7 +6515,7 @@ mod tests {
         // still reports the pending teardown failure until the GPU purges it.
         assert_eq!(reg.tsg_destroy(tsg), NvStatus::OK);
         assert!(reg.vas_has_teardown_failed_channel(vas, 7, 0x5000));
-        assert_eq!(reg.purge_teardown_failed_channels(7), 1);
+        assert_eq!(reg.purge_teardown_failed_channels(7, 0), 1);
         assert!(!reg.vas_has_teardown_failed_channel(vas, 7, 0x5000));
     }
 
@@ -6329,7 +6643,7 @@ mod tests {
         assert!(reg.has_quarantined_allocs_for_vas(vas_a));
         assert!(reg.has_quarantined_allocs_for_vas(vas_b));
 
-        reg.reclaim_quarantined_allocs_for_gpu(10);
+        reg.reclaim_quarantined_allocs_for_gpu(10, 0);
         assert!(
             !reg.has_quarantined_allocs_for_vas(vas_a),
             "quiescing GPU 10 must clear overflow flag on GPU 10's VAS"
@@ -6383,7 +6697,7 @@ mod tests {
         assert_eq!(reg.tsg_destroy(tsg), NvStatus::OK);
         // Next switch checks against current old_pde3 (0x9000) and MUST still detect `ch`.
         assert!(reg.vas_has_teardown_failed_channel(vas, 9, 0x9000));
-        assert_eq!(reg.purge_teardown_failed_channels(9), 1);
+        assert_eq!(reg.purge_teardown_failed_channels(9, 0), 1);
         assert!(!reg.vas_has_teardown_failed_channel(vas, 9, 0x9000));
     }
 
@@ -6517,7 +6831,7 @@ mod tests {
         assert_eq!(pages[0], 0x102_0000);
 
         // Confirmed GPU quiescence releases the pinned PDB range.
-        reg.reclaim_quarantined_allocs_for_gpu(11);
+        reg.reclaim_quarantined_allocs_for_gpu(11, 0);
         reg.gpus[0].as_mut().unwrap().pma_next_phys = 0x100_0000;
         assert_eq!(reg.pma_alloc_pages(d, 0x1_0000, &mut pages), NvStatus::OK);
         assert_eq!(pages[0], 0x100_0000);
@@ -6858,7 +7172,7 @@ mod tests {
         // Confirm GPU quiescence: all three withheld ranges (`p[1]`, `p[3]`, `p[4]`) are
         // reclaimed back into the reusable PMA pool and immediately allocatable.
         reg.gpus[0].as_mut().unwrap().pma_quarantine_overflow = true;
-        reg.reclaim_quarantined_allocs_for_gpu(19);
+        reg.reclaim_quarantined_allocs_for_gpu(19, 0);
         assert!(reg.pma_quarantined_extents[0].extents.is_empty());
 
         let mut reclaimed = [0u64; 3];
@@ -6946,26 +7260,26 @@ mod tests {
         assert_eq!(reg.pma_free_pages(d, &[p[0]], 0x1_0000), NvStatus::OK);
 
         // Freeze ONLY old incarnation's quarantined entries.
-        assert!(reg.freeze_quarantined_for_gpu(21));
+        assert!(reg.freeze_quarantined_for_gpu(21, 0));
 
         // Replacement incarnation quarantines PDB `p[2]` and frees `p[2]`.
         assert!(reg.quarantine_unstopped_pdb(vas2, 21, p[2], 0x1_0000));
         assert_eq!(reg.pma_free_pages(d, &[p[2]], 0x1_0000), NvStatus::OK);
 
         // Replacement confirms quiescence: `p[2]` reclaims, while frozen `p[0]` stays withheld.
-        reg.reclaim_quarantined_allocs_for_gpu(21);
+        reg.reclaim_quarantined_allocs_for_gpu(21, 0);
         assert!(
             reg.pma_quarantined_extents[0]
                 .extents
                 .iter()
-                .any(|&(s, l, frozen)| s == p[0] && l == 0x1_0000 && frozen),
+                .any(|&(s, l, _, frozen)| s == p[0] && l == 0x1_0000 && frozen),
             "old incarnation's frozen PMA range must remain withheld across replacement quiescence"
         );
         assert!(
             !reg.pma_quarantined_extents[0]
                 .extents
                 .iter()
-                .any(|&(s, l, _)| s == p[2] && l != 0),
+                .any(|&(s, l, _, _)| s == p[2] && l != 0),
             "replacement incarnation's non-frozen PMA range must reclaim cleanly"
         );
         assert!(
@@ -6982,6 +7296,150 @@ mod tests {
                 .any(|q| q.gpu_id == 21 && q.phys_address == p[2]),
             "replacement incarnation's non-frozen PDB quarantine must reclaim cleanly"
         );
+    }
+
+    #[test]
+    fn quiescence_proof_for_old_incarnation_preserves_newer_incarnation_quarantine() {
+        let mut reg = UvmInterfaceRegistry::new(false, false);
+        let uuid = [0x9a; 16];
+        let mut desc = UvmGpuDescriptor::tesla_v100(uuid, 0x1db5, 0x200_0000);
+        desc.gpu_id = 22;
+        desc.incarnation = 1;
+        desc.live_probe = true;
+        reg.add_probed_gpu(desc).unwrap();
+        reg.set_gpu_pma_base(&uuid, 0x100_0000);
+        let (s, _) = reg.session_create().unwrap();
+
+        // Attachment incarnation 1 creates device, VAS, TSG, channel, alloc, and quarantined PDB/PMA.
+        let d1 = reg.device_create(s, &uuid).unwrap();
+        let (vas1, _) = reg
+            .address_space_create(d1, 0x1000_0000, 0x1_0000_0000, false)
+            .unwrap();
+        let tsg1 = reg
+            .tsg_allocate(
+                vas1,
+                UvmGpuTsgAllocParams {
+                    engine_type: 1,
+                    engine_index: 2,
+                },
+            )
+            .unwrap();
+        let ch1 = reg
+            .channel_allocate(
+                tsg1,
+                UvmGpuChannelAllocParams {
+                    num_gp_fifo_entries: 64,
+                    gp_fifo_loc: 1,
+                    gp_put_loc: 1,
+                },
+            )
+            .unwrap();
+        reg.channel_set_hw(ch1, 22, 6, 32, 0x8_0000, 0x90_0000);
+        let gp1 = reg.alloc_internal_gpu_va(0x2000, 0x1000).unwrap();
+        reg.channel_set_hw_gpfifo(ch1, gp1, 0x2000, 0x5000, 0x6000);
+        reg.channel_mark_teardown_failed(ch1);
+
+        let mut info = UvmGpuAllocInfo {
+            gpu_phys_offset: 0,
+            page_size: 4096,
+            alignment: 4096,
+            b_contiguous_phys_alloc: 0,
+            b_mem_grows_down: 0,
+            b_persistent_vidmem: 0,
+            h_phys_handle: 0,
+            b_unprotected: 0,
+        };
+        let va1 = reg.memory_alloc_sys(vas1, 0x2000, &mut info).unwrap();
+        assert!(reg.quarantine_memory_alloc(vas1, va1, 22, false));
+        reg.mark_vas_quarantine_overflow(vas1);
+
+        let mut p = [0u64; 4];
+        assert_eq!(reg.pma_alloc_pages(d1, 0x1_0000, &mut p), NvStatus::OK);
+        assert!(reg.quarantine_unstopped_pdb(vas1, 22, p[0], 0x1_0000));
+        assert_eq!(reg.pma_free_pages(d1, &[p[0]], 0x1_0000), NvStatus::OK);
+
+        // Replacement attachment incarnation 2 probes at the same GPU ID and UUID.
+        desc.incarnation = 2;
+        reg.add_probed_gpu(desc).unwrap();
+        let d2 = reg.device_create(s, &uuid).unwrap();
+        let (vas2, _) = reg
+            .address_space_create(d2, 0x2000_0000, 0x1_0000_0000, false)
+            .unwrap();
+        let tsg2 = reg
+            .tsg_allocate(
+                vas2,
+                UvmGpuTsgAllocParams {
+                    engine_type: 1,
+                    engine_index: 2,
+                },
+            )
+            .unwrap();
+        let ch2 = reg
+            .channel_allocate(
+                tsg2,
+                UvmGpuChannelAllocParams {
+                    num_gp_fifo_entries: 64,
+                    gp_fifo_loc: 1,
+                    gp_put_loc: 1,
+                },
+            )
+            .unwrap();
+        reg.channel_set_hw(ch2, 22, 6, 33, 0x9_0000, 0x91_0000);
+        let gp2 = reg.alloc_internal_gpu_va(0x2000, 0x1000).unwrap();
+        reg.channel_set_hw_gpfifo(ch2, gp2, 0x2000, 0x7000, 0x8000);
+        reg.channel_mark_teardown_failed(ch2);
+
+        let va2 = reg.memory_alloc_sys(vas2, 0x2000, &mut info).unwrap();
+        assert!(reg.quarantine_memory_alloc(vas2, va2, 22, false));
+        reg.mark_vas_quarantine_overflow(vas2);
+        assert!(reg.quarantine_unstopped_pdb(vas2, 22, p[2], 0x1_0000));
+        assert_eq!(reg.pma_free_pages(d2, &[p[2]], 0x1_0000), NvStatus::OK);
+
+        // Late quiescence proof for incarnation 1 MUST release ONLY incarnation 1's records,
+        // leaving incarnation 2's failed channel, quarantined alloc, PDB, PMA extent, and VAS
+        // overflow completely untouched.
+        assert_eq!(reg.purge_teardown_failed_channels(22, 1), 1);
+        reg.reclaim_quarantined_allocs_for_gpu(22, 1);
+
+        assert!(!reg.channel_exists(ch1));
+        assert!(reg.channel_exists(ch2));
+        assert!(!reg.has_quarantined_allocs_for_vas(vas1));
+        assert!(reg.has_quarantined_allocs_for_vas(vas2));
+        assert!(reg
+            .quarantined_allocs
+            .iter()
+            .flatten()
+            .any(|q| q.gpu_id == 22 && q.gpu_incarnation == 2 && q.gpu_va == va2));
+        assert!(!reg
+            .quarantined_allocs
+            .iter()
+            .flatten()
+            .any(|q| q.gpu_id == 22 && q.gpu_incarnation == 1));
+        assert!(reg
+            .quarantined_pdbs
+            .iter()
+            .flatten()
+            .any(|q| q.gpu_id == 22 && q.gpu_incarnation == 2 && q.phys_address == p[2]));
+        assert!(!reg
+            .quarantined_pdbs
+            .iter()
+            .flatten()
+            .any(|q| q.gpu_id == 22 && q.gpu_incarnation == 1));
+        assert!(reg.pma_quarantined_extents[0]
+            .extents
+            .iter()
+            .any(|&(s, l, inc, _)| s == p[2] && l == 0x1_0000 && inc == 2));
+        assert!(!reg.pma_quarantined_extents[0]
+            .extents
+            .iter()
+            .any(|&(s, l, inc, _)| s == p[0] && l != 0 && inc == 1));
+
+        // Quiescence proof for incarnation 2 now reclaims incarnation 2 cleanly.
+        assert_eq!(reg.purge_teardown_failed_channels(22, 2), 1);
+        reg.reclaim_quarantined_allocs_for_gpu(22, 2);
+        assert!(!reg.channel_exists(ch2));
+        assert!(!reg.has_quarantined_allocs_for_vas(vas2));
+        assert!(reg.pma_quarantined_extents[0].extents.is_empty());
     }
 
     #[test]

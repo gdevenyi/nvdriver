@@ -6536,10 +6536,11 @@ pub(crate) fn ga10x_retain_into(
     Some(nv_rs_core::rmapi::status::OK)
 }
 
-/// The binding of a GA10x channel's context buffers at the VAs UVM chose: PROMOTE_CTX with VAs in GSP-RM. `None`:
-/// not a GA10x channel.
+/// The binding of a GA10x channel's context buffers at the VAs UVM chose: PROMOTE_CTX with VAs in GSP-RM.
+/// Returns `Some((rm_status, published))` (`published == true` when the RPC was already sent to GSP-RM
+/// before an error/timeout waiting for the reply), or `None` if not a GA10x channel.
 #[inline(never)]
-pub(crate) fn ga10x_bind(client: u32, handle: u32, resources: &[(u32, u64)]) -> Option<u32> {
+pub(crate) fn ga10x_bind(client: u32, handle: u32, resources: &[(u32, u64)]) -> Option<(u32, bool)> {
     let m = find(client, handle)?;
     if !is_gsp_channel_class(m.class) {
         return None;
@@ -6547,7 +6548,7 @@ pub(crate) fn ga10x_bind(client: u32, handle: u32, resources: &[(u32, u64)]) -> 
     let g = ga10x::get(m.gpu)?;
     if resources.is_empty() {
         // a channel without a GR context (copy engines): nothing to bind (NVIDIA's UVM sends no PROMOTE_CTX either)
-        return Some(0);
+        return Some((0, false));
     }
     let sub = subdevice_of(client, m.gpu)?;
     let (mut ids, mut vas) = ([0u32; 16], [0u64; 16]);
@@ -6556,14 +6557,10 @@ pub(crate) fn ga10x_bind(client: u32, handle: u32, resources: &[(u32, u64)]) -> 
         ids[i] = resources[i].0;
         vas[i] = resources[i].1;
     }
-    let st = status(objs::bind_channel(
-        g,
-        client,
-        sub,
-        handle,
-        &ids[..n],
-        &vas[..n],
-    ));
+    let (st, published) = match objs::bind_channel(g, client, sub, handle, &ids[..n], &vas[..n]) {
+        Ok(st) => (st, false),
+        Err((e, published)) => (status(Err(e)), published),
+    };
     trace(
         b"UVM bind channel (channel, buffers, main VA, status)\0",
         handle,
@@ -6571,7 +6568,7 @@ pub(crate) fn ga10x_bind(client: u32, handle: u32, resources: &[(u32, u64)]) -> 
         (vas[0] >> 12) as u32,
         st,
     );
-    Some(st)
+    Some((st, published))
 }
 
 /// P2P between GPUs one of which is a GA10x: the bus address of `owner`'s video memory at `vram_off` (`len` bytes)

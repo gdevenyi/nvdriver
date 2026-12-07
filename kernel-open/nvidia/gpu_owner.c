@@ -52,6 +52,7 @@ struct nv_rs_gpu_owner {
     u32 runtime_hshub_cfg[4];
     int runtime_hshub_rc;
     int runtime_error;
+    void *uvm_freeze_slot;
 };
 static DEFINE_SPINLOCK(registry_lock);
 static DEFINE_MUTEX(rm_api);
@@ -1084,6 +1085,8 @@ static void unlock_operation(void *opaque)
 static void destroy_owner(void *opaque)
 {
     struct nv_rs_gpu_owner *owner = opaque;
+    kfree(owner->uvm_freeze_slot);
+    owner->uvm_freeze_slot = NULL;
     kfree(owner->gpu);
     kfree(owner->open_device.name);
     /* Probe failures do not consume the caller's PCI lease. The DMA context
@@ -1171,6 +1174,23 @@ struct nv_rs_pci *nv_rs_gpu_owner_pci_get(struct nv_rs_gpu_owner *owner)
     if (!owner || !owner->pci)
         return NULL;
     return nv_rs_pci_get(owner->pci) ? owner->pci : NULL;
+}
+
+void nv_rs_gpu_owner_set_freeze_slot(struct nv_rs_gpu_owner *owner, void *slot)
+{
+    if (owner)
+        owner->uvm_freeze_slot = slot;
+}
+
+void *nv_rs_gpu_owner_take_freeze_slot(struct nv_rs_gpu_owner *owner)
+{
+    void *slot;
+
+    if (!owner)
+        return NULL;
+    slot = owner->uvm_freeze_slot;
+    owner->uvm_freeze_slot = NULL;
+    return slot;
 }
 
 static int open_gpu(struct inode *inode, struct file *file)

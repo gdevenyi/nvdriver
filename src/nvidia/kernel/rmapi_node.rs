@@ -2033,6 +2033,10 @@ pub(crate) unsafe fn reenable_channel_if_needed(client: u32, handle: u32) -> nv_
             .channels
             .channel_needs_reenable_on_bind(client, handle)
         {
+            let _ = node
+                .classes
+                .channels
+                .clear_eviction_unconfirmed(client, handle);
             return nv_rs_core::rmapi::status::OK;
         }
         let Some(info) = node.classes.channels.channel_info(client, handle) else {
@@ -2700,7 +2704,7 @@ pub(crate) unsafe fn deactivate_runtime(pci: *mut core::ffi::c_void) -> bool {
         }
         nv_rs_rm_api_lock();
         if quiesced {
-            crate::uvm_interface_ffi::reclaim_quarantined_allocs_for_gpu(gpu_id);
+            crate::uvm_interface_ffi::reclaim_quarantined_allocs_for_gpu(gpu_id, incarnation);
         }
         quiesced
     }
@@ -3093,6 +3097,28 @@ pub(crate) unsafe fn is_gpu_confirmed_quiesced(_gpu_id: u32, _incarnation: u64) 
     false
 }
 
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn is_gpu_incarnation_frozen(gpu_id: u32, incarnation: u64) -> bool {
+    if incarnation == 0 {
+        return false;
+    }
+    unsafe extern "C" {
+        fn nv_rs_rmapi_node_lock();
+        fn nv_rs_rmapi_node_unlock();
+    }
+    unsafe {
+        nv_rs_rmapi_node_lock();
+        let frozen = (&*ptr::addr_of!(LIVE_ENGINES)).is_incarnation_frozen(gpu_id, incarnation);
+        nv_rs_rmapi_node_unlock();
+        frozen
+    }
+}
+
+#[cfg(nv_rs_edu_guest)]
+pub(crate) unsafe fn is_gpu_incarnation_frozen(_gpu_id: u32, _incarnation: u64) -> bool {
+    false
+}
+
 /// Returns the current bound PCI incarnation token for `gpu_id` (`0` if unknown).
 /// Caller holds `nv_rs_rmapi_node_lock`.
 #[cfg(not(nv_rs_edu_guest))]
@@ -3373,7 +3399,7 @@ pub unsafe extern "C" fn nv_rs_rmapi_freeze_quarantined_dma(gpu_id: u32, incarna
             fn nv_rs_rmapi_node_unlock();
         }
         nv_rs_rm_api_lock();
-        let froze_uvm = crate::uvm_interface_ffi::freeze_quarantined_for_gpu(gpu_id);
+        let froze_uvm = crate::uvm_interface_ffi::freeze_quarantined_for_gpu(gpu_id, incarnation);
         nv_rs_rmapi_node_lock();
         let retired_eng =
             (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).retire_non_adoptable_engines(gpu_id, incarnation);

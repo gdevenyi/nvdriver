@@ -1205,6 +1205,7 @@ pub struct Channel {
     /// (e.g. UVM bind rollback after a failed TLB flush) so a successful registration retry
     /// re-enables it in hardware and `CMD_SCHEDULE` does not skip enabling.
     pub reenable_on_bind: bool,
+    pub eviction_unconfirmed: bool,
     /// Physical channel +0x3b0 (allocation flags bit 6): skips schedule-at-allocation
     /// and skips the `_nv028267rm` teardown ops on channel stop.
     pub flag_3b0: bool,
@@ -2056,6 +2057,30 @@ impl<A: RmAlloc> Table<A> {
             cleanup_rm_group(self, engine);
             return status::NOT_SUPPORTED;
         }
+        // Check deferred-preemption reservation BEFORE allocating any legacy shares,
+        // CHID, USERD, or channel instance so an ordinary join attempts recovery first and
+        // returns `NV_ERR_BUSY_RETRY` cleanly without allocating or writing an instance if
+        // preemption is still unconfirmed. `flag_3b0` channels bypass immediate join
+        // scheduling and are allowed to allocate without inheriting the retiring runlist.
+        if group.in_use && !flag_3b0 && !group.runlist_assigned {
+            if let Some(retiring_rl) = group.retiring_runlist {
+                if self.has_deferred_preempt_group(group.gpu, group.id) {
+                    self.reap_retired_channels(engine, group.gpu, retiring_rl);
+                }
+                if !self.has_deferred_preempt_group(group.gpu, group.id) {
+                    if let Some(g) = self.group_mut(request.client, group_handle) {
+                        g.retiring_runlist = None;
+                    }
+                } else if self
+                    .group(request.client, group_handle)
+                    .is_some_and(|g| !g.runlist_assigned && g.retiring_runlist.is_some())
+                {
+                    cleanup_rm_group(self, engine);
+                    return NvStatus(0x0c); // NV_ERR_BUSY_RETRY
+                }
+            }
+        }
+        let group = self.group(request.client, group_handle).unwrap_or(group);
         let (veid, space, share_handle) = if share_handle != 0 {
             // clientGetResourceRefByType, then the parent test.
             let Some(share) = self.share(request.client, share_handle) else {
@@ -2380,6 +2405,7 @@ impl<A: RmAlloc> Table<A> {
             on_runlist: false,
             enable_staged: false,
             reenable_on_bind: false,
+            eviction_unconfirmed: false,
             flag_3b0,
             rm_group,
             retire_pending: false,
@@ -2415,12 +2441,25 @@ impl<A: RmAlloc> Table<A> {
         let Some(channel) = self.channel(client, handle) else {
             return status::INVALID_STATE;
         };
-        if !channel.runlist_set
-            && self.group(client, channel.group).is_some_and(|g| {
-                g.retiring_runlist.is_some() && self.has_deferred_preempt_group(g.gpu, g.id)
-            })
-        {
-            return NvStatus(0x0c); // NV_ERR_BUSY_RETRY
+        if !channel.runlist_set {
+            if let Some((gpu, group_id, retiring_rl)) = self
+                .group(client, channel.group)
+                .and_then(|g| g.retiring_runlist.map(|rl| (g.gpu, g.id, rl)))
+            {
+                if self.has_deferred_preempt_group(gpu, group_id) {
+                    self.reap_retired_channels(engine, gpu, retiring_rl);
+                }
+                if !self.has_deferred_preempt_group(gpu, group_id) {
+                    if let Some(g) = self.group_mut(client, channel.group) {
+                        g.retiring_runlist = None;
+                    }
+                } else if self
+                    .group(client, channel.group)
+                    .is_some_and(|g| g.retiring_runlist.is_some())
+                {
+                    return NvStatus(0x0c); // NV_ERR_BUSY_RETRY
+                }
+            }
         }
         if Self::is_graphics(engine, &channel) != Some(false) {
             // The runlist add `_nv028159rm` refuses a channel for which `_nv040004rm` is
@@ -3429,6 +3468,17 @@ impl<A: RmAlloc> Table<A> {
         // `_nv028267rm` entry: both skips with an enable are refused.
         if enable && skip_submit && skip_enable {
             return status::INVALID_ARGUMENT;
+        }
+        // Refuse schedule-based enabling while any member has an unconfirmed context
+        // eviction (e.g. CCSR disabled before TSG preempt, WFI clear, or bus flush failed)
+        // until a subsequent context bind + TLB flush restores a usable context.
+        if enable
+            && !skip_enable
+            && self
+                .members(client, handle)
+                .any(|ch| ch.eviction_unconfirmed)
+        {
+            return status::INVALID_STATE;
         }
         let any_reenable_pending = self.members(client, handle).any(|ch| ch.reenable_on_bind);
         if self.member_count(client, handle) == 0
@@ -4978,13 +5028,15 @@ impl<A: RmAlloc> Table<A> {
     }
 
     /// Records that `stop_channel_context` confirmed the hardware CCSR disable for `(client,
-    /// channel)` even though the subsequent TSG preemption or WFI clear failed/timed out,
-    /// preserving `reenable_on_bind` for a later successful retry without clearing
-    /// `context_bound` or reporting the channel stopped.
+    /// channel)` even though the subsequent TSG preemption, WFI clear, or bus flush failed/timed
+    /// out. Tracks `eviction_unconfirmed = true` separately from original enable intent so
+    /// `CMD_SCHEDULE` cannot enable a channel whose context was not restored, while preserving
+    /// `reenable_on_bind` ONLY when the channel originally wanted to be enabled.
     pub fn mark_channel_ccsr_disabled_unconfirmed(&mut self, client: u32, channel: u32) -> bool {
         let Some(ch) = self.channel_mut(client, channel) else {
             return false;
         };
+        ch.eviction_unconfirmed = true;
         if ch.enabled || ch.reenable_on_bind {
             ch.enabled = false;
             ch.enable_staged = false;
@@ -4993,17 +5045,29 @@ impl<A: RmAlloc> Table<A> {
         true
     }
 
+    /// Clears `eviction_unconfirmed` after a successful context bind and TLB flush restored a
+    /// usable context for a channel that did not require hardware re-enable (e.g. never enabled
+    /// or still holding a disable refcount).
+    pub fn clear_eviction_unconfirmed(&mut self, client: u32, channel: u32) -> bool {
+        let Some(ch) = self.channel_mut(client, channel) else {
+            return false;
+        };
+        ch.eviction_unconfirmed = false;
+        true
+    }
+
     /// Reflects a hardware channel disable+eviction performed by `stop_channel_context`
     /// (e.g. UVM registration rollback on failed TLB flush) into RM scheduling state:
-    /// clears `context_bound`, marks any previously enabled channel disabled with
-    /// `reenable_on_bind = true` while preserving `enable_staged` on channels that were
-    /// already disabled by a remaining disable reference. Does not overload
+    /// clears `context_bound` and `eviction_unconfirmed`, marks any previously enabled channel
+    /// disabled with `reenable_on_bind = true` while preserving `enable_staged` on channels that
+    /// were already disabled by a remaining disable reference. Does not overload
     /// `group.schedule_pending` (which tracks unconfirmed runlist submissions independently).
     pub fn mark_channel_stopped_evicted(&mut self, client: u32, channel: u32) -> bool {
         let Some(ch) = self.channel_mut(client, channel) else {
             return false;
         };
         ch.context_bound = false;
+        ch.eviction_unconfirmed = false;
         if ch.enabled || ch.reenable_on_bind {
             ch.enabled = false;
             ch.enable_staged = false;
@@ -5020,14 +5084,16 @@ impl<A: RmAlloc> Table<A> {
     }
 
     /// Records that a channel disabled by `stop_channel_context` has been hardware re-enabled
-    /// after a successful UVM registration retry. Preserves `group.schedule_pending` so an
-    /// unconfirmed runlist submission is only cleared after a confirmed submission in `schedule`.
+    /// after a successful UVM registration retry. Clears `eviction_unconfirmed` and preserves
+    /// `group.schedule_pending` so an unconfirmed runlist submission is only cleared after a
+    /// confirmed submission in `schedule`.
     pub fn mark_channel_reenabled(&mut self, client: u32, channel: u32) -> bool {
         match self.channel_mut(client, channel) {
             Some(ch) => {
                 ch.enabled = true;
                 ch.enable_staged = true;
                 ch.reenable_on_bind = false;
+                ch.eviction_unconfirmed = false;
                 true
             }
             None => false,
@@ -5373,6 +5439,7 @@ mod unit_tests {
                 on_runlist: false,
                 enable_staged: false,
                 reenable_on_bind: false,
+                eviction_unconfirmed: false,
                 context_bound: false,
                 rm_group: 0,
                 retire_pending: false,
@@ -5652,6 +5719,7 @@ mod unit_tests {
             on_runlist: false,
             enable_staged: false,
             reenable_on_bind: false,
+            eviction_unconfirmed: false,
             context_bound: false,
             rm_group: 0,
             retire_pending: false,
@@ -5840,6 +5908,7 @@ mod unit_tests {
             on_runlist: false,
             enable_staged: false,
             reenable_on_bind: false,
+            eviction_unconfirmed: false,
             context_bound: false,
             rm_group: 0,
             retire_pending: false,
@@ -6075,6 +6144,7 @@ mod unit_tests {
                 on_runlist: true,
                 enable_staged: true,
                 reenable_on_bind: false,
+                eviction_unconfirmed: false,
                 context_bound: false,
                 rm_group: 0,
                 retire_pending: false,
@@ -6325,6 +6395,7 @@ mod unit_tests {
             on_runlist: true,
             enable_staged: true,
             reenable_on_bind: false,
+            eviction_unconfirmed: false,
             context_bound: false,
             rm_group: 0,
             retire_pending: false,
@@ -6405,6 +6476,7 @@ mod unit_tests {
             on_runlist: true,
             enable_staged: true,
             reenable_on_bind: false,
+            eviction_unconfirmed: false,
             context_bound: false,
             rm_group: 0,
             retire_pending: false,
@@ -6743,6 +6815,7 @@ mod unit_tests {
             on_runlist: true,
             enable_staged: true,
             reenable_on_bind: false,
+            eviction_unconfirmed: false,
             context_bound: false,
             rm_group: 0,
             retire_pending: false,
@@ -6788,6 +6861,7 @@ mod unit_tests {
             on_runlist: true,
             enable_staged: true,
             reenable_on_bind: false,
+            eviction_unconfirmed: false,
             context_bound: false,
             rm_group: 0,
             retire_pending: false,
@@ -7205,6 +7279,7 @@ mod unit_tests {
                     on_runlist: false,
                     enable_staged: false,
                     reenable_on_bind: false,
+                    eviction_unconfirmed: false,
                     flag_3b0: true,
                     rm_group: 0,
                     retire_pending: false,
@@ -7468,6 +7543,7 @@ mod unit_tests {
             on_runlist: true,
             enable_staged: true,
             reenable_on_bind: false,
+            eviction_unconfirmed: false,
             flag_3b0: false,
             rm_group: 0,
             retire_pending: false,
@@ -7533,6 +7609,7 @@ mod unit_tests {
             on_runlist: false,
             enable_staged: false,
             reenable_on_bind: false,
+            eviction_unconfirmed: false,
             flag_3b0: true,
             rm_group: 0,
             retire_pending: false,
@@ -7555,8 +7632,10 @@ mod unit_tests {
         assert_eq!(table5.channel(client, repl_h).unwrap().runlist, 0);
         assert!(table5.channel(client, repl_h).unwrap().runlist_set);
 
-        // Case 6 (Major #11): `mark_channel_ccsr_disabled_unconfirmed` records re-enable intent
-        // without clearing `context_bound`.
+        // Case 6: `mark_channel_ccsr_disabled_unconfirmed` tracks `eviction_unconfirmed`
+        // separately from `reenable_on_bind`, blocking `CMD_SCHEDULE` until a subsequent
+        // context bind + TLB flush clears `eviction_unconfirmed`, for both enabled and
+        // never-enabled channels.
         if let Some(c) = table5.channel_mut(client, repl_h) {
             c.enabled = true;
             c.enable_staged = true;
@@ -7567,6 +7646,48 @@ mod unit_tests {
         assert!(c_after.context_bound);
         assert!(!c_after.enabled);
         assert!(c_after.reenable_on_bind);
+        assert!(c_after.eviction_unconfirmed);
         assert!(table5.channel_needs_reenable_on_bind(client, repl_h));
+
+        // Schedule-based enable must be refused with INVALID_STATE while eviction is unconfirmed.
+        let mut sched_eng = ScheduleRetryEngine::new(None);
+        assert_eq!(
+            table5.schedule(&mut sched_eng, &DummyResolver, client, group_h, &[1, 0, 0]),
+            status::INVALID_STATE
+        );
+        assert_eq!(sched_eng.enables, 0);
+
+        // Once bind + TLB flush succeed and re-enable completes, eviction_unconfirmed clears.
+        assert!(table5.mark_channel_reenabled(client, repl_h));
+        assert!(!table5.channel(client, repl_h).unwrap().eviction_unconfirmed);
+
+        // Unenabled channel on an unscheduled group: mark_channel_ccsr_disabled_unconfirmed
+        // still blocks schedule without fabricating reenable_on_bind, and clears via
+        // clear_eviction_unconfirmed so subsequent schedule enables normally.
+        if let Some(g) = table5.group_mut(client, group_h) {
+            g.in_use = false;
+        }
+        if let Some(c) = table5.channel_mut(client, repl_h) {
+            c.enabled = false;
+            c.enable_staged = false;
+            c.reenable_on_bind = false;
+        }
+        assert!(table5.mark_channel_ccsr_disabled_unconfirmed(client, repl_h));
+        let c_unenabled = table5.channel(client, repl_h).unwrap();
+        assert!(!c_unenabled.reenable_on_bind);
+        assert!(c_unenabled.eviction_unconfirmed);
+        assert!(!table5.channel_needs_reenable_on_bind(client, repl_h));
+        assert_eq!(
+            table5.schedule(&mut sched_eng, &DummyResolver, client, group_h, &[1, 0, 0]),
+            status::INVALID_STATE
+        );
+        assert_eq!(sched_eng.enables, 0);
+        assert!(table5.clear_eviction_unconfirmed(client, repl_h));
+        assert!(!table5.channel(client, repl_h).unwrap().eviction_unconfirmed);
+        assert_eq!(
+            table5.schedule(&mut sched_eng, &DummyResolver, client, group_h, &[1, 0, 0]),
+            status::OK
+        );
+        assert_eq!(sched_eng.enables, 1);
     }
 }

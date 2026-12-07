@@ -2356,6 +2356,7 @@ pub enum Backing {
         pte_kind: u8,
         page_size: u64,
         sparse: bool,
+        permanently_frozen: bool,
     },
     /// A sparse virtual range whose hardware retirement could not be confirmed while `dma_maps`
     /// could not allocate a retry record; quarantined by GPU + hardware-root identity
@@ -2364,6 +2365,7 @@ pub enum Backing {
         space_pdb: u64,
         space_id: u64,
         range: Extent,
+        permanently_frozen: bool,
     },
     /// Pinned user pages.
     UserPages {
@@ -3547,6 +3549,7 @@ impl<A: RmAlloc> Table<A> {
                     space_pdb,
                     space_id,
                     range: ext,
+                    ..
                 } if hw_space.is_some_and(|(gpu, t_pdb, t_sid)| {
                     hw_space_matches(object.gpu, space_pdb, space_id, gpu, t_pdb, t_sid)
                 }) =>
@@ -3748,6 +3751,7 @@ impl<A: RmAlloc> Table<A> {
                     space_pdb,
                     space_id,
                     range: ext,
+                    ..
                 } if hw_space.is_some_and(|(h_gpu, t_pdb, t_sid)| {
                     hw_space_matches(object.gpu, space_pdb, space_id, h_gpu, t_pdb, t_sid)
                 }) =>
@@ -4041,10 +4045,12 @@ impl<A: RmAlloc> Table<A> {
         self.pin_dma_quarantine_into(quarantine_gpu, obj, false, Some(range), &mut pin_res);
         self.release_dma_pin_reservation(pin_res);
     }
-    /// Releases non-frozen UVM range-owned quarantine pins on `quarantine_gpu` whose owned range
-    /// inside `gpu_va_space` is completely covered by a confirmed unmap of `[base, base + length)`,
-    /// freeing the backing only when no remaining live handle, export pin, or other range's pin
-    /// still references it.
+    /// Subtracts a confirmed unmap `[base, base + length)` from all non-frozen UVM range-owned
+    /// quarantine pins on `(quarantine_gpu, gpu_va_space)`:
+    /// - Full cover releases the pin immediately (and frees backing if unreferenced).
+    /// - Prefix or suffix overlap trims the remaining unconfirmed sub-range in-place (zero alloc).
+    /// - Interior overlap splits into left and right unconfirmed sub-ranges (failing closed by
+    ///   keeping the full pin intact if slab allocation fails).
     pub fn release_uvm_quarantine_pins_for_range(
         &mut self,
         quarantine_gpu: u32,
@@ -4057,21 +4063,27 @@ impl<A: RmAlloc> Table<A> {
             return;
         }
         let end = base.saturating_add(length);
-        for i in 0..self.dma_quarantine_pins.len() {
-            let matches = matches!(
-                self.dma_quarantine_pins[i],
-                Some(QuarantinePinSlot::Pinned {
-                    quarantine_gpu: qgpu,
-                    permanently_frozen,
-                    uvm_range: Some(r),
-                    ..
-                }) if qgpu == quarantine_gpu
-                    && !permanently_frozen
-                    && r.gpu_va_space == gpu_va_space
-                    && base <= r.base
-                    && r.base.saturating_add(r.length) <= end
-            );
-            if matches {
+        let len = self.dma_quarantine_pins.len();
+        for i in 0..len {
+            let Some(QuarantinePinSlot::Pinned {
+                quarantine_gpu: qgpu,
+                obj,
+                permanently_frozen,
+                uvm_range: Some(r),
+            }) = self.dma_quarantine_pins[i]
+            else {
+                continue;
+            };
+            if qgpu != quarantine_gpu || permanently_frozen || r.gpu_va_space != gpu_va_space {
+                continue;
+            }
+            let r_base = r.base;
+            let r_end = r_base.saturating_add(r.length);
+            if r.length == 0 || end <= r_base || base >= r_end {
+                continue;
+            }
+            if base <= r_base && r_end <= end {
+                // Confirmed unmap covers the entire remaining pinned range: release immediately.
                 if let Some(QuarantinePinSlot::Pinned { obj, .. }) =
                     self.dma_quarantine_pins.clear_slot(i)
                 {
@@ -4083,6 +4095,55 @@ impl<A: RmAlloc> Table<A> {
                             self.release_video_scatter(obj.backing);
                         }
                     }
+                }
+            } else if base <= r_base && end < r_end {
+                // Prefix trim: only `[end, r_end)` still awaits confirmed unmap.
+                self.dma_quarantine_pins[i] = Some(QuarantinePinSlot::Pinned {
+                    quarantine_gpu: qgpu,
+                    obj,
+                    permanently_frozen: false,
+                    uvm_range: Some(UvmPinRange {
+                        gpu_va_space,
+                        base: end,
+                        length: r_end - end,
+                    }),
+                });
+            } else if base > r_base && r_end <= end {
+                // Suffix trim: only `[r_base, base)` still awaits confirmed unmap.
+                self.dma_quarantine_pins[i] = Some(QuarantinePinSlot::Pinned {
+                    quarantine_gpu: qgpu,
+                    obj,
+                    permanently_frozen: false,
+                    uvm_range: Some(UvmPinRange {
+                        gpu_va_space,
+                        base: r_base,
+                        length: base - r_base,
+                    }),
+                });
+            } else if base > r_base && end < r_end {
+                // Interior split: allocate a sibling pin for `[end, r_end)` before trimming
+                // slot `i` to `[r_base, base)`. Fail closed on OOM by leaving `[r_base, r_end)`.
+                if let Some(new_slot) = self.dma_quarantine_pins.alloc_slot() {
+                    self.dma_quarantine_pins[new_slot] = Some(QuarantinePinSlot::Pinned {
+                        quarantine_gpu: qgpu,
+                        obj,
+                        permanently_frozen: false,
+                        uvm_range: Some(UvmPinRange {
+                            gpu_va_space,
+                            base: end,
+                            length: r_end - end,
+                        }),
+                    });
+                    self.dma_quarantine_pins[i] = Some(QuarantinePinSlot::Pinned {
+                        quarantine_gpu: qgpu,
+                        obj,
+                        permanently_frozen: false,
+                        uvm_range: Some(UvmPinRange {
+                            gpu_va_space,
+                            base: r_base,
+                            length: base - r_base,
+                        }),
+                    });
                 }
             }
         }
@@ -4137,8 +4198,9 @@ impl<A: RmAlloc> Table<A> {
         }
         self.release_dma_pin_reservation(pin_res);
     }
-    /// Returns `true` when any unfrozen quarantined DMA VA reservation or quarantine backing pin
-    /// remains held for `gpu` (permanently frozen entries are already pinned independently).
+    /// Returns `true` when any unfrozen quarantined DMA VA reservation, quarantine backing pin,
+    /// or `QuarantinedVirtual` sparse reservation remains held for `gpu` (permanently frozen
+    /// entries are already pinned independently).
     pub fn has_quarantined_dma_for_gpu(&self, gpu: u32) -> bool {
         self.dma_mappings
             .iter()
@@ -4154,13 +4216,52 @@ impl<A: RmAlloc> Table<A> {
                     } if *quarantine_gpu == gpu && !*permanently_frozen
                 )
             })
+            || self.objects.iter().flatten().any(|o| {
+                o.gpu == gpu
+                    && matches!(
+                        o.backing,
+                        Backing::QuarantinedVirtual {
+                            permanently_frozen: false,
+                            ..
+                        }
+                    )
+            })
     }
-    /// Permanently freezes all currently quarantined DMA VA reservations and backing pins for
-    /// `gpu` so later quiescence notifications (e.g. from a replacement incarnation at the same
-    /// slot) cannot release them while still allowing the replacement's own new entries to clean
-    /// up normally. Returns `true` iff any entry for `gpu` is frozen (newly or previously).
-    pub fn freeze_quarantined_dma_for_gpu(&mut self, gpu: u32) -> bool {
+    /// Permanently freezes all live `FLAG_SPARSE` `Backing::Virtual` objects and
+    /// `Backing::QuarantinedVirtual` orphans on `gpu` so later teardown skips
+    /// `unmap_range_for_space` against replacement hardware and preserves their VA ranges.
+    pub fn freeze_sparse_virtual_for_gpu(&mut self, gpu: u32) -> bool {
         let mut any_frozen = false;
+        for slot in self.objects.iter_mut() {
+            if let Some(obj) = slot.as_mut() {
+                if obj.gpu != gpu {
+                    continue;
+                }
+                match &mut obj.backing {
+                    Backing::Virtual {
+                        sparse: true,
+                        permanently_frozen,
+                        ..
+                    }
+                    | Backing::QuarantinedVirtual {
+                        permanently_frozen, ..
+                    } => {
+                        *permanently_frozen = true;
+                        any_frozen = true;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        any_frozen
+    }
+    /// Permanently freezes all currently quarantined DMA VA reservations, backing pins, and
+    /// sparse virtual reservations for `gpu` so later quiescence notifications (e.g. from a
+    /// replacement incarnation at the same slot) cannot release them while still allowing the
+    /// replacement's own new entries to clean up normally. Returns `true` iff any entry for
+    /// `gpu` is frozen (newly or previously).
+    pub fn freeze_quarantined_dma_for_gpu(&mut self, gpu: u32) -> bool {
+        let mut any_frozen = self.freeze_sparse_virtual_for_gpu(gpu);
         for slot in self.dma_mappings.iter_mut() {
             if let Some(m) = slot.as_mut() {
                 if m.gpu == gpu {
@@ -4184,9 +4285,10 @@ impl<A: RmAlloc> Table<A> {
         }
         any_frozen
     }
-    /// Releases all non-frozen quarantined DMA VA reservations and backing pins for `gpu` once
-    /// the GPU has been deactivated/quiesced, freeing any OS pages, user locks, or scatter chains
-    /// that no remaining live memory object, frozen pin, or export pin references.
+    /// Releases all non-frozen quarantined DMA VA reservations, backing pins, and orphan
+    /// `QuarantinedVirtual` reservations for `gpu` once the GPU has been deactivated/quiesced,
+    /// freeing any OS pages, user locks, or scatter chains that no remaining live memory object,
+    /// frozen pin, or export pin references.
     pub fn release_dma_quarantine_for_gpu(&mut self, gpu: u32, os: &mut dyn OsMemory) {
         for i in 0..self.dma_mappings.len() {
             if self.dma_mappings[i]
@@ -4197,6 +4299,22 @@ impl<A: RmAlloc> Table<A> {
                         self.release_if_unreferenced(b, os);
                     }
                 }
+            }
+        }
+        for i in 0..self.objects.len() {
+            if self.objects[i].is_some_and(|o| {
+                o.client == 0
+                    && o.handle == 0
+                    && o.gpu == gpu
+                    && matches!(
+                        o.backing,
+                        Backing::QuarantinedVirtual {
+                            permanently_frozen: false,
+                            ..
+                        }
+                    )
+            }) {
+                self.objects.clear_slot(i);
             }
         }
         for i in 0..self.dma_quarantine_pins.len() {
@@ -4222,6 +4340,26 @@ impl<A: RmAlloc> Table<A> {
                 }
             }
         }
+    }
+    /// Returns `true` when `(client, space, dma, memory, va)` matches a live `permanently_frozen`
+    /// entry in `dma_mappings` (used by the native `Node::unmap_memory_dma` fallback path).
+    pub fn has_frozen_dma_va(
+        &self,
+        client: u32,
+        space: u32,
+        dma: u32,
+        memory: u32,
+        va: u64,
+    ) -> bool {
+        self.dma_mappings.iter().flatten().any(|m| {
+            !m.quarantined
+                && m.permanently_frozen
+                && m.client == client
+                && m.space == space
+                && m.dma == dma
+                && m.memory == memory
+                && m.base == va
+        })
     }
     /// Returns `true` when any live DMA mapping on `(gpu, root)` other than a same-client,
     /// same-space, same-root, same-base record overlaps `[base, base + mapped_size)`.
@@ -6562,6 +6700,7 @@ mod tests {
                     pte_kind: 0,
                     page_size: PAGE_4K,
                     sparse: false,
+                    permanently_frozen: false,
                 },
                 false,
             ),
@@ -6890,6 +7029,7 @@ mod tests {
                 pte_kind: 0,
                 page_size: PAGE_4K,
                 sparse: false,
+                permanently_frozen: false,
             },
         };
         let check = |table: &mut Table, client: u32, space: u32| {

@@ -3047,6 +3047,13 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             0
         };
         let Some(rec) = self.classes.find_dma_map(client, dma, memory, va) else {
+            if self
+                .classes
+                .memory
+                .has_frozen_dma_va(client, va_space_handle, dma, memory, va)
+            {
+                return status::IN_USE;
+            }
             return match self.classes.memory.take_dma_va(
                 client,
                 va_space_handle,
@@ -3061,6 +3068,12 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 Err(st) => st,
             };
         };
+        if rec.permanently_frozen {
+            // Frozen mapping belonging to an unconfirmed prior PCI incarnation: leave the
+            // record and backing unchanged and never issue hardware unmap against a
+            // replacement engine.
+            return status::IN_USE;
+        }
         let unmap_size = if size != 0 {
             let Some(span) = size.checked_add(intra) else {
                 return status::INVALID_ARGUMENT;

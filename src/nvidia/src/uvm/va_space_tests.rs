@@ -5557,6 +5557,11 @@ fn map_external_rolls_back_earlier_gpu_when_second_gpu_overlap_unmap_fails() {
         vec![(0x1000_0000, 0x1001_0000)],
         "GPU B's unconfirmed existing mapping must remain tracked"
     );
+    assert_eq!(
+        checked_maps(&file),
+        vec![(1, 0x1000_0000, 0x1000_ffff, 0)],
+        "software external_maps ledger must retain GPU B's original [0x1000_0000, 0x1001_0000) span for later unmap"
+    );
 }
 
 #[test]
@@ -5980,4 +5985,102 @@ fn uvm_unregister_channel_615_reads_handles_at_zero() {
             "{command:#x}"
         );
     }
+}
+
+#[test]
+fn uncertain_cleanup_remove_gpu_va_space_still_unmaps_unrelated_external_mappings() {
+    let (mut file, mut mock) = ready();
+    let res1 = ChannelResource {
+        id: 1,
+        descriptor: 0x90_0000,
+        alignment: 0x1000,
+        size: 0x1000,
+        page_size: 0x1000,
+    };
+    let res2 = ChannelResource {
+        id: 2,
+        descriptor: 0x91_0000,
+        alignment: 0x1000,
+        size: 0x1000,
+        page_size: 0x1000,
+    };
+    mock.channels.push((0xc1, Some(9), vec![res1, res2]));
+
+    // Trigger `uncertain_cleanup_gpus` (without any unstopped channel) via an unconfirmed
+    // channel-resource map rollback.
+    mock.fail_map_resource_unconfirmed = Some((2, NvStatus(0x65)));
+    assert_eq!(
+        register_channel(&mut file, &mut mock, &UUID_A, 0xc1, 0x1000_0000, 0x10_0000),
+        0x65
+    );
+    mock.fail_map_resource_unconfirmed = None;
+
+    // Install an unrelated external mapping on GPU A (token 0x101).
+    assert_eq!(
+        range(
+            &mut file,
+            &mut mock,
+            ioctl::UVM_CREATE_EXTERNAL_RANGE,
+            0x2000_0000,
+            0x1_0000
+        ),
+        0
+    );
+    let attr_a = attributes(&UUID_A, [1, 0, 0, 0, 0]);
+    assert_eq!(
+        map(
+            &mut file,
+            &mut mock,
+            0x2000_0000,
+            0x1_0000,
+            core::slice::from_ref(&attr_a),
+            1
+        ),
+        0
+    );
+    assert_eq!(mock.mapped(0x101), vec![(0x2000_0000, 0x2001_0000)]);
+
+    // Case 1: if external unmap fails during remove_gpu_va_space, the ledger MUST keep the
+    // unconfirmed external mapping (never discarding ownership!).
+    mock.fail_unmap_external_on_token = Some(0x101);
+    let route = ioctl::route_of(ioctl::UVM_UNREGISTER_GPU_VASPACE).unwrap();
+    let mut block = vec![0u8; route.size];
+    block[0..16].copy_from_slice(&UUID_A);
+    let err = file
+        .ioctl(&ENV, &mut mock, route.command, &mut block, MmTarget::NotUvm)
+        .unwrap_err();
+    assert_eq!(err.0, "quarantine-pin-nomem");
+    assert_eq!(
+        checked_maps(&file),
+        vec![(0, 0x2000_0000, 0x2000_ffff, 0)],
+        "failing external unmap during uncertain_cleanup teardown must preserve software ledger entry"
+    );
+
+    // Case 2: once external unmap succeeds, remove_gpu_va_space MUST unmap the unrelated
+    // external mapping cleanly while still calling `keep_gpu_va_space` for the retained tree!
+    mock.fail_unmap_external_on_token = None;
+    mock.taken();
+    assert_eq!(
+        call(
+            &mut file,
+            &mut mock,
+            ioctl::UVM_UNREGISTER_GPU_VASPACE,
+            &[(0, &UUID_A)]
+        )
+        .0,
+        0
+    );
+    let log = mock.taken();
+    assert!(
+        mock.mapped(0x101).is_empty(),
+        "unrelated external mapping must be unmapped when no unstopped channel exists: {log:?}"
+    );
+    assert!(
+        checked_maps(&file).is_empty(),
+        "confirmed-unmapped external ledger entry must be removed"
+    );
+    assert!(
+        log.iter().any(|e| e == "keep_gpu_va_space 101"),
+        "VA space tree must still be kept whole for the earlier uncertain channel cleanup: {log:?}"
+    );
 }

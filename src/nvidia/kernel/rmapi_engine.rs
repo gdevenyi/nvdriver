@@ -1018,8 +1018,10 @@ impl LiveEngine {
         {
             return (status::RESOURCE_LOST, true);
         }
-        self.flush_bus();
-        (status::OK, true)
+        match self.flush_bus_checked() {
+            Ok(()) => (status::OK, true),
+            Err(err) => (err, true),
+        }
     }
 
     /// Unbinds `channel` in CCSR using the architecture-appropriate write and confirms
@@ -7424,9 +7426,6 @@ impl Engine for LiveEngine {
 /// Maximum number of concurrently active live GPUs supported by `LiveEnginePool`.
 pub const MAX_LIVE_GPUS: usize = 8;
 
-/// Maximum number of concurrently tracked PCI GPU incarnations in `LiveEnginePool`.
-const MAX_GPU_INCARNATIONS: usize = 32;
-
 /// Multi-GPU dispatcher routing `rmapi::channel::Engine` calls by `gpu_id` to per-GPU
 /// `LiveEngine` instances.
 pub struct LiveEnginePool {
@@ -7438,15 +7437,17 @@ pub struct LiveEnginePool {
     /// Populated ONLY when `bind_gpu_incarnation(..., allow_adopt = true, old_inc)` receives
     /// an explicit PCI-identity-verified adoption decision.
     adopted_incarnations: KernelVec<(u32, u64, u64)>,
-    /// Current bound PCI incarnation `(gpu_id, incarnation)` per slot (`incarnation == 0` = empty).
-    /// Binds disconnect/quiesce proofs to the specific device incarnation so a stale unbound
-    /// `pci_dev` at the same BDF can never discard a replacement device's teardown state.
-    gpu_incarnations: [(u32, u64); MAX_GPU_INCARNATIONS],
-    /// Maximum permanently-frozen incarnation per `gpu_id` (`max_frozen_inc == 0` = empty).
-    /// Any incarnation `<= max_frozen_inc` (or `<= frozen_incarnation_floor` on table overflow)
-    /// is permanently ineligible for quiescence confirmation or deferred UVM TLB release.
-    frozen_gpu_incarnations: [(u32, u64); MAX_GPU_INCARNATIONS],
-    frozen_incarnation_floor: u64,
+    /// Growable current bound PCI incarnation `(gpu_id, incarnation)` per slot
+    /// (`incarnation == 0` = currently unbound). Binds disconnect/quiesce proofs to the
+    /// specific device incarnation so a stale unbound `pci_dev` at the same BDF can never
+    /// discard a replacement device's teardown state.
+    gpu_incarnations: KernelVec<(u32, u64)>,
+    /// Growable per-GPU maximum permanently-frozen incarnation `(gpu_id, max_frozen_inc)`
+    /// (`max_frozen_inc == 0` = pre-reserved slot with no frozen incarnation yet).
+    /// Pre-reserved in `bind_gpu_incarnation()` before any engine or DMA can go live so
+    /// recording a freeze is always strictly scoped to `gpu_id` and never falls back to a
+    /// GPU-wide floor that could impact unrelated GPUs.
+    frozen_gpu_incarnations: KernelVec<(u32, u64)>,
 }
 
 impl LiveEnginePool {
@@ -7455,9 +7456,8 @@ impl LiveEnginePool {
             engines: [const { LiveEngine::new() }; MAX_LIVE_GPUS],
             quiesced_gpus: KernelVec::new(),
             adopted_incarnations: KernelVec::new(),
-            gpu_incarnations: [(0, 0); MAX_GPU_INCARNATIONS],
-            frozen_gpu_incarnations: [(0, 0); MAX_GPU_INCARNATIONS],
-            frozen_incarnation_floor: 0,
+            gpu_incarnations: KernelVec::new(),
+            frozen_gpu_incarnations: KernelVec::new(),
         }
     }
 
@@ -7475,7 +7475,7 @@ impl LiveEnginePool {
     fn clear_incarnation_if(&mut self, gpu_id: u32, incarnation: u64) {
         for slot in self.gpu_incarnations.iter_mut() {
             if slot.1 == incarnation && slot.0 == gpu_id {
-                *slot = (0, 0);
+                slot.1 = 0;
             }
         }
     }
@@ -7487,32 +7487,20 @@ impl LiveEnginePool {
         if let Some(slot) = self
             .frozen_gpu_incarnations
             .iter_mut()
-            .find(|slot| slot.1 != 0 && slot.0 == gpu_id)
+            .find(|slot| slot.0 == gpu_id)
         {
             if incarnation > slot.1 {
                 slot.1 = incarnation;
             }
             return;
         }
-        if let Some(slot) = self
-            .frozen_gpu_incarnations
-            .iter_mut()
-            .find(|slot| slot.1 == 0)
-        {
-            *slot = (gpu_id, incarnation);
-            return;
-        }
-        if incarnation > self.frozen_incarnation_floor {
-            self.frozen_incarnation_floor = incarnation;
-        }
+        // Fallback push for any synthetic/unbound gpu_id that bypassed bind_gpu_incarnation().
+        let _ = self.frozen_gpu_incarnations.push((gpu_id, incarnation));
     }
 
     pub fn is_incarnation_frozen(&self, gpu_id: u32, incarnation: u64) -> bool {
         if incarnation == 0 {
             return false;
-        }
-        if incarnation <= self.frozen_incarnation_floor {
-            return true;
         }
         self.frozen_gpu_incarnations
             .iter()
@@ -7520,6 +7508,9 @@ impl LiveEnginePool {
     }
 
     /// Binds a newly probed PCI incarnation `(gpu_id, incarnation)` into RMAPI.
+    /// Pre-reserves per-GPU tracking slots in `gpu_incarnations` and
+    /// `frozen_gpu_incarnations` before mutating state so later freeze recording is strictly
+    /// scoped to `gpu_id` and cannot overflow.
     /// When `allow_adopt` is true (explicitly verified same-PCI-device rebind), migrates ONLY
     /// adoptable retained inactive engine slots matching `adopted_old_inc` to `incarnation` and
     /// records the verified adoption edge. When `allow_adopt` is false, never transfers retired
@@ -7548,16 +7539,28 @@ impl LiveEnginePool {
         {
             return -12;
         }
+        let has_gpu_slot = self.gpu_incarnations.iter().any(|&(id, _)| id == gpu_id);
+        if !has_gpu_slot && !self.gpu_incarnations.reserve_one() {
+            return -12;
+        }
+        let has_freeze_slot = self
+            .frozen_gpu_incarnations
+            .iter()
+            .any(|&(id, _)| id == gpu_id);
+        if !has_freeze_slot && !self.frozen_gpu_incarnations.reserve_one() {
+            return -12;
+        }
         if let Some(slot) = self
             .gpu_incarnations
             .iter_mut()
-            .find(|slot| slot.1 != 0 && slot.0 == gpu_id)
+            .find(|slot| slot.0 == gpu_id)
         {
             slot.1 = incarnation;
-        } else if let Some(slot) = self.gpu_incarnations.iter_mut().find(|slot| slot.1 == 0) {
-            *slot = (gpu_id, incarnation);
         } else {
-            return -12;
+            let _ = self.gpu_incarnations.push((gpu_id, incarnation));
+        }
+        if !has_freeze_slot {
+            let _ = self.frozen_gpu_incarnations.push((gpu_id, 0));
         }
         if allow_adopt {
             for eng in self.engines.iter_mut() {
@@ -8986,6 +8989,8 @@ impl LiveEnginePool {
         }
         self.quiesced_gpus.clear_and_free();
         self.adopted_incarnations.clear_and_free();
+        self.gpu_incarnations.clear_and_free();
+        self.frozen_gpu_incarnations.clear_and_free();
     }
 
     /// Targeted per-GPU MMU TLB invalidate for `gpu_id` (exact match, including `gpu_id == 0`).
