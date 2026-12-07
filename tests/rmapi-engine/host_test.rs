@@ -124,6 +124,10 @@ mod mock_hw_tests {
         fn nv_rs_test_mock_clear_write_log();
         fn nv_rs_test_mock_write_log_len() -> u32;
         fn nv_rs_test_mock_write_log_get(idx: u32) -> u64;
+        fn nv_rs_test_mock_clear_read_log();
+        fn nv_rs_test_mock_read_log_len() -> u32;
+        fn nv_rs_test_mock_read_log_overflowed() -> bool;
+        fn nv_rs_test_mock_read_log_get(idx: u32) -> u64;
         fn nv_rs_test_mock_vram_read32(phys: u64) -> u32;
         fn nv_rs_test_mock_vram_read64(phys: u64) -> u64;
         fn nv_rs_test_mock_vram_write32(phys: u64, val: u32);
@@ -835,9 +839,40 @@ mod mock_hw_tests {
         }
 
         // Preflight MUST reject the undersized Quarter table before any OOB read or write.
+        let pde_phys = root_src + u64::from(walk.pde_index) * 8;
+        let oob_small_pte_phys = 0x18_0000u64 + 4096 * 8;
+        unsafe {
+            nv_rs_test_mock_clear_read_log();
+            nv_rs_test_mock_clear_write_log();
+        }
         assert_eq!(
             eng.uvm_set_page_directory(root_src, true, root_src, false, root_dst, true, &[inst]),
             SetPageDirOutcome::FailedRolledBack
         );
+        unsafe {
+            assert!(!nv_rs_test_mock_read_log_overflowed());
+            assert_eq!(
+                nv_rs_test_mock_write_log_len(),
+                0,
+                "preflight must reject undersized Quarter small PT before writing VRAM"
+            );
+            let n_reads = nv_rs_test_mock_read_log_len();
+            assert!(n_reads > 0, "expected preflight to inspect root_src PDE");
+            let mut saw_pde_read = false;
+            for i in 0..n_reads {
+                let addr = nv_rs_test_mock_read_log_get(i);
+                if addr == pde_phys || addr == pde_phys + 4 {
+                    saw_pde_read = true;
+                }
+                assert!(
+                    !(addr >= oob_small_pte_phys && addr < oob_small_pte_phys + 8),
+                    "preflight read OOB Quarter small-PT entry 4096 at {addr:#x}"
+                );
+            }
+            assert!(
+                saw_pde_read,
+                "expected read log to contain root_src PDE at {pde_phys:#x}"
+            );
+        }
     }
 }

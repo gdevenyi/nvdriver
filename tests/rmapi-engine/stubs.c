@@ -7,6 +7,7 @@
 
 #define MOCK_VRAM_BYTES (4u * 1024u * 1024u)
 #define MOCK_WRITE_LOG_CAP 128u
+#define MOCK_READ_LOG_CAP 256u
 
 static uint8_t mock_vram[MOCK_VRAM_BYTES];
 static uint32_t mock_pramin_win;
@@ -23,6 +24,9 @@ static uint32_t mock_fail_vram_write2_skip;
 static uint32_t mock_fail_vram_write2_remaining;
 static uint64_t mock_vram_write_log[MOCK_WRITE_LOG_CAP];
 static uint32_t mock_vram_write_log_len;
+static uint64_t mock_vram_read_log[MOCK_READ_LOG_CAP];
+static uint32_t mock_vram_read_log_len;
+static uint32_t mock_vram_read_log_overflow;
 
 void nv_rs_test_mock_reset(void) {
     memset(mock_vram, 0, sizeof(mock_vram));
@@ -39,6 +43,8 @@ void nv_rs_test_mock_reset(void) {
     mock_fail_vram_write2_skip = 0;
     mock_fail_vram_write2_remaining = 0;
     mock_vram_write_log_len = 0;
+    mock_vram_read_log_len = 0;
+    mock_vram_read_log_overflow = 0;
 }
 
 void nv_rs_test_mock_set_fail_bus_flush(int fail) {
@@ -77,6 +83,23 @@ uint32_t nv_rs_test_mock_write_log_len(void) {
 
 uint64_t nv_rs_test_mock_write_log_get(uint32_t idx) {
     return idx < mock_vram_write_log_len ? mock_vram_write_log[idx] : UINT64_MAX;
+}
+
+void nv_rs_test_mock_clear_read_log(void) {
+    mock_vram_read_log_len = 0;
+    mock_vram_read_log_overflow = 0;
+}
+
+uint32_t nv_rs_test_mock_read_log_len(void) {
+    return mock_vram_read_log_len;
+}
+
+bool nv_rs_test_mock_read_log_overflowed(void) {
+    return mock_vram_read_log_overflow != 0;
+}
+
+uint64_t nv_rs_test_mock_read_log_get(uint32_t idx) {
+    return idx < mock_vram_read_log_len ? mock_vram_read_log[idx] : UINT64_MAX;
 }
 
 uint32_t nv_rs_test_mock_vram_read32(uint64_t phys) {
@@ -119,6 +142,11 @@ static int mock_bar0_read32(uint64_t offset, uint32_t *value) {
     }
     if (offset >= 0x700000u && offset < 0x800000u) {
         uint64_t phys = ((uint64_t)mock_pramin_win << 16) + (offset - 0x700000u);
+        if (mock_vram_read_log_len < MOCK_READ_LOG_CAP) {
+            mock_vram_read_log[mock_vram_read_log_len++] = phys;
+        } else {
+            mock_vram_read_log_overflow = 1;
+        }
         if (phys == mock_fail_vram_read_addr) {
             if (mock_fail_vram_read_skip > 0) {
                 mock_fail_vram_read_skip--;
