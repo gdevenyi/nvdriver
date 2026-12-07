@@ -418,6 +418,7 @@ struct Ga10xGsp {
     fwsec_sb: Hs,
     frts: Hs,
     vbios: *mut u8,
+    gmc: bool,
 }
 
 impl Ga10xGsp {
@@ -426,11 +427,15 @@ impl Ga10xGsp {
             pci: 7usize as *mut c_void, release, fw_family: family, dma: LinuxDma,
             booter_load: old_hs(release, 0), booter_unload: old_hs(release, 1),
             fwsec_sb: unsafe { core::mem::zeroed() }, frts: unsafe { core::mem::zeroed() },
-            vbios: ptr::null_mut(),
+            vbios: ptr::null_mut(), gmc: false,
         }
     }
 
     fn error(&self, _what: &[u8], _a: u64, _b: u64, _c: u64, _d: u64) {}
+    // The GMCAPI (615.71.09) loader is outside this fixture; `gmc` stays false here.
+    fn gsprm_load_gmc(&mut self) -> Result<(), i32> {
+        panic!("GMC GSP-RM load is outside this firmware-request fixture")
+    }
 
     fn note(&self, _what: &[u8], _a: u64, _b: u64, _c: u64, _d: u64) {}
     fn rd(&self, _register: u32) -> u32 { 0 }
