@@ -2465,34 +2465,36 @@ pub(crate) unsafe fn activate_runtime(
             crate::adapter_start::effective_vram_limit_mb(pci),
         );
         let (_, _, video_last) = crate::rmapi_engine::gv100_vram_window(clamped_vram);
-        if let Some(facts) = node.gpus.facts_mut(gpu_id) {
-            facts.vram_total_bytes = clamped_vram;
-            facts.video = Some(nv_rs_core::rmapi::memory::VideoRegion {
-                base: 0,
-                last: video_last,
-            });
-        }
-        (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).activate(
-            gpu_id,
-            pci,
-            main_ctx_size,
-            bar1_base,
-            clamped_vram,
-            golden,
-            &node.classes.channels,
-        );
-        if nvlink_ready {
-            let engines = &mut *ptr::addr_of_mut!(LIVE_ENGINES);
-            engines.set_nvlink_ready_and_train(gpu_id, &node.classes.channels);
-            engines.for_each_nvlink_state(|gid, mask, links| {
-                if let Some(f) = node.gpus.facts_mut(gid) {
-                    f.active_nvlink_mask = mask;
-                    for (i, link) in links.iter().enumerate() {
-                        f.nvlink_links[i] = *link;
+        with_rmapi_node_lock(|| {
+            if let Some(facts) = node.gpus.facts_mut(gpu_id) {
+                facts.vram_total_bytes = clamped_vram;
+                facts.video = Some(nv_rs_core::rmapi::memory::VideoRegion {
+                    base: 0,
+                    last: video_last,
+                });
+            }
+            (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).activate(
+                gpu_id,
+                pci,
+                main_ctx_size,
+                bar1_base,
+                clamped_vram,
+                golden,
+                &node.classes.channels,
+            );
+            if nvlink_ready {
+                let engines = &mut *ptr::addr_of_mut!(LIVE_ENGINES);
+                engines.set_nvlink_ready_and_train(gpu_id, &node.classes.channels);
+                engines.for_each_nvlink_state(|gid, mask, links| {
+                    if let Some(f) = node.gpus.facts_mut(gid) {
+                        f.active_nvlink_mask = mask;
+                        for (i, link) in links.iter().enumerate() {
+                            f.nvlink_links[i] = *link;
+                        }
                     }
-                }
-            });
-        }
+                });
+            }
+        });
         if let Some(f) = node.gpus.facts_mut(gpu_id) {
             let rd = |off: u64| -> u32 {
                 let mut v = 0u32;
@@ -2529,11 +2531,13 @@ pub(crate) unsafe fn activate_runtime(
             let mut bar0_phys = 0u64;
             let mut bar0_bytes = 0u64;
             let _ = nv_rs_pci_bar0_info(pci, &mut bar0_mapped, &mut bar0_phys, &mut bar0_bytes);
-            let (fault_ring_cpu, fault_ring_size) = (*ptr::addr_of!(LIVE_ENGINES))
-                .by_gpu(gpu_id)
-                .map_or((0usize, 0u32), |e| {
-                    (e.fault_ring_cpu as usize, e.fault_ring_entries * 32)
-                });
+            let (fault_ring_cpu, fault_ring_size) = with_rmapi_node_lock(|| {
+                (*ptr::addr_of!(LIVE_ENGINES))
+                    .by_gpu(gpu_id)
+                    .map_or((0usize, 0u32), |e| {
+                        (e.fault_ring_cpu as usize, e.fault_ring_entries * 32)
+                    })
+            });
             crate::uvm_interface_ffi::register_live_gv100(
                 gpu_id,
                 uuid,
@@ -2739,15 +2743,21 @@ pub(crate) unsafe fn activate_legacy_runtime(
             raw_vram,
             crate::adapter_start::effective_vram_limit_mb(pci),
         );
-        (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).activate_legacy(
-            gpu_id,
-            pci,
-            profile,
-            main_ctx_size,
-            total_vram,
-            vram_probed,
-            golden,
-        )?;
+        // Acquire `nv_rs_rmapi_node_lock` (under caller's `nv_rs_rm_api_lock`, preserving
+        // canonical `nv_rs_rm_api_lock -> owner->operation -> nv_rs_rmapi_node_lock -> p->access`)
+        // so `LIVE_ENGINES` mutation is serialized against `has_unresolved_cleanup_for_pci` and
+        // other node-lock readers/writers.
+        with_rmapi_node_lock(|| {
+            (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).activate_legacy(
+                gpu_id,
+                pci,
+                profile,
+                main_ctx_size,
+                total_vram,
+                vram_probed,
+                golden,
+            )
+        })?;
         let (_legacy_cursor, _legacy_floor, legacy_video_last) =
             nv_rs_core::mmu::vram::legacy_vram_window(total_vram);
         let mut legacy_uuid = [0u8; 16];
@@ -2878,10 +2888,12 @@ pub(crate) unsafe fn activate_legacy_runtime(
             probed_topology,
         );
         crate::modeset_ffi::register_live_gpu(gpu_id);
-        if (&*ptr::addr_of!(LIVE_ENGINES))
-            .by_gpu(gpu_id)
-            .is_some_and(|engine| engine.has_pascal_userd_bar1())
-        {
+        let has_pascal_userd_bar1 = with_rmapi_node_lock(|| {
+            (&*ptr::addr_of!(LIVE_ENGINES))
+                .by_gpu(gpu_id)
+                .is_some_and(|engine| engine.has_pascal_userd_bar1())
+        });
+        if has_pascal_userd_bar1 {
             unsafe extern "C" {
                 fn nv_rs_rmapi_runtime_userd_ready(gpu_id: u32, verified_pm_resume: bool);
             }

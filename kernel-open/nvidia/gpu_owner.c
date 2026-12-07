@@ -39,7 +39,8 @@ struct nv_rs_gpu_owner {
     struct delayed_work retry;
     struct mutex operation;
     atomic_t operation_waiters;
-    atomic_t module_pinned;
+    atomic_t runtime_module_pinned;
+    atomic_t diag_module_pinned;
     struct nv_rs_gpu_key key;
     struct miscdevice open_device;
     bool open_registered;
@@ -816,28 +817,29 @@ static bool nv_rs_gpu_owner_runtime_reclaim_locked(struct nv_rs_gpu_owner *owner
     return true;
 }
 
-/* Acquire at most one owner-scoped THIS_MODULE pin so rmmod returns -EBUSY
- * while active runtime engines or unresolved hardware cleanup exist on this GPU.
+/* Acquire at most one owner-scoped THIS_MODULE pin for a specific reason
+ * (runtime engines vs unresolved diagnostic/hardware cleanup) so runtime
+ * startup rollback never drops a pin held for unresolved cleanup.
  * Returns 1 if this call acquired a new pin, 0 if already pinned, -ENODEV if
  * the module is already unloading. */
-static int nv_rs_gpu_owner_pin_module(struct nv_rs_gpu_owner *owner)
+static int nv_rs_gpu_owner_pin_reason(atomic_t *reason_pin)
 {
-    if (!owner)
+    if (!reason_pin)
         return -EINVAL;
-    if (atomic_read(&owner->module_pinned) != 0)
+    if (atomic_read(reason_pin) != 0)
         return 0;
     if (!try_module_get(THIS_MODULE))
         return -ENODEV;
-    if (atomic_cmpxchg(&owner->module_pinned, 0, 1) != 0) {
+    if (atomic_cmpxchg(reason_pin, 0, 1) != 0) {
         module_put(THIS_MODULE);
         return 0;
     }
     return 1;
 }
 
-static void nv_rs_gpu_owner_unpin_module(struct nv_rs_gpu_owner *owner)
+static void nv_rs_gpu_owner_unpin_reason(atomic_t *reason_pin)
 {
-    if (owner && atomic_xchg(&owner->module_pinned, 0) != 0)
+    if (reason_pin && atomic_xchg(reason_pin, 0) != 0)
         module_put(THIS_MODULE);
 }
 
@@ -876,10 +878,10 @@ int nv_rs_gpu_owner_runtime_start(struct nv_rs_gpu_owner *owner)
         nv_rs_pci_put(pci);
         return -EBUSY;
     }
-    /* Pin THIS_MODULE before activating runtime engines so rmmod returns -EBUSY
-     * until the GPU is unbound and hardware teardown/PCI drain converges cleanly
-     * (keeping a viable cleanup owner for BAR0 and DMA backing on any timeout). */
-    pin_rc = nv_rs_gpu_owner_pin_module(owner);
+    /* Pin THIS_MODULE for runtime startup before activating runtime engines so
+     * rmmod returns -EBUSY until the GPU is unbound and hardware teardown/PCI
+     * drain converges cleanly (keeping a viable cleanup owner on any timeout). */
+    pin_rc = nv_rs_gpu_owner_pin_reason(&owner->runtime_module_pinned);
     if (pin_rc < 0) {
         mutex_unlock(&owner->runtime_lock);
         nv_rs_pci_power_put(pci);
@@ -916,7 +918,7 @@ int nv_rs_gpu_owner_runtime_start(struct nv_rs_gpu_owner *owner)
         mutex_unlock(&runtime_owner_lock);
         atomic_dec(&owner->runtime_starting);
         if (took_pin)
-            nv_rs_gpu_owner_unpin_module(owner);
+            nv_rs_gpu_owner_unpin_reason(&owner->runtime_module_pinned);
         mutex_unlock(&owner->runtime_lock);
         nv_rs_pci_power_put(pci);
         nv_rs_pci_put(pci);
@@ -933,7 +935,7 @@ int nv_rs_gpu_owner_runtime_start(struct nv_rs_gpu_owner *owner)
         err = PTR_ERR(task);
         atomic_dec(&owner->runtime_starting);
         if (took_pin)
-            nv_rs_gpu_owner_unpin_module(owner);
+            nv_rs_gpu_owner_unpin_reason(&owner->runtime_module_pinned);
         mutex_unlock(&owner->runtime_lock);
         nv_rs_pci_power_put(pci);
         nv_rs_pci_put(pci);
@@ -954,11 +956,13 @@ int nv_rs_gpu_owner_runtime_start(struct nv_rs_gpu_owner *owner)
         WRITE_ONCE(owner->runtime_task, NULL);
         if (took_pin) {
 #ifndef NV_RS_PCI_TEST_EDU
-            if (!nv_rs_gpu_has_unresolved_cleanup(owner->pci))
-                nv_rs_gpu_owner_unpin_module(owner);
-#else
-            nv_rs_gpu_owner_unpin_module(owner);
+            /* If the failed bring-up left unresolved hardware cleanup, transfer
+             * ownership to diag_module_pinned while runtime_module_pinned is still
+             * held so rmmod remains blocked until unbind and cleanup converge. */
+            if (owner->pci && nv_rs_gpu_has_unresolved_cleanup(owner->pci))
+                (void)nv_rs_gpu_owner_pin_reason(&owner->diag_module_pinned);
 #endif
+            nv_rs_gpu_owner_unpin_reason(&owner->runtime_module_pinned);
         }
     } else {
         smp_store_release(&owner->runtime_started, true);
@@ -1169,7 +1173,8 @@ static DECLARE_WORK(anon_reclaim_work, anon_reclaim_worker);
 static void destroy_owner(void *opaque)
 {
     struct nv_rs_gpu_owner *owner = opaque;
-    bool put_mod = atomic_xchg(&owner->module_pinned, 0) != 0;
+    bool put_runtime_mod = atomic_xchg(&owner->runtime_module_pinned, 0) != 0;
+    bool put_diag_mod = atomic_xchg(&owner->diag_module_pinned, 0) != 0;
     kfree(owner->gpu);
     kfree(owner->open_device.name);
     /* Probe failures do not consume the caller's PCI lease. The DMA context
@@ -1190,7 +1195,9 @@ static void destroy_owner(void *opaque)
         wake_up_all(&owner_wait);
     }
     kfree(owner);
-    if (put_mod)
+    if (put_runtime_mod)
+        module_put(THIS_MODULE);
+    if (put_diag_mod)
         module_put(THIS_MODULE);
 }
 static void schedule_retry(void *opaque)
@@ -1209,8 +1216,9 @@ static void retry_worker(struct work_struct *work)
             int reclaim_rc = nv_rs_gpu_retry_reclaim_pascal_flush(owner->pci);
             if (reclaim_rc <= 0) {
                 /* Keep this cleanup owner alive while THIS_MODULE is pinned by
-                 * owner->module_pinned and the retained PCI lease: never abandon
-                 * BAR0 or free DMA backing before drain or permanent disconnect. */
+                 * owner->runtime_module_pinned / owner->diag_module_pinned and the
+                 * retained PCI lease: never abandon BAR0 or free DMA backing before
+                 * drain or permanent disconnect. */
                 schedule_retry(owner);
                 return;
             }
@@ -1281,7 +1289,8 @@ int nv_rs_gpu_owner_create(struct nv_rs_pci *pci, const struct nv_rs_probe_info 
     mutex_init(&owner->operation);
     mutex_init(&owner->runtime_lock);
     atomic_set(&owner->operation_waiters,0);
-    atomic_set(&owner->module_pinned, 0);
+    atomic_set(&owner->runtime_module_pinned, 0);
+    atomic_set(&owner->diag_module_pinned, 0);
     INIT_DELAYED_WORK(&owner->retry, retry_worker);
     owner->gpu = kzalloc(nv_rs_gpu_state_size(), GFP_KERNEL);
     if (!owner->gpu) { kfree(owner); return -ENOMEM; }
@@ -1338,6 +1347,7 @@ static int open_gpu(struct inode *inode, struct file *file)
         return 0;
     }
     if (READ_ONCE(owner->runtime_task) != NULL ||
+        atomic_read(&owner->runtime_starting) > 0 ||
         smp_load_acquire(&owner->runtime_stopping) ||
         smp_load_acquire(&owner->aer_recovering))
         return -EBUSY;
@@ -1349,7 +1359,7 @@ static int open_gpu(struct inode *inode, struct file *file)
         int rc = nv_rs_gpu_first_open(&owner->key);
 #ifndef NV_RS_PCI_TEST_EDU
         if (owner->pci && nv_rs_gpu_has_unresolved_cleanup(owner->pci))
-            (void)nv_rs_gpu_owner_pin_module(owner);
+            (void)nv_rs_gpu_owner_pin_reason(&owner->diag_module_pinned);
 #endif
         return rc;
     }

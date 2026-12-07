@@ -102,12 +102,14 @@ static u64 nv_rs_next_reattach_seq;
 static struct task_struct *nv_rs_reattach_active_task;
 static struct pci_dev *nv_rs_reattach_active_pdev;
 static u64 nv_rs_reattach_active_seq;
+static struct pci_dev *nv_rs_reattach_reject_pdev;
 static bool nv_rs_pci_bus_nb_registered;
 
 struct nv_rs_reattach_dev {
     struct list_head node;
     struct pci_dev *pdev;
     u64 seq;
+    bool reject_active_reattach;
 };
 
 struct nv_rs_reattach_item {
@@ -213,6 +215,7 @@ static void nv_rs_reattach_work_fn(struct work_struct *work)
             nv_rs_reattach_active_task = current;
             nv_rs_reattach_active_pdev = pdev;
             nv_rs_reattach_active_seq = expected_seq;
+            nv_rs_reattach_reject_pdev = NULL;
             do_attach = true;
         }
         mutex_unlock(&nv_rs_reattach_lock);
@@ -225,6 +228,13 @@ static void nv_rs_reattach_work_fn(struct work_struct *work)
         }
 
         mutex_lock(&nv_rs_reattach_lock);
+        if (do_attach) {
+            struct nv_rs_reattach_dev *dev_entry = nv_rs_reattach_find_dev_locked(pdev);
+            if (dev_entry)
+                dev_entry->reject_active_reattach = false;
+            if (nv_rs_reattach_reject_pdev == pdev)
+                nv_rs_reattach_reject_pdev = NULL;
+        }
         nv_rs_reattach_active_task = NULL;
         nv_rs_reattach_active_pdev = NULL;
         nv_rs_reattach_active_seq = 0;
@@ -275,6 +285,25 @@ void nv_rs_pci_schedule_reattach(struct pci_dev *pdev, u64 expected_seq)
     mutex_unlock(&nv_rs_reattach_lock);
 }
 
+static bool nv_rs_reattach_should_reject_locked(struct pci_dev *pdev)
+{
+    struct nv_rs_reattach_dev *dev_entry = nv_rs_reattach_find_dev_locked(pdev);
+    bool reject = (nv_rs_reattach_reject_pdev == pdev) ||
+                  (dev_entry && dev_entry->reject_active_reattach);
+
+    if (!reject &&
+        nv_rs_reattach_active_task == current &&
+        nv_rs_reattach_active_pdev == pdev &&
+        nv_rs_reattach_dev_seq_locked(pdev) != nv_rs_reattach_active_seq) {
+        reject = true;
+    }
+    if (dev_entry)
+        dev_entry->reject_active_reattach = false;
+    if (nv_rs_reattach_reject_pdev == pdev)
+        nv_rs_reattach_reject_pdev = NULL;
+    return reject;
+}
+
 static int nv_rs_pci_bus_notify(struct notifier_block *nb, unsigned long action, void *data)
 {
     struct device *dev = data;
@@ -287,6 +316,31 @@ static int nv_rs_pci_bus_notify(struct notifier_block *nb, unsigned long action,
     (void)nb;
     if (!dev)
         return NOTIFY_DONE;
+    /* really_probe() invokes BUS_NOTIFY_BIND_DRIVER synchronously on the
+     * attaching task AFTER acquiring device_lock(&pdev->dev) and BEFORE
+     * pci_call_probe() can hand off local_pci_probe() via work_on_cpu() to
+     * another kernel worker task. Evaluate sequence staleness here while
+     * current still identifies nv_rs_reattach_work_fn() so nv_rs_probe()
+     * enforces it reliably even across NUMA CPU handoff. */
+    if (action == BUS_NOTIFY_BIND_DRIVER) {
+        pdev = to_pci_dev(dev);
+        mutex_lock(&nv_rs_reattach_lock);
+        dev_entry = nv_rs_reattach_find_dev_locked(pdev);
+        if (current == nv_rs_reattach_active_task &&
+            pdev == nv_rs_reattach_active_pdev) {
+            bool stale = !dev_entry || dev_entry->seq != nv_rs_reattach_active_seq;
+            if (dev_entry)
+                dev_entry->reject_active_reattach = stale;
+            nv_rs_reattach_reject_pdev = stale ? pdev : NULL;
+        } else {
+            if (dev_entry)
+                dev_entry->reject_active_reattach = false;
+            if (nv_rs_reattach_reject_pdev == pdev)
+                nv_rs_reattach_reject_pdev = NULL;
+        }
+        mutex_unlock(&nv_rs_reattach_lock);
+        return NOTIFY_DONE;
+    }
     switch (action) {
     case BUS_NOTIFY_BOUND_DRIVER:
     case BUS_NOTIFY_UNBOUND_DRIVER:
@@ -308,9 +362,12 @@ static int nv_rs_pci_bus_notify(struct notifier_block *nb, unsigned long action,
             list_del(&dev_entry->node);
         } else {
             dev_entry->seq = nv_rs_reattach_next_seq_locked();
+            dev_entry->reject_active_reattach = false;
             dev_entry = NULL;
         }
     }
+    if (nv_rs_reattach_reject_pdev == pdev)
+        nv_rs_reattach_reject_pdev = NULL;
     list_for_each_entry_safe(item, tmp, &nv_rs_reattach_list, node) {
         if (item->pdev == pdev) {
             item->cancelled = true;
@@ -383,6 +440,7 @@ static void nv_rs_reattach_stop_and_destroy(void)
 
     mutex_lock(&nv_rs_reattach_lock);
     list_splice_init(&nv_rs_reattach_dev_list, &devs_to_free);
+    nv_rs_reattach_reject_pdev = NULL;
     mutex_unlock(&nv_rs_reattach_lock);
     list_for_each_entry_safe(dev_entry, dev_tmp, &devs_to_free, node) {
         list_del(&dev_entry->node);
@@ -449,13 +507,12 @@ static int nv_rs_probe(struct pci_dev *pdev, const struct pci_device_id *id)
     int error;
     (void)id;
     if (atomic_read(&nv_rs_exiting)) return -ENODEV;
-    /* When invoked by nv_rs_reattach_work_fn() via device_driver_attach(), verify
-     * under device_lock(&pdev->dev) (held by the PCI core) that no newer bind or
-     * unbind changed this device's binding state after the deferred probe. */
+    /* When invoked by nv_rs_reattach_work_fn() via device_driver_attach(), enforce
+     * the sequence check evaluated under device_lock(&pdev->dev) during
+     * BUS_NOTIFY_BIND_DRIVER so stale deferred reattaches are rejected even when
+     * pci_call_probe() dispatches local_pci_probe() via work_on_cpu(). */
     mutex_lock(&nv_rs_reattach_lock);
-    if (nv_rs_reattach_active_task == current &&
-        nv_rs_reattach_active_pdev == pdev &&
-        nv_rs_reattach_dev_seq_locked(pdev) != nv_rs_reattach_active_seq) {
+    if (nv_rs_reattach_should_reject_locked(pdev)) {
         mutex_unlock(&nv_rs_reattach_lock);
         return -ENODEV;
     }

@@ -107,8 +107,11 @@ selected_pci_target() {
         # shellcheck disable=SC2086
         for tok in $MODPROBE_ARGS; do
           case "$tok" in
-            pci_target=*)
-              val=${tok#pci_target=}
+            \"*\") tok=${tok#\"}; tok=${tok%\"} ;;
+          esac
+          case "$tok" in
+            pci_target=*|pci-target=*)
+              val=${tok#*=}
               val=${val#\"}; val=${val%\"}; val=${val#\'}; val=${val%\'}
               target=$val
               found=1
@@ -139,8 +142,11 @@ selected_pci_target() {
           # shellcheck disable=SC2086
           for tok in $rest; do
             case "$tok" in
-              pci_target=*)
-                val=${tok#pci_target=}
+              \"*\") tok=${tok#\"}; tok=${tok%\"} ;;
+            esac
+            case "$tok" in
+              pci_target=*|pci-target=*)
+                val=${tok#*=}
                 val=${val#\"}; val=${val%\"}; val=${val#\'}; val=${val%\'}
                 target=$val
                 found=1
@@ -155,8 +161,11 @@ selected_pci_target() {
   # shellcheck disable=SC2086
   for tok in $MODPROBE_ARGS; do
     case "$tok" in
-      pci_target=*)
-        val=${tok#pci_target=}
+      \"*\") tok=${tok#\"}; tok=${tok%\"} ;;
+    esac
+    case "$tok" in
+      pci_target=*|pci-target=*)
+        val=${tok#*=}
         val=${val#\"}; val=${val%\"}; val=${val#\'}; val=${val%\'}
         target=$val
         found=1
@@ -211,6 +220,26 @@ has_gm107_gpu() {
   return 1
 }
 
+has_gm20x_acr_gpu() {
+  # Maxwell 2nd-gen (GM200 / GM204 / GM206) PCI IDs requiring gm20x.fw ACR bundle.
+  local target=${1-*} dev vendor id bdf
+  for dev in /sys/bus/pci/devices/*; do
+    [ -r "$dev/vendor" ] && [ -r "$dev/device" ] || continue
+    vendor=$(<"$dev/vendor")
+    [ "$vendor" = "0x10de" ] || continue
+    id=$(<"$dev/device")
+    case "${id,,}" in
+      0x13c0|0x13c2|0x13d7|0x13d8|0x13d9|0x13da|0x13f0|0x13f1|0x13f2|0x13f3|0x13f8|0x13f9|0x13fa|0x13fb|0x1401|0x1402|0x1406|0x1407|0x1427|0x1430|0x1431|0x1436|0x1613|0x1617|0x1618|0x1619|0x161a|0x1667|0x1676|0x17c2|0x17c8|0x17f0|0x17f1|0x17fd)
+        bdf=$(basename "$dev")
+        if pci_target_matches "$target" "$bdf"; then
+          return 0
+        fi
+        ;;
+    esac
+  done
+  return 1
+}
+
 gm107_fw_valid() {
   [ -f "$1" ] && [ -f tools/extract_gv100_firmware.py ] && \
     python3 tools/extract_gv100_firmware.py --validate-gm107-netlist "$1" >/dev/null 2>&1
@@ -219,6 +248,17 @@ gm107_fw_valid() {
 gm20x_acr_valid() {
   [ -f "$1" ] && [ -f tools/extract_gv100_firmware.py ] && \
     python3 tools/extract_gv100_firmware.py --validate-gm20x-acr "$1" >/dev/null 2>&1
+}
+
+gm20x_pack_satisfies_selected() {
+  local path=$1 need_gm107=$2 need_gm20x_acr=$3
+  if [ "$need_gm107" = "1" ] && ! gm107_fw_valid "$path"; then
+    return 1
+  fi
+  if [ "$need_gm20x_acr" = "1" ] && ! gm20x_acr_valid "$path"; then
+    return 1
+  fi
+  return 0
 }
 
 extract_pre_gsp_family() {
@@ -353,22 +393,47 @@ echo "== prepare firmware =="
 # unloading the running driver so a missing or stale GM107 pack fails cleanly without
 # disrupting the live GPU driver.
 SELECTED_PCI_TARGET=$(selected_pci_target)
+NEED_GM107_FW=0
+NEED_GM20X_ACR_FW=0
+if has_gm107_gpu "$SELECTED_PCI_TARGET"; then
+  NEED_GM107_FW=1
+fi
+if has_gm20x_acr_gpu "$SELECTED_PCI_TARGET"; then
+  NEED_GM20X_ACR_FW=1
+fi
 SKIP_STALE_GM20X_COPY=0
 PRESERVE_SYS_GM20X=0
 if [ "$EXTRACT_FIRMWARE" = "1" ] && [ -f tools/extract_gv100_firmware.py ]; then
   if [ ! -f target/firmware/nvidia-rs/580.178.04/gv100.fw ]; then
     extract_pre_gsp_family all "Extracting pre-GSP firmware packs (GV100 + Maxwell/Pascal)" || true
   fi
-  if [ -f "$GM20X_STAGE_FW" ] && ! gm107_fw_valid "$GM20X_STAGE_FW"; then
-    extract_pre_gsp_family gm20x "Refreshing stale gm20x.fw (missing valid GM107 netlist $GM107_NETLIST_DESC)" || true
-  elif has_gm107_gpu "$SELECTED_PCI_TARGET" && ! gm107_fw_valid "$GM20X_STAGE_FW" && ! gm107_fw_valid "$GM20X_SYS_FW"; then
-    extract_pre_gsp_family gm20x "Extracting gm20x.fw (with GM107 netlist $GM107_NETLIST_DESC)" || true
+  if [ -f "$GM20X_STAGE_FW" ] && { ! gm107_fw_valid "$GM20X_STAGE_FW" || { [ "$NEED_GM20X_ACR_FW" = "1" ] && ! gm20x_acr_valid "$GM20X_STAGE_FW"; }; }; then
+    extract_pre_gsp_family gm20x "Refreshing stale gm20x.fw (missing valid GM107 netlist $GM107_NETLIST_DESC or GM20x ACR)" || true
+  elif { [ "$NEED_GM107_FW" = "1" ] || [ "$NEED_GM20X_ACR_FW" = "1" ]; } && \
+       ! gm20x_pack_satisfies_selected "$GM20X_STAGE_FW" "$NEED_GM107_FW" "$NEED_GM20X_ACR_FW" && \
+       ! gm20x_pack_satisfies_selected "$GM20X_SYS_FW" "$NEED_GM107_FW" "$NEED_GM20X_ACR_FW"; then
+    extract_pre_gsp_family gm20x "Extracting gm20x.fw (with GM107 netlist $GM107_NETLIST_DESC and GM20x ACR)" || true
   fi
 fi
 if [ -f "$GM20X_STAGE_FW" ] && ! gm107_fw_valid "$GM20X_STAGE_FW"; then
   SKIP_STALE_GM20X_COPY=1
 fi
-if has_gm107_gpu "$SELECTED_PCI_TARGET"; then
+if [ "$NEED_GM107_FW" = "1" ] && [ "$NEED_GM20X_ACR_FW" = "1" ]; then
+  if gm20x_pack_satisfies_selected "$GM20X_STAGE_FW" 1 1; then
+    PRESERVE_SYS_GM20X=0
+  elif gm20x_pack_satisfies_selected "$GM20X_SYS_FW" 1 1; then
+    PRESERVE_SYS_GM20X=1
+    if [ -f "$GM20X_STAGE_FW" ]; then
+      echo "WARN: staged $GM20X_STAGE_FW does not satisfy both GM107 netlist $GM107_NETLIST_DESC and GM20x ACR; preserving valid $GM20X_SYS_FW." >&2
+    fi
+  else
+    echo "ABORT: both GM107 and GM20x GPUs are selected (pci_target=$SELECTED_PCI_TARGET), but no single gm20x.fw pack contains both a valid GM107 nonsecure FECS/GPCCS netlist ($GM107_NETLIST_DESC) and valid GM20x ACR records." >&2
+    echo "       Existing driver was left untouched. Provide the 580.178.04 nv-kernel.o_binary and run:" >&2
+    echo "       python3 tools/extract_gv100_firmware.py --rm-object /path/to/580.178.04/nv-kernel.o_binary --family gm20x" >&2
+    echo "       (or place it under /usr/src/nvidia-580.178.04/nvidia/nv-kernel.o_binary and rerun ./install.sh)." >&2
+    exit 1
+  fi
+elif [ "$NEED_GM107_FW" = "1" ]; then
   gm107_ready=0
   if [ "$SKIP_STALE_GM20X_COPY" = "0" ] && gm107_fw_valid "$GM20X_STAGE_FW"; then
     gm107_ready=1
@@ -386,14 +451,26 @@ if has_gm107_gpu "$SELECTED_PCI_TARGET"; then
     PRESERVE_SYS_GM20X=1
     echo "WARN: staged $GM20X_STAGE_FW lacks a valid GM107 netlist $GM107_NETLIST_DESC; preserving valid $GM20X_SYS_FW." >&2
   fi
+elif [ "$NEED_GM20X_ACR_FW" = "1" ]; then
+  if [ -f "$GM20X_STAGE_FW" ] && ! gm20x_acr_valid "$GM20X_STAGE_FW" && gm20x_acr_valid "$GM20X_SYS_FW"; then
+    PRESERVE_SYS_GM20X=1
+    echo "WARN: staged $GM20X_STAGE_FW lacks usable GM20x ACR data; preserving valid $GM20X_SYS_FW." >&2
+  elif [ "$SKIP_STALE_GM20X_COPY" = "1" ]; then
+    if gm107_fw_valid "$GM20X_SYS_FW"; then
+      if gm20x_acr_valid "$GM20X_SYS_FW" || ! gm20x_acr_valid "$GM20X_STAGE_FW"; then
+        PRESERVE_SYS_GM20X=1
+        echo "WARN: staged $GM20X_STAGE_FW lacks a valid GM107 netlist $GM107_NETLIST_DESC; preserving valid $GM20X_SYS_FW." >&2
+      else
+        echo "WARN: installed $GM20X_SYS_FW lacks usable GM20x ACR data; installing staged $GM20X_STAGE_FW for non-GM107 GPUs." >&2
+      fi
+    else
+      echo "WARN: staged $GM20X_STAGE_FW lacks a valid GM107 netlist $GM107_NETLIST_DESC and could not be refreshed; installing staged gm20x.fw for non-GM107 GPUs." >&2
+    fi
+  fi
 elif [ "$SKIP_STALE_GM20X_COPY" = "1" ]; then
   if gm107_fw_valid "$GM20X_SYS_FW"; then
-    if gm20x_acr_valid "$GM20X_SYS_FW" || ! gm20x_acr_valid "$GM20X_STAGE_FW"; then
-      PRESERVE_SYS_GM20X=1
-      echo "WARN: staged $GM20X_STAGE_FW lacks a valid GM107 netlist $GM107_NETLIST_DESC; preserving valid $GM20X_SYS_FW." >&2
-    else
-      echo "WARN: installed $GM20X_SYS_FW lacks usable GM20x ACR data; installing staged $GM20X_STAGE_FW for non-GM107 GPUs." >&2
-    fi
+    PRESERVE_SYS_GM20X=1
+    echo "WARN: staged $GM20X_STAGE_FW lacks a valid GM107 netlist $GM107_NETLIST_DESC; preserving valid $GM20X_SYS_FW." >&2
   else
     echo "WARN: staged $GM20X_STAGE_FW lacks a valid GM107 netlist $GM107_NETLIST_DESC and could not be refreshed; installing staged gm20x.fw for non-GM107 GPUs." >&2
   fi

@@ -1264,35 +1264,60 @@ impl LiveEngine {
     /// Copies `bytes` (4-byte aligned) of VRAM from `src` to `dst` via the BAR0 PRAMIN
     /// window in 256-byte chunks to minimize window switches while keeping stack tiny.
     #[inline(never)]
-    fn pramin_copy(&self, dst: u64, src: u64, bytes: u64) {
-        let saved = self.rd32(PRAMIN_WIN_REG);
+    fn pramin_copy_ok(&self, dst: u64, src: u64, bytes: u64) -> bool {
+        let Some(saved) = self.read_pascal_register(PRAMIN_WIN_REG as u32) else {
+            return false;
+        };
         let mut buf = [core::mem::MaybeUninit::<u32>::uninit(); 64];
         let mut off = 0u64;
-        while off < bytes {
+        let mut ok = true;
+        while off < bytes && ok {
             let chunk = ((bytes - off) / 4).min(64) as usize;
             let mut cur_win = u32::MAX;
             for (i, slot) in buf.iter_mut().take(chunk).enumerate() {
                 let addr = src + off + (i as u64) * 4;
                 let win = (addr >> 16) as u32;
                 if win != cur_win {
-                    self.wr32(PRAMIN_WIN_REG, win);
+                    if self.write_pascal_register(PRAMIN_WIN_REG, win).is_err() {
+                        ok = false;
+                        break;
+                    }
                     cur_win = win;
                 }
-                slot.write(self.rd32(PRAMIN_BASE + (addr & 0xffff)));
+                let Some(val) = self.read_pci_checked(PRAMIN_BASE + (addr & 0xffff)) else {
+                    ok = false;
+                    break;
+                };
+                slot.write(val);
+            }
+            if !ok {
+                break;
             }
             cur_win = u32::MAX;
             for (i, slot) in buf.iter().take(chunk).enumerate() {
                 let addr = dst + off + (i as u64) * 4;
                 let win = (addr >> 16) as u32;
                 if win != cur_win {
-                    self.wr32(PRAMIN_WIN_REG, win);
+                    if self.write_pascal_register(PRAMIN_WIN_REG, win).is_err() {
+                        ok = false;
+                        break;
+                    }
                     cur_win = win;
                 }
-                self.wr32(PRAMIN_BASE + (addr & 0xffff), unsafe { slot.assume_init() });
+                if self
+                    .write_pascal_register(PRAMIN_BASE + (addr & 0xffff), unsafe {
+                        slot.assume_init()
+                    })
+                    .is_err()
+                {
+                    ok = false;
+                    break;
+                }
             }
             off += (chunk as u64) * 4;
         }
-        self.wr32(PRAMIN_WIN_REG, saved);
+        let restore_ok = self.write_pascal_register(PRAMIN_WIN_REG, saved).is_ok();
+        ok && restore_ok
     }
 
     /// Maps a contiguous VRAM range `[phys_base, phys_base + bytes)` at `va_base`
@@ -2867,6 +2892,22 @@ impl LiveEngine {
                 SetPageDirOutcome::FailedUnconfirmed
             };
         }
+        // Refresh destination's cached `shared_pde_key` when a VRAM PDE copy committed
+        // onto a root already tracked in `mapped_global_roots`, so retiring the source
+        // root later cannot leave a stale key that misleads `rollback_v2_globals` or
+        // `uvm_unmap_global_ctx_in_pde3`.
+        if should_copy && copy_count > 0 && self.has_mapped_global_root(new_pde3) {
+            match self.read_global_shared_pde_key(new_pde3) {
+                Ok(Some(k)) => self.record_mapped_global_root(new_pde3, k),
+                Ok(None) => self.forget_mapped_global_root(new_pde3),
+                Err(()) => {
+                    let fallback = self
+                        .mapped_global_root_key(copy_src_vram_pde3)
+                        .unwrap_or(0);
+                    self.record_mapped_global_root(new_pde3, fallback);
+                }
+            }
+        }
         SetPageDirOutcome::Ok
     }
 
@@ -2977,6 +3018,12 @@ impl LiveEngine {
                 .any(|slot| slot.root != 0 && slot.root != pde3 && slot.shared_pde_key == key)
     }
 
+    fn has_other_unknown_global_root(&self, pde3: u64) -> bool {
+        self.mapped_global_roots
+            .iter()
+            .any(|slot| slot.root != 0 && slot.root != pde3 && slot.shared_pde_key == 0)
+    }
+
     fn mapped_global_root_key(&self, pde3: u64) -> Option<u64> {
         if pde3 == 0 {
             return None;
@@ -3009,6 +3056,14 @@ impl LiveEngine {
                     } else {
                         UvmMapOutcome::FailedUnconfirmedRollback
                     };
+                }
+                Ok(Some(_)) if self.has_other_unknown_global_root(pde3) => {
+                    // Another live root has an unknown shared PDE key; preserve leaf
+                    // mappings conservatively rather than clearing potentially shared PTEs.
+                    return UvmMapOutcome::FailedUnconfirmedRollback;
+                }
+                Ok(None) if completed_idx > 0 || partial_pages > 0 => {
+                    return UvmMapOutcome::FailedUnconfirmedRollback;
                 }
                 Err(()) => return UvmMapOutcome::FailedUnconfirmedRollback,
                 _ => {}
@@ -3338,6 +3393,7 @@ impl LiveEngine {
         }
         let has_other_live = self.mapped_global_roots.iter().any(|slot| slot.root != 0);
         if has_other_live {
+            let has_unknown_other = self.has_other_unknown_global_root(pde3);
             let shared_key = match recorded_key {
                 Some(k) if k != 0 => Ok(Some(k)),
                 _ => self.read_global_shared_pde_key(pde3),
@@ -3349,6 +3405,11 @@ impl LiveEngine {
                 Err(()) => {
                     // Cannot confirm whether `pde3` shares leaf tables with another live root;
                     // refuse to clear potentially shared PTEs.
+                    return false;
+                }
+                _ if has_unknown_other => {
+                    // Another live root has an unknown shared PDE key; refuse to clear
+                    // potentially shared leaf PTEs.
                     return false;
                 }
                 _ => {}
@@ -4468,6 +4529,41 @@ impl LiveEngine {
         ScrubCeOutcome::Done
     }
 
+    /// Resets the FECS MAIN header words on a freshly cloned Maxwell GR context and flushes
+    /// PRAMIN writes to VRAM, propagating any checked PRAMIN write or bus-flush error.
+    #[inline(never)]
+    fn reset_maxwell_cloned_gr_ctx_header(&self, vram: u64) -> Result<(), NvStatus> {
+        // Reset FECS MAIN header words on cloned context (`_nv033210rm` / `_nv031765rm`).
+        for &(off, val) in &[
+            (0x10u64, 0u32),
+            (0x14, 0),
+            (0x18, 0),
+            (0x1c, 1),
+            (0x20, 0),
+            (0x28, 0),
+            (0x2c, 0),
+            (0xf4, 0),
+            (0xf8, 0),
+        ] {
+            if !self.pramin_write32_checked(vram + off, val) {
+                return Err(status::INVALID_STATE);
+            }
+        }
+        self.flush_bus_checked()
+    }
+
+    #[inline(never)]
+    fn clone_gr_ctx_pramin(&self, dst: u64, src: u64, main_sz: u64) -> Result<(), NvStatus> {
+        if !self.pramin_copy_ok(dst, src, main_sz) {
+            return Err(status::INVALID_STATE);
+        }
+        if self.arch_mode.is_maxwell() {
+            self.reset_maxwell_cloned_gr_ctx_header(dst)
+        } else {
+            self.flush_bus_checked()
+        }
+    }
+
     /// Returns a per-TSG GR MAIN context buffer in VRAM, initializing it on first use by
     /// copying the immutable FECS-saved golden context image (`gr_ctx_vram`, `_nv033210rm`).
     /// Propagates `NV_ERR_TIMEOUT` (`0x65`) when a timed-out CE scrub/copy cannot be retired so
@@ -4507,26 +4603,13 @@ impl LiveEngine {
                 }
             };
             match self.scrub_ce_copy(vram, self.gr_ctx_vram, main_sz, runlists) {
-                ScrubCeOutcome::Done => {}
-                ScrubCeOutcome::Unavailable => {
-                    self.pramin_copy(vram, self.gr_ctx_vram, main_sz);
+                ScrubCeOutcome::Done => {
                     if self.arch_mode.is_maxwell() {
-                        // Reset FECS MAIN header words on cloned context (`_nv033210rm` / `_nv031765rm`).
-                        for &(off, val) in &[
-                            (0x10u64, 0u32),
-                            (0x14, 0),
-                            (0x18, 0),
-                            (0x1c, 1),
-                            (0x20, 0),
-                            (0x28, 0),
-                            (0x2c, 0),
-                            (0xf4, 0),
-                            (0xf8, 0),
-                        ] {
-                            self.pramin_write32(vram + off, val);
-                        }
+                        self.reset_maxwell_cloned_gr_ctx_header(vram)?;
                     }
-                    self.flush_bus();
+                }
+                ScrubCeOutcome::Unavailable => {
+                    self.clone_gr_ctx_pramin(vram, self.gr_ctx_vram, main_sz)?;
                 }
                 ScrubCeOutcome::RetirePending => {
                     // Quarantine only this destination that actually received a submitted copy
@@ -4547,34 +4630,27 @@ impl LiveEngine {
             None => return Err(status::NO_MEMORY),
         };
         match self.scrub_ce_copy(vram, self.gr_ctx_vram, main_sz, runlists) {
-            ScrubCeOutcome::Done => {}
-            ScrubCeOutcome::Unavailable => {
-                self.pramin_copy(vram, self.gr_ctx_vram, main_sz);
+            ScrubCeOutcome::Done => {
                 if self.arch_mode.is_maxwell() {
-                    // Reset FECS MAIN header words on cloned context (`_nv033210rm` / `_nv031765rm`).
-                    for &(off, val) in &[
-                        (0x10u64, 0u32),
-                        (0x14, 0),
-                        (0x18, 0),
-                        (0x1c, 1),
-                        (0x20, 0),
-                        (0x28, 0),
-                        (0x2c, 0),
-                        (0xf4, 0),
-                        (0xf8, 0),
-                    ] {
-                        self.pramin_write32(vram + off, val);
-                    }
+                    self.reset_maxwell_cloned_gr_ctx_header(vram)?;
                 }
-                self.flush_bus();
+            }
+            ScrubCeOutcome::Unavailable => {
+                self.clone_gr_ctx_pramin(vram, self.gr_ctx_vram, main_sz)?;
             }
             ScrubCeOutcome::RetirePending => return Err(NvStatus(0x65)),
         }
-        let _ = self.tsg_gr_ctxs.push(TsgGrCtx {
-            active: true,
-            group_id,
-            vram,
-        });
+        if self
+            .tsg_gr_ctxs
+            .push(TsgGrCtx {
+                active: true,
+                group_id,
+                vram,
+            })
+            .is_none()
+        {
+            return Err(status::NO_MEMORY);
+        }
         Ok((vram, main_sz))
     }
 

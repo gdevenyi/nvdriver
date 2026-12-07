@@ -489,6 +489,10 @@ struct AddressSpaceSlot {
     /// descriptors with `!live_probe && gpu_id == 0`), keeping cleanup roots and root-use checks
     /// tied to the GPU binding that allocated this VA space even across same-UUID rebinds.
     hw_gpu_id: Option<u32>,
+    /// Monotonic `RegisteredGpu::bind_epoch` active on `device_handle` at creation time, letting
+    /// admission paths (such as `channel_allocate`) reject pre-rebind VA spaces while preserving
+    /// the creation-time `hw_gpu_id` used for cleanup.
+    bind_epoch: u64,
     hw_bar0_vaddr: usize,
     va_base: u64,
     va_size: u64,
@@ -1496,16 +1500,17 @@ impl UvmInterfaceRegistry {
         }
     }
 
-    fn device_gpu(&self, device: u64) -> Result<&UvmGpuDescriptor, NvStatus> {
+    fn device_registered_gpu(&self, device: u64) -> Result<&RegisteredGpu, NvStatus> {
         for d in self.devices.iter().flatten() {
             if d.handle == device {
-                return self
-                    .gpu_at(d.gpu_index)
-                    .map(|g| &g.desc)
-                    .ok_or(NV_ERR_GPU_UUID_NOT_FOUND);
+                return self.gpu_at(d.gpu_index).ok_or(NV_ERR_GPU_UUID_NOT_FOUND);
             }
         }
         Err(NV_ERR_INVALID_OBJECT_HANDLE)
+    }
+
+    fn device_gpu(&self, device: u64) -> Result<&UvmGpuDescriptor, NvStatus> {
+        self.device_registered_gpu(device).map(|g| &g.desc)
     }
 
     /// `nvUvmInterfaceGetGpuInfo` (`nv_uvm_interface.c:655-672`).
@@ -1674,7 +1679,9 @@ impl UvmInterfaceRegistry {
         va_size: u64,
         enable_ats: bool,
     ) -> Result<(u64, UvmGpuAddressSpaceInfo), NvStatus> {
-        let g = *self.device_gpu(device)?;
+        let reg = self.device_registered_gpu(device)?;
+        let bind_epoch = reg.bind_epoch;
+        let g = reg.desc;
         let (hw_gpu_id, hw_bar0_vaddr) = match self.device_hw_ids(device) {
             Some((gid, bar0)) => (Some(gid), bar0),
             None => (None, 0),
@@ -1692,6 +1699,7 @@ impl UvmInterfaceRegistry {
                     handle,
                     device_handle: device,
                     hw_gpu_id,
+                    bind_epoch,
                     hw_bar0_vaddr,
                     va_base,
                     va_size,
@@ -2038,8 +2046,27 @@ impl UvmInterfaceRegistry {
         if params.num_gp_fifo_entries == 0 || !params.num_gp_fifo_entries.is_power_of_two() {
             return Err(NvStatus::INVALID_ARGUMENT);
         }
-        if !self.tsgs.iter().flatten().any(|t| t.handle == tsg) {
+        let Some(tsg_slot) = self
+            .tsgs
+            .iter()
+            .flatten()
+            .find(|t| t.handle == tsg)
+            .copied()
+        else {
             return Err(NV_ERR_INVALID_OBJECT_HANDLE);
+        };
+        let Some(vas_slot) = self
+            .address_spaces
+            .iter()
+            .flatten()
+            .find(|s| s.handle == tsg_slot.va_space_handle)
+            .copied()
+        else {
+            return Err(NV_ERR_INVALID_OBJECT_HANDLE);
+        };
+        let gpu = self.device_registered_gpu(vas_slot.device_handle)?;
+        if gpu.removing || vas_slot.bind_epoch != gpu.bind_epoch {
+            return Err(NV_ERR_GPU_UUID_NOT_FOUND);
         }
         let gpu_id = self.tsg_gpu_id(tsg);
         let handle = self.alloc_handle();
@@ -7591,5 +7618,118 @@ mod tests {
         assert_eq!(reg.collect_device_vas_roots(dev, &mut dev_roots), 2);
         assert_eq!(dev_roots[0].gpu_id, 10);
         assert_eq!(dev_roots[1].gpu_id, 20);
+    }
+
+    #[test]
+    fn channel_allocate_rejects_removing_and_pre_rebind_tsgs_while_preserving_cleanup_identity() {
+        let mut reg = UvmInterfaceRegistry::new(false, false);
+        let uuid = [0x99u8; 16];
+        let gm107 = crate::gpu::legacy_hal::chip::profile_for_chip(
+            crate::gpu::legacy_hal::chip::ChipId::Gm107,
+        );
+        reg.register_live_legacy_gpu(
+            10,
+            gm107,
+            uuid,
+            2 * 1024 * 1024 * 1024,
+            false,
+            0x1000,
+            0xaa00_0000,
+            0,
+            0,
+            None,
+            None,
+        )
+        .unwrap();
+
+        let (s, _) = reg.session_create().unwrap();
+        let dev = reg.device_create(s, &uuid).unwrap();
+        let (vas1, _) = reg
+            .address_space_create(dev, 0x1000_0000, 0x10_0000_0000, false)
+            .unwrap();
+        reg.set_vas_hw_pdb(vas1, 0x1110_0000, 0x1111_0000);
+        let tsg1 = reg
+            .tsg_allocate(
+                vas1,
+                UvmGpuTsgAllocParams {
+                    engine_type: 1,
+                    engine_index: 0,
+                },
+            )
+            .unwrap();
+        let ch_params = UvmGpuChannelAllocParams {
+            num_gp_fifo_entries: 128,
+            gp_fifo_loc: 0,
+            gp_put_loc: 0,
+        };
+        // Live binding before removal admits channel allocation.
+        let ch0 = reg.channel_allocate(tsg1, ch_params).unwrap();
+        assert_eq!(reg.channel_destroy(ch0), NvStatus::OK);
+
+        // 1. Entering removal rejects channel_allocate on tsg1 (same error as device_create).
+        reg.mark_gpu_removing(&uuid);
+        assert_eq!(
+            reg.channel_allocate(tsg1, ch_params),
+            Err(NV_ERR_GPU_UUID_NOT_FOUND)
+        );
+
+        // 2. Rebinding the same UUID (even reusing the same gpu_id or a new gpu_id) advances
+        //    bind_epoch: pre-rebind vas1/tsg1 MUST remain rejected, while post-rebind vas2/tsg2
+        //    succeeds and vas1 retains its creation-time gpu_id for cleanup.
+        reg.register_live_legacy_gpu(
+            20,
+            gm107,
+            uuid,
+            2 * 1024 * 1024 * 1024,
+            false,
+            0x2000,
+            0xbb00_0000,
+            0,
+            0,
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            reg.channel_allocate(tsg1, ch_params),
+            Err(NV_ERR_GPU_UUID_NOT_FOUND)
+        );
+        // Even a fresh TSG on stale pre-rebind vas1 must be rejected by channel_allocate.
+        let tsg1_late = reg
+            .tsg_allocate(
+                vas1,
+                UvmGpuTsgAllocParams {
+                    engine_type: 1,
+                    engine_index: 0,
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            reg.channel_allocate(tsg1_late, ch_params),
+            Err(NV_ERR_GPU_UUID_NOT_FOUND)
+        );
+
+        // Post-rebind VAS + TSG succeeds on the current bind epoch.
+        let (vas2, _) = reg
+            .address_space_create(dev, 0x1000_0000, 0x10_0000_0000, false)
+            .unwrap();
+        reg.set_vas_hw_pdb(vas2, 0x2220_0000, 0x2221_0000);
+        let tsg2 = reg
+            .tsg_allocate(
+                vas2,
+                UvmGpuTsgAllocParams {
+                    engine_type: 1,
+                    engine_index: 0,
+                },
+            )
+            .unwrap();
+        let ch2 = reg.channel_allocate(tsg2, ch_params).unwrap();
+        assert_eq!(reg.channel_destroy(ch2), NvStatus::OK);
+
+        // Pre-rebind vas1 still reports creation-time gpu_id=10 for cleanup collectors.
+        assert_eq!(reg.vas_roots_for_cleanup(vas1).unwrap().gpu_id, 10);
+        assert_eq!(reg.vas_roots_for_cleanup(vas2).unwrap().gpu_id, 20);
+        assert!(reg.any_vas_uses_root(10, 0x1110_0000));
+        assert!(!reg.any_vas_uses_root(20, 0x1110_0000));
     }
 }

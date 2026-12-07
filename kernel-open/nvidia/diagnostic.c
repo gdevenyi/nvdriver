@@ -243,15 +243,29 @@ static int __init nvidia_rs_init(void)
     status = nv_rs_sriov_reveal_init();
     if (status) { nv_rs_uvm_node_exit(); nv_rs_rmapi_node_exit(); goto fail_uvm_retained; }
     status = nv_rs_pci_driver_register();
-    if (status) { nv_rs_sriov_reveal_exit(); nv_rs_uvm_node_exit(); nv_rs_rmapi_node_exit(); goto fail_uvm_retained; }
+    if (status) {
+        nv_rs_uvm_retained_backing_exit();
+        nv_rs_sriov_reveal_exit();
+        nv_rs_uvm_node_exit();
+        nv_rs_rmapi_node_exit();
+        goto fail_software_manager;
+    }
     /* Publish fops only after every owning subsystem is initialized. */
     status=misc_register(&nv_rs_control);
-    if (status) { nv_rs_pci_driver_unregister(); nv_rs_sriov_reveal_exit(); nv_rs_uvm_node_exit(); nv_rs_rmapi_node_exit(); goto fail_uvm_retained; }
+    if (status) {
+        nv_rs_pci_driver_unregister();
+        nv_rs_uvm_retained_backing_exit();
+        nv_rs_sriov_reveal_exit();
+        nv_rs_uvm_node_exit();
+        nv_rs_rmapi_node_exit();
+        goto fail_software_manager;
+    }
     pr_info("nvidia_rs: /dev/nvidia-rsctl protocol %u (runtime_engines=%u)\n",
             protocol_version, nv_rs_runtime_engines() ? 1u : 0u);
     return 0;
 fail_uvm_retained:
     nv_rs_uvm_retained_backing_exit();
+fail_software_manager:
     drain_software_manager();
 fail_event_wq:
     nv_rs_event_workqueue_destroy();

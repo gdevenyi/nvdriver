@@ -11,6 +11,9 @@
 static uint8_t mock_vram[MOCK_VRAM_BYTES];
 static uint32_t mock_pramin_win;
 static int mock_fail_bus_flush;
+static uint64_t mock_fail_vram_read_addr;
+static uint32_t mock_fail_vram_read_skip;
+static uint32_t mock_fail_vram_read_remaining;
 static uint64_t mock_fail_vram_write_addr;
 static uint32_t mock_fail_vram_write_skip;
 static uint32_t mock_fail_vram_write_remaining;
@@ -21,6 +24,9 @@ void nv_rs_test_mock_reset(void) {
     memset(mock_vram, 0, sizeof(mock_vram));
     mock_pramin_win = 0;
     mock_fail_bus_flush = 0;
+    mock_fail_vram_read_addr = UINT64_MAX;
+    mock_fail_vram_read_skip = 0;
+    mock_fail_vram_read_remaining = 0;
     mock_fail_vram_write_addr = UINT64_MAX;
     mock_fail_vram_write_skip = 0;
     mock_fail_vram_write_remaining = 0;
@@ -29,6 +35,12 @@ void nv_rs_test_mock_reset(void) {
 
 void nv_rs_test_mock_set_fail_bus_flush(int fail) {
     mock_fail_bus_flush = fail;
+}
+
+void nv_rs_test_mock_fail_vram_read(uint64_t vram_addr, uint32_t skip_hits, uint32_t fail_count) {
+    mock_fail_vram_read_addr = vram_addr;
+    mock_fail_vram_read_skip = skip_hits;
+    mock_fail_vram_read_remaining = fail_count;
 }
 
 void nv_rs_test_mock_fail_vram_write(uint64_t vram_addr, uint32_t skip_hits, uint32_t fail_count) {
@@ -89,6 +101,14 @@ static int mock_bar0_read32(uint64_t offset, uint32_t *value) {
     }
     if (offset >= 0x700000u && offset < 0x800000u) {
         uint64_t phys = ((uint64_t)mock_pramin_win << 16) + (offset - 0x700000u);
+        if (phys == mock_fail_vram_read_addr) {
+            if (mock_fail_vram_read_skip > 0) {
+                mock_fail_vram_read_skip--;
+            } else if (mock_fail_vram_read_remaining > 0) {
+                mock_fail_vram_read_remaining--;
+                return -5;
+            }
+        }
         *value = nv_rs_test_mock_vram_read32(phys);
         return 0;
     }

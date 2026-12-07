@@ -347,8 +347,8 @@ class TestExtractGv100Firmware(unittest.TestCase):
                 p.write_bytes(blob)
                 return p
 
-            stored_4096 = make_n_block_deflate(valid_payload, mod.GM107_NETLIST_MAX_BLOCKS)
-            stored_4097 = make_n_block_deflate(valid_payload, mod.GM107_NETLIST_MAX_BLOCKS + 1)
+            stored_4096 = make_n_block_deflate(valid_payload, 4096)
+            stored_4097 = make_n_block_deflate(valid_payload, 4097)
             self.assertEqual(zlib.decompressobj(-15).decompress(stored_4097), valid_payload)
             self.assertTrue(
                 mod.pack_has_valid_gm107_netlist(
@@ -439,8 +439,32 @@ class TestExtractGv100Firmware(unittest.TestCase):
             ]))
             self.assertFalse(mod.pack_has_valid_gm20x_acr(p_acr_oob))
 
-            # Over-budget header (>64 DEFLATE blocks) -> fails.
-            hdr_65 = make_n_block_deflate(acr_hdr, mod.GM20X_ACR_HEADER_MAX_BLOCKS + 1)
+            # ACR header DEFLATE block budget: 64 blocks pass, 65 blocks fail.
+            hdr_64 = make_n_block_deflate(acr_hdr, 64)
+            p_acr_hdr_64 = td / "acr_hdr_64.fw"
+            p_acr_hdr_64.write_bytes(mod.pack_container([
+                {
+                    "descriptor": 0x114F000,
+                    "bundle": mod.GM20X_ACR_BUNDLE,
+                    "tag": mod.GM20X_ACR_IMAGE_TAG,
+                    "decoded_size": len(acr_img),
+                    "stored_bytes": len(acr_img),
+                    "flags": 0,
+                    "stored": acr_img,
+                },
+                {
+                    "descriptor": 0x114F018,
+                    "bundle": mod.GM20X_ACR_BUNDLE,
+                    "tag": mod.GM20X_ACR_HEADER_TAG,
+                    "decoded_size": len(acr_hdr),
+                    "stored_bytes": len(hdr_64),
+                    "flags": 1,
+                    "stored": hdr_64,
+                },
+            ]))
+            self.assertTrue(mod.pack_has_valid_gm20x_acr(p_acr_hdr_64))
+
+            hdr_65 = make_n_block_deflate(acr_hdr, 65)
             p_acr_blocks = td / "acr_blocks.fw"
             p_acr_blocks.write_bytes(mod.pack_container([
                 {
@@ -463,6 +487,55 @@ class TestExtractGv100Firmware(unittest.TestCase):
                 },
             ]))
             self.assertFalse(mod.pack_has_valid_gm20x_acr(p_acr_blocks))
+
+            # ACR image DEFLATE block budget: 1024 blocks pass, 1025 blocks fail.
+            img_1024 = make_n_block_deflate(acr_img, 1024)
+            p_acr_img_1024 = td / "acr_img_1024.fw"
+            p_acr_img_1024.write_bytes(mod.pack_container([
+                {
+                    "descriptor": 0x114F000,
+                    "bundle": mod.GM20X_ACR_BUNDLE,
+                    "tag": mod.GM20X_ACR_IMAGE_TAG,
+                    "decoded_size": len(acr_img),
+                    "stored_bytes": len(img_1024),
+                    "flags": 1,
+                    "stored": img_1024,
+                },
+                {
+                    "descriptor": 0x114F018,
+                    "bundle": mod.GM20X_ACR_BUNDLE,
+                    "tag": mod.GM20X_ACR_HEADER_TAG,
+                    "decoded_size": len(acr_hdr),
+                    "stored_bytes": len(acr_hdr),
+                    "flags": 0,
+                    "stored": acr_hdr,
+                },
+            ]))
+            self.assertTrue(mod.pack_has_valid_gm20x_acr(p_acr_img_1024))
+
+            img_1025 = make_n_block_deflate(acr_img, 1025)
+            p_acr_img_1025 = td / "acr_img_1025.fw"
+            p_acr_img_1025.write_bytes(mod.pack_container([
+                {
+                    "descriptor": 0x114F000,
+                    "bundle": mod.GM20X_ACR_BUNDLE,
+                    "tag": mod.GM20X_ACR_IMAGE_TAG,
+                    "decoded_size": len(acr_img),
+                    "stored_bytes": len(img_1025),
+                    "flags": 1,
+                    "stored": img_1025,
+                },
+                {
+                    "descriptor": 0x114F018,
+                    "bundle": mod.GM20X_ACR_BUNDLE,
+                    "tag": mod.GM20X_ACR_HEADER_TAG,
+                    "decoded_size": len(acr_hdr),
+                    "stored_bytes": len(acr_hdr),
+                    "flags": 0,
+                    "stored": acr_hdr,
+                },
+            ]))
+            self.assertFalse(mod.pack_has_valid_gm20x_acr(p_acr_img_1025))
 
 
 if __name__ == "__main__":
