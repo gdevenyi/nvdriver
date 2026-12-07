@@ -1904,8 +1904,7 @@ impl WhileLoaded for Inner<'_> {
         #[cfg(nv_rs_edu_guest)]
         let _ = used;
         let mut steps = 0;
-        #[cfg_attr(nv_rs_edu_guest, allow(unused_mut))]
-        let mut runtime_quiesce_failed = false;
+        let runtime_quiesce_failed: bool;
         let graphics;
         let unloaded;
         {
@@ -1946,6 +1945,10 @@ impl WhileLoaded for Inner<'_> {
             #[cfg(not(nv_rs_edu_guest))]
             {
                 runtime_quiesce_failed = start.runtime_quiesce_failed;
+            }
+            #[cfg(nv_rs_edu_guest)]
+            {
+                runtime_quiesce_failed = false;
             }
             self.falcons_started = start.ran;
             notes.note(

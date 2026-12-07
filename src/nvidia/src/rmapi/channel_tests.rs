@@ -71,6 +71,7 @@ pub(super) struct RecordingEngine {
     ce2_runlist: Option<u32>,
     nvdec0_runlist: Option<u32>,
     unavailable_userd_block: Option<u32>,
+    pub maxwell_big_page_64k: bool,
     instances: u64,
 }
 
@@ -104,6 +105,7 @@ impl Default for RecordingEngine {
             ce2_runlist: None,
             nvdec0_runlist: None,
             unavailable_userd_block: None,
+            maxwell_big_page_64k: false,
             instances: 0,
         }
     }
@@ -134,6 +136,9 @@ impl RecordingEngine {
 impl Engine for RecordingEngine {
     fn present(&self, _: u32) -> bool {
         self.present
+    }
+    fn maxwell_pdb_big_page_64k(&self, _: u32) -> bool {
+        self.maxwell_big_page_64k
     }
     fn kernel_ids(&mut self, _: u32) -> KernelIds {
         self.kernel
@@ -9102,14 +9107,10 @@ fn retired_channel_unbind_only_fault_does_not_preempt_reused_tsg_and_live_pendin
     // Part 2: If live-group RC preemption fails, `TSG_NEW` cannot be re-scheduled while its
     // pending preemption remains unresolved (returns `BUSY_RETRY`), and once preemption succeeds
     // the retry clears the pending state and allows re-scheduling.
-    let new_ch_inst = world
-        .node
-        .classes
-        .channels
-        .channel(client, CH_NEW)
-        .unwrap()
-        .instance
-        .address;
+    let (new_ch_hw_id, new_ch_inst) = {
+        let ch = world.node.classes.channels.channel(client, CH_NEW).unwrap();
+        (ch.id, ch.instance.address)
+    };
     world.engine.fail = Some(("preempt", status::TIMEOUT));
     assert!(world
         .node
@@ -9119,16 +9120,24 @@ fn retired_channel_unbind_only_fault_does_not_preempt_reused_tsg_and_live_pendin
         .is_some());
 
     // Re-scheduling TSG_NEW while `preempt` still fails must return BUSY_RETRY without
-    // submitting the group back to the runlist.
+    // binding or enabling the replacement channel (reaping retired channels on the shared
+    // runlist is still allowed).
     world.engine.take();
     assert_eq!(
         world.control(TSG_NEW, channel::CMD_SCHEDULE, &[1, 0, 0]).0,
         status::BUSY_RETRY.0,
         "group with unresolved pending preemption must not re-schedule"
     );
+    let bind_new = format!("bind ch={new_ch_hw_id:x}");
+    let enable_new = format!("enable ch={new_ch_hw_id:x}");
     assert!(
-        !world.engine.log.iter().any(|e| e.starts_with("runlist ")),
-        "refused schedule must not stage a runlist"
+        !world
+            .engine
+            .log
+            .iter()
+            .any(|e| e.starts_with(&bind_new) || e.starts_with(&enable_new)),
+        "refused schedule must not bind or enable replacement channel {new_ch_hw_id:#x}: {:?}",
+        world.engine.log
     );
 
     // Once preemption clears, re-scheduling retries `preempt`, confirms it, and succeeds.
@@ -9148,6 +9157,96 @@ fn retired_channel_unbind_only_fault_does_not_preempt_reused_tsg_and_live_pendin
         "schedule must confirm pending preempt before re-staging: {:?}",
         world.engine.log
     );
+}
+
+#[test]
+fn gm20x_32768_entry_root_in_64k_mode_agrees_between_switch_and_new_channel() {
+    use crate::gpu::legacy_hal::chip::ChipId;
+    use crate::gpu::legacy_hal::mmu_v1;
+
+    let mut gm200 = World::bare();
+    let mut facts = GpuFacts::new(0x1200_80a1, 0x17c8_10de, 0x0000_10de, 0xa1);
+    facts.video = v100().facts.unwrap().video;
+    facts.swept = true;
+    facts.display_fuse = Some(DisplayFuse { jtag: 0xa, fuse: 0 });
+    facts.ce = gpu::CeState::Loaded(CeMapping::default_for_arch([0x120, 0, 0xa1]).unwrap());
+    gm200.node.gpus.set_facts(GPU, facts).unwrap();
+    gm200.engine.maxwell_big_page_64k = true;
+    let client = gm200.client;
+    gm200.populate(client);
+    gm200.compute_group(TSG, SHARE);
+
+    // Oversized 32,768-entry VRAM root in 64 KiB engine mode.
+    let root_addr = 0x0000_0001_2000_0000u64;
+    let num_entries = 32_768u32;
+    assert_eq!(
+        gm200.node.classes.set_page_directory(
+            client,
+            SPACE,
+            Some(PageDir {
+                address: root_addr,
+                entries: num_entries,
+                sysmem: false,
+            }),
+        ),
+        status::OK
+    );
+
+    // Encoding produced by the root-switch path (`uvm_set_page_directory`).
+    let switch_big_64k = channel::gm20x_big_page_64k_for_entries(num_entries, true);
+    assert!(switch_big_64k);
+    let rewritten_pdb = mmu_v1::encode_inst_pdb(
+        ChipId::Gm200,
+        root_addr,
+        mmu_v1::PdeAperture::VideoMemory,
+        false,
+        switch_big_64k,
+        0,
+        (1u64 << 40) - 1,
+    );
+    assert_ne!(
+        rewritten_pdb.word_200 & (1 << 11),
+        0,
+        "rewritten GM20x channel in 64 KiB mode must set PDB bit 11"
+    );
+
+    // Newly constructed GM20x channel from the same 32,768-entry root must agree on bit 11.
+    let mut gm200_params = ChannelParams::workload(0, NOTIFIER, SHARE);
+    gm200_params.userd = 0;
+    gm200_params.userd_offset = 0;
+    assert_eq!(
+        gm200
+            .alloc(
+                TSG,
+                CH0,
+                channel::CLASS_CHANNEL_MAXWELL,
+                &gm200_params.bytes()
+            )
+            .0,
+        0
+    );
+    let new_ch_inst = gm200
+        .node
+        .classes
+        .channels
+        .channel(client, CH0)
+        .unwrap()
+        .instance
+        .address;
+    let new_word_200 = gm200
+        .engine
+        .word(new_ch_inst, 0x200)
+        .expect("GM200 PDB word 0x200 written");
+    assert_eq!(
+        new_word_200 & (1 << 11),
+        rewritten_pdb.word_200 & (1 << 11),
+        "new GM20x channel and rewritten channel must agree on PDB bit 11 for a 32,768-entry root"
+    );
+
+    // Explicit 8,192-entry root conflicts with 64 KiB mode and yields false (`128 KiB`),
+    // while 32,768 entries in 128 KiB mode keeps bit 11 clear on both paths.
+    assert!(!channel::gm20x_big_page_64k_for_entries(8_192, true));
+    assert!(!channel::gm20x_big_page_64k_for_entries(num_entries, false));
 }
 
 /// The record of the original (`tools/check_rmapi_channel_binary.py`). Until that record

@@ -52,6 +52,21 @@ pub const fn is_maxwell_channel_class(class: u32) -> bool {
     matches!(class, CLASS_CHANNEL_KEPLER_B | CLASS_CHANNEL_MAXWELL)
 }
 
+/// Derives GM20x PDB bit 11 (`big_page_64k`) consistently for both root switches
+/// (`uvm_set_page_directory`) and channel construction (`build_channel`):
+/// - `8_192` entries explicitly selects 128 KiB big pages (`false`).
+/// - `16_384` entries explicitly selects 64 KiB big pages (`true`).
+/// - `0` (unspecified) or oversized buffers (`> 16_384`, e.g. `32_768`) inherit
+///   `engine_big_page_64k` so both paths encode the exact same bit 11.
+#[inline]
+pub const fn gm20x_big_page_64k_for_entries(entries: u32, engine_big_page_64k: bool) -> bool {
+    match entries {
+        8_192 => false,
+        16_384 => true,
+        _ => engine_big_page_64k,
+    }
+}
+
 #[inline]
 pub const fn is_legacy_8b_channel_class(class: u32) -> bool {
     matches!(
@@ -2606,14 +2621,12 @@ impl<A: RmAlloc> Table<A> {
         let maxwell_v1 = is_maxwell_channel_class(physical.class);
         let base = if maxwell_v1 {
             // GM10x (`0xa16f`, `_nv040835rm`) never sets PDB bit 11; GM20x (`0xb06f`,
-            // `_nv040836rm`) derives 64 KiB big-page selection from an explicit root's entry
-            // count (`16_384` vs `8_192`), falling back to engine state only when unspecified.
+            // `_nv040836rm`) uses the same entry-count/engine geometry rule as root switches.
             let big_page_64k = physical.class == CLASS_CHANNEL_MAXWELL
-                && if physical.directory.entries != 0 {
-                    physical.directory.entries == 16_384
-                } else {
-                    engine.maxwell_pdb_big_page_64k(gpu)
-                };
+                && gm20x_big_page_64k_for_entries(
+                    physical.directory.entries,
+                    engine.maxwell_pdb_big_page_64k(gpu),
+                );
             PdbWords::new_v1(&physical.directory, big_page_64k)
         } else {
             PdbWords::new(&physical.directory, physical.space.space.fault_capable)

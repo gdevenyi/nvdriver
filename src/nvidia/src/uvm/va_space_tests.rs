@@ -130,11 +130,14 @@ impl Mock {
     fn retire_kept_tree(&mut self, token: u64) {
         self.trees.retain(|tree| tree.token != token);
         let mut freed = Vec::new();
+        let active_pools = &self.active_pools;
         self.retained_pool_entries
             .retain_mut(|(pool_id, pool_base, pending)| {
                 pending.retain(|&t| t != token);
                 if pending.is_empty() {
-                    freed.push((*pool_id, *pool_base));
+                    if !active_pools.iter().any(|&(id, _)| id == *pool_id) {
+                        freed.push((*pool_id, *pool_base));
+                    }
                     return false;
                 }
                 true
@@ -225,11 +228,14 @@ impl Backend for Mock {
         self.log.push(format!("destroy_gpu_va_space {token:x}"));
         self.trees.retain(|tree| tree.token != token);
         let mut freed = Vec::new();
+        let active_pools = &self.active_pools;
         self.retained_pool_entries
             .retain_mut(|(pool_id, pool_base, pending)| {
                 pending.retain(|&t| t != token);
                 if pending.is_empty() {
-                    freed.push((*pool_id, *pool_base));
+                    if !active_pools.iter().any(|&(id, _)| id == *pool_id) {
+                        freed.push((*pool_id, *pool_base));
+                    }
                     return false;
                 }
                 true
@@ -574,6 +580,7 @@ impl Backend for Mock {
             return Err(Unavailable("tlb-invalidate-failed"));
         }
         let mut freed = Vec::new();
+        let active_pools = &self.active_pools;
         self.retained_pool_entries
             .retain_mut(|(pool_id, pool_base, pending)| {
                 let matches = *pool_base == base
@@ -584,7 +591,9 @@ impl Backend for Mock {
                 if matches {
                     pending.retain(|&t| t != token);
                     if pending.is_empty() {
-                        freed.push((*pool_id, *pool_base));
+                        if !active_pools.iter().any(|&(id, _)| id == *pool_id) {
+                            freed.push((*pool_id, *pool_base));
+                        }
                         return false;
                     }
                 }

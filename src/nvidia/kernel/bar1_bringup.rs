@@ -815,23 +815,39 @@ pub(crate) fn run_runtime_hold(
         None
     };
     if teardown_confirmed {
+        let mut cleanup_ok = true;
         if let Some(va) = mapped_va {
-            let _ = space.unmap(&mut io, plan, va);
+            if space.unmap(&mut io, plan, va).is_err() {
+                cleanup_ok = false;
+            }
         }
-        if space.root().is_some() {
-            let _ = space.destroy(&mut io, plan);
+        if space.root().is_some() && space.destroy(&mut io, plan).is_err() {
+            cleanup_ok = false;
         }
-        let _ = bar1_setup::unbind(&mut io);
+        if bar1_setup::unbind(&mut io).is_err() {
+            cleanup_ok = false;
+        }
         space.unbound();
         for slot in 0..io.placed {
             let offset = u64::from(BAR2_BASE_RUNTIME) + u64::from(slot) * PAGE;
-            if let Ok(at) = plan.entry_offset(offset) {
-                let _ = bar1_setup::Io::bar2_write64(&mut io, at, bar2_setup::SPARSE_PTE);
+            match plan.entry_offset(offset) {
+                Ok(at) => {
+                    if bar1_setup::Io::bar2_write64(&mut io, at, bar2_setup::SPARSE_PTE).is_err() {
+                        cleanup_ok = false;
+                    }
+                }
+                Err(_) => cleanup_ok = false,
             }
         }
-        if io.placed != 0 {
-            let _ = bar2_setup::flush_page_read(&mut io, plan)
-                .and_then(|()| bar2_setup::invalidate_bar(&mut io, plan));
+        if io.placed != 0
+            && bar2_setup::flush_page_read(&mut io, plan)
+                .and_then(|()| bar2_setup::invalidate_bar(&mut io, plan))
+                .is_err()
+        {
+            cleanup_ok = false;
+        }
+        if !cleanup_ok {
+            hold_completed = false;
         }
     }
     hold_completed

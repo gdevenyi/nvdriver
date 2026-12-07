@@ -169,15 +169,29 @@ impl SysmemPageTree {
 
     fn keeps_memory(&self) -> bool {
         self.hold.keeps_memory()
-            || !self.pending_external_unmaps.is_empty()
+            || self.pending_external_unmaps.iter().any(|e| e.1 != 0)
             || self.external_unmap_overflow
     }
 
+    /// Pre-reserves space for one pending external-unmap range BEFORE clearing PTEs so
+    /// tracking a failed TLB invalidation (or splitting an interior retry) cannot fail with
+    /// OOM after PTEs have already been cleared.
+    fn reserve_pending_external_unmap_slot(&mut self) -> bool {
+        if self.pending_external_unmaps.iter().any(|e| e.1 == 0) {
+            return true;
+        }
+        self.pending_external_unmaps.reserve_one()
+    }
+
     fn record_pending_external_unmap(&mut self, base: u64, length: u64) {
+        if length == 0 {
+            return;
+        }
+        let end = base.saturating_add(length);
         if self
             .pending_external_unmaps
             .iter()
-            .any(|&(b, l)| b == base && l == length)
+            .any(|&(b, l)| l != 0 && b <= base && b.saturating_add(l) >= end)
         {
             return;
         }
@@ -194,20 +208,46 @@ impl SysmemPageTree {
         }
     }
 
+    /// Subtracts `[base, base + length)` from every overlapping pending external-unmap range
+    /// (splitting interior subranges into left/right tails) so partial retries clear the hold
+    /// once all subranges confirm, without disturbing any independent `self.hold`.
     fn clear_pending_external_unmap(&mut self, base: u64, length: u64) {
+        if length == 0 {
+            return;
+        }
         let end = base.saturating_add(length);
-        let mut any_remaining = false;
-        for slot in self.pending_external_unmaps.iter_mut() {
-            if slot.1 == 0 {
+        let len = self.pending_external_unmaps.len();
+        for i in 0..len {
+            let (s0, s_len) = self.pending_external_unmaps.as_slice()[i];
+            if s_len == 0 {
                 continue;
             }
-            let s_end = slot.0.saturating_add(slot.1);
-            if slot.0 >= base && s_end <= end {
-                *slot = (0, 0);
+            let s1 = s0.saturating_add(s_len);
+            if s1 <= base || s0 >= end {
+                continue;
+            }
+            if s0 >= base && s1 <= end {
+                self.pending_external_unmaps.as_mut_slice()[i] = (0, 0);
+            } else if s0 < base && s1 > end {
+                let left = (s0, base - s0);
+                let right = (end, s1 - end);
+                if let Some(empty) = self
+                    .pending_external_unmaps
+                    .iter_mut()
+                    .find(|e| e.1 == 0)
+                {
+                    *empty = right;
+                    self.pending_external_unmaps.as_mut_slice()[i] = left;
+                } else if self.pending_external_unmaps.push(right).is_some() {
+                    self.pending_external_unmaps.as_mut_slice()[i] = left;
+                }
+            } else if s0 < base {
+                self.pending_external_unmaps.as_mut_slice()[i] = (s0, base - s0);
             } else {
-                any_remaining = true;
+                self.pending_external_unmaps.as_mut_slice()[i] = (end, s1 - end);
             }
         }
+        let any_remaining = self.pending_external_unmaps.iter().any(|e| e.1 != 0);
         if !any_remaining {
             self.pending_external_unmaps.clear_and_free();
         }
@@ -2142,6 +2182,18 @@ impl Backend for KernelUvmBackend {
             } else {
                 None
             };
+            // Pre-reserve a tracking slot BEFORE clearing PTEs so recording an unconfirmed
+            // TLB invalidation (or splitting an interior partial retry) cannot OOM after PTEs
+            // are already cleared.
+            if !tree.reserve_pending_external_unmap_slot() {
+                if let Some(res) = pin_res {
+                    unsafe { rmapi_node::release_uvm_quarantine_pin(res) };
+                }
+                return Err(ExternalUnmapFailure {
+                    error: Unavailable("external-unmap-track-nomem"),
+                    ptes_cleared: false,
+                });
+            }
             tree.unmap_range(base, length);
             if !unsafe { flush_tree_tlb(tree) } {
                 if let Some(res) = pin_res {
@@ -2875,6 +2927,7 @@ impl Backend for KernelUvmBackend {
         let mut allocated = 0usize;
         let mut failed = false;
         let mut mapped_eager_any = false;
+        let mut has_on_demand_tree = false;
         // Choose eager vs on-demand managed mapping per participating tree so Maxwell
         // (`v1_big_shift != 0`) and any GPU without its own enabled replayable fault buffer
         // always install GPU PTEs eagerly even when another GPU in the system supports faults.
@@ -2886,6 +2939,12 @@ impl Backend for KernelUvmBackend {
                         rmapi_node::is_replayable_fault_buffer_enabled_for_gpu(tree.gpu_id)
                     })
         };
+        for tree in trees.iter() {
+            if takes_owner_mappings(tree, owner) && !tree_eager(tree) {
+                has_on_demand_tree = true;
+                break;
+            }
+        }
         // Phase 1: allocate all backing host pages and program GPU PTEs BEFORE inserting
         // any page into the CPU VMA so any allocation or GPU-mapping failure leaves zero
         // CPU PTEs in the VMA.
@@ -2993,7 +3052,7 @@ impl Backend for KernelUvmBackend {
             pending_tree_mask: 0,
             pending_tree_overflow: false,
         };
-        if on_demand {
+        if has_on_demand_tree {
             unsafe { nv_rs_uvm_fault_poll_start() };
         }
         Ok(status::OK)

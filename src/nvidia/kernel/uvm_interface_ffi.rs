@@ -1367,6 +1367,7 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_channel_allocate(
                         iface.tsg_hw_info(tsg)
                     {
                         if pde3 != 0 && pde0 != 0 {
+                            let chan_inc = iface.channel_gpu_incarnation(h).map_or(0, |(_, i)| i);
                             let (Some(gpfifo_va), Some(hw_chid)) = (
                                 iface.alloc_internal_gpu_va(gpfifo_bytes, 0x1000),
                                 iface.channel_hw_chid(h),
@@ -1375,6 +1376,33 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_channel_allocate(
                                 return nv_rs_core::uvm::interface_dispatch::NV_ERR_INSUFFICIENT_RESOURCES
                                     .0;
                             };
+                            // Hold `nv_rs_rmapi_node_lock` (strict lock order:
+                            // `nv_rs_rm_api_lock` -> `nv_rs_rmapi_node_lock`) from attachment
+                            // validation through GPFIFO map, CE bind, and runlist submission so
+                            // a concurrent GPU unregister/rebind cannot replace the engine for
+                            // `gpu_id` and receive a stale attachment's runlist.
+                            #[cfg(not(nv_rs_edu_guest))]
+                            unsafe extern "C" {
+                                fn nv_rs_rmapi_node_lock();
+                                fn nv_rs_rmapi_node_unlock();
+                            }
+                            #[cfg(not(nv_rs_edu_guest))]
+                            nv_rs_rmapi_node_lock();
+                            #[cfg(not(nv_rs_edu_guest))]
+                            let stale_attachment = chan_inc != 0
+                                && (crate::rmapi_node::current_gpu_incarnation(gpu_id) != chan_inc
+                                    || crate::rmapi_node::is_gpu_incarnation_frozen_locked(
+                                        gpu_id, chan_inc,
+                                    ));
+                            #[cfg(nv_rs_edu_guest)]
+                            let stale_attachment = false;
+                            if stale_attachment {
+                                #[cfg(not(nv_rs_edu_guest))]
+                                nv_rs_rmapi_node_unlock();
+                                iface.release_internal_gpu_va(gpfifo_va, gpfifo_bytes);
+                                let _ = iface.channel_destroy(h);
+                                return NvStatus(0x33).0;
+                            }
                             match crate::rmapi_node::uvm_hw_map_range(
                                 gpu_id,
                                 pde3,
@@ -1386,6 +1414,8 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_channel_allocate(
                             ) {
                                 crate::rmapi_node::UvmMapOutcome::Ok => {}
                                 crate::rmapi_node::UvmMapOutcome::FailedRolledBack => {
+                                    #[cfg(not(nv_rs_edu_guest))]
+                                    nv_rs_rmapi_node_unlock();
                                     iface.release_internal_gpu_va(gpfifo_va, gpfifo_bytes);
                                     let _ = iface.channel_destroy(h);
                                     return NvStatus(0x33).0;
@@ -1393,6 +1423,8 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_channel_allocate(
                                 crate::rmapi_node::UvmMapOutcome::FailedUnconfirmedRollback {
                                     ..
                                 } => {
+                                    #[cfg(not(nv_rs_edu_guest))]
+                                    nv_rs_rmapi_node_unlock();
                                     // Record `(gpfifo_va, gpfifo_bytes)` in GPU-scoped quarantine
                                     // so confirmed GPU quiescence returns the VA span while 0x65
                                     // tells the C bridge to quarantine `gpfifo_cpu` until quiescence.
@@ -1418,15 +1450,16 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_channel_allocate(
                                 );
                                 iface.channel_set_hw_gpfifo(h, gpfifo_va, gpfifo_bytes, pde3, pde0);
                                 let scratch = &mut *ptr::addr_of_mut!(UVM_RUNLIST_SCRATCH);
-                                let inc = iface.channel_gpu_incarnation(h).map_or(0, |(_, i)| i);
                                 let n = iface.collect_runlist_channels_for_incarnation(
-                                    gpu_id, inc, runlist, scratch,
+                                    gpu_id, chan_inc, runlist, scratch,
                                 );
                                 let submit_st = crate::rmapi_node::uvm_hw_submit_ce_runlist(
                                     gpu_id,
                                     runlist,
                                     &scratch[..n],
                                 );
+                                #[cfg(not(nv_rs_edu_guest))]
+                                nv_rs_rmapi_node_unlock();
                                 if submit_st != NvStatus::OK {
                                     let cleanup_st = destroy_channel_hw(iface, h);
                                     return if cleanup_st == NvStatus::OK.0 {
@@ -1451,6 +1484,8 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_channel_allocate(
                                     gpfifo_va,
                                     gpfifo_bytes,
                                 );
+                                #[cfg(not(nv_rs_edu_guest))]
+                                nv_rs_rmapi_node_unlock();
                                 return match unmap {
                                     crate::rmapi_node::UvmMapOutcome::Ok => {
                                         let _ = iface.channel_destroy(h);

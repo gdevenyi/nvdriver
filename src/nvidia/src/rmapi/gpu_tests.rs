@@ -5664,6 +5664,12 @@ fn dma_map_second_quarantine_pin_alloc_fault_restores_and_returns_slot() {
         "pin_export OOM must roll back the newly inserted VA-table entry"
     );
     assert_eq!(node.classes.memory.export_pin_count(), pins_before);
+    assert!(
+        !node
+            .classes
+            .has_zero_size_dma_reservation(cl, virt_space, fresh_va),
+        "pin_export OOM must cancel the zero-size dma_maps reservation for the fresh key"
+    );
 
     // Confirm `prev_h` is still the recorded owner at `fixed_va`, and
     // conflicting overlap at `fixed_va + 0x1000` is STILL rejected with INVALID_ARGUMENT.
@@ -22876,7 +22882,9 @@ mod pr10_tests {
                 .count()
         };
 
-        // Control: dynamic map through A's Subdevice, then fixed remap through Device A.
+        // Control: dynamic map through A's Subdevice, then fixed remap through Device A must
+        // target Device A's PDB on BOTH requests and keep ONE ledger record.
+        eng.sysmem_maps.clear();
         let mut ctrl_map = [0u8; 0x40];
         ctrl_map[0..4].copy_from_slice(&cl.to_le_bytes());
         ctrl_map[4..8].copy_from_slice(&sub_a.to_le_bytes());
@@ -22896,6 +22904,12 @@ mod pr10_tests {
             0
         );
         let ctrl_va = u64::from_le_bytes(ctrl_map[0x30..0x38].try_into().unwrap());
+        assert!(
+            !eng.sysmem_maps.is_empty() && eng.sysmem_maps.iter().all(|m| m.1 == pdb_a),
+            "dynamic map via sub_a of Device A's DMA object must target Device A's PDB {pdb_a:#x}: {:?}",
+            eng.sysmem_maps
+        );
+        eng.sysmem_maps.clear();
         let mut ctrl_remap = [0u8; 0x40];
         ctrl_remap[0..4].copy_from_slice(&cl.to_le_bytes());
         ctrl_remap[4..8].copy_from_slice(&dev_a.to_le_bytes());
@@ -22916,11 +22930,16 @@ mod pr10_tests {
             ),
             0
         );
+        assert!(
+            !eng.sysmem_maps.is_empty() && eng.sysmem_maps.iter().all(|m| m.1 == pdb_a),
+            "fixed remap via dev_a must target Device A's PDB {pdb_a:#x}: {:?}",
+            eng.sysmem_maps
+        );
         assert_eq!(count_mappings(&node, mem_ctrl, ctrl_va), 1);
 
-        // Regression case: dynamic map through B's Subdevice (DMA object under A), then fixed
-        // remap of the same handle and range through Device A must target Device A's PDB on BOTH
-        // requests and keep ONE ledger record.
+        // Cross-device subdevice selector: `sub_b` belongs to Device B while `dma_a` belongs to
+        // Device A (distinct default spaces). `map_memory_dma` normalizes `sub_b` -> `dev_b` and
+        // rejects the mismatched selector with `INVALID_ARGUMENT` BEFORE programming any PTEs.
         eng.sysmem_maps.clear();
         let mut cross_map = [0u8; 0x40];
         cross_map[0..4].copy_from_slice(&cl.to_le_bytes());
@@ -22928,55 +22947,35 @@ mod pr10_tests {
         cross_map[8..12].copy_from_slice(&dma_a.to_le_bytes());
         cross_map[12..16].copy_from_slice(&mem_cross.to_le_bytes());
         cross_map[0x18..0x20].copy_from_slice(&0x2000u64.to_le_bytes());
+        let call = crate::rmapi::node::Call {
+            caller: who,
+            escape: 0x57,
+            control_node: true,
+        };
+        let mut writes = crate::rmapi::client::UserWrites::default();
         assert_eq!(
-            run_escape(
-                &mut node,
+            node.execute_full(
                 &mut os,
                 &mut eng,
-                who,
-                0x57,
+                &call,
                 &mut cross_map,
-                &mut []
+                &mut [],
+                &mut [],
+                &mut writes
             ),
             0
         );
-        let cross_va = u64::from_le_bytes(cross_map[0x30..0x38].try_into().unwrap());
-        assert!(
-            !eng.sysmem_maps.is_empty() && eng.sysmem_maps.iter().all(|m| m.1 == pdb_a),
-            "dynamic map via sub_b of Device A's DMA object must target Device A's PDB {pdb_a:#x}: {:?}",
-            eng.sysmem_maps
-        );
-        eng.sysmem_maps.clear();
-        let mut cross_remap = [0u8; 0x40];
-        cross_remap[0..4].copy_from_slice(&cl.to_le_bytes());
-        cross_remap[4..8].copy_from_slice(&dev_a.to_le_bytes());
-        cross_remap[8..12].copy_from_slice(&dma_a.to_le_bytes());
-        cross_remap[12..16].copy_from_slice(&mem_cross.to_le_bytes());
-        cross_remap[0x18..0x20].copy_from_slice(&0x2000u64.to_le_bytes());
-        cross_remap[0x20..0x24].copy_from_slice(&0x0000_8000u32.to_le_bytes());
-        cross_remap[0x30..0x38].copy_from_slice(&cross_va.to_le_bytes());
         assert_eq!(
-            run_escape(
-                &mut node,
-                &mut os,
-                &mut eng,
-                who,
-                0x57,
-                &mut cross_remap,
-                &mut []
-            ),
-            0
+            u32::from_le_bytes(cross_map[0x38..0x3c].try_into().unwrap()),
+            status::INVALID_ARGUMENT.0,
+            "mismatched subdevice selector (sub_b for Device A's DMA object) must be rejected"
         );
         assert!(
-            !eng.sysmem_maps.is_empty() && eng.sysmem_maps.iter().all(|m| m.1 == pdb_a),
-            "fixed remap via dev_a must target Device A's PDB {pdb_a:#x}: {:?}",
+            eng.sysmem_maps.is_empty(),
+            "rejected cross-device subdevice map must not program PTEs: {:?}",
             eng.sysmem_maps
         );
-        assert_eq!(
-            count_mappings(&node, mem_cross, cross_va),
-            1,
-            "mapping via B's Subdevice and remapping via Device A must keep a single dma_mappings record"
-        );
+        assert_eq!(count_mappings(&node, mem_cross, 0), 0);
     }
 
     #[test]
@@ -23285,5 +23284,357 @@ mod pr10_tests {
         assert_eq!(os.freed_pages, vec![0xF202]);
         assert!(classes.memory.has_backing_ref(gpu_id, b1));
         assert!(!classes.memory.has_backing_ref(gpu_id, b2));
+    }
+
+    #[test]
+    fn frozen_prior_incarnation_pending_record_does_not_demote_live_replacement_mapping() {
+        use crate::rmapi::gpu::{DmaMapRecord, GpuClasses};
+        use crate::rmapi::memory;
+
+        let mut classes: GpuClasses<16> = GpuClasses::new();
+        let gpu_id = 0x1762u32;
+        let va = 0x1_0000_0000u64;
+        let pdb = 0x4400_0000u64;
+        let b_live = memory::Backing::System {
+            pages: 0xAAAA_0001,
+            contiguous: false,
+            cache: 0,
+            gpu_cacheable: false,
+            shared: false,
+            kernel_mapped: false,
+        };
+
+        // Replacement incarnation 2 establishes a live mapping at `va`.
+        classes.memory.set_gpu_incarnation(gpu_id, 2);
+        assert!(classes
+            .record_dma_map(DmaMapRecord {
+                client: 0x10,
+                dma: 0x20,
+                memory: 0x30,
+                resolved_mem: 0x30,
+                gpu: gpu_id,
+                gpu_incarnation: 2,
+                space_pdb: pdb,
+                space_id: 7,
+                va,
+                size: 0x2000,
+                phys_gpu: gpu_id,
+                phys_size: 0x2000,
+                phys_backing: memory::PhysBacking::from_backing(b_live),
+                pending_cleanup: false,
+                permanently_frozen: false,
+                hw_mapped: true,
+                dma_sparse: false,
+            })
+            .is_ok());
+
+        // Freeing a frozen prior-incarnation (inc 1) sparse reservation overlapping `va` inserts
+        // an orphan pending record stamped with inc 1: must NOT demote inc 2's live mapping!
+        assert!(classes
+            .record_dma_map(DmaMapRecord {
+                client: 0,
+                dma: 0,
+                memory: 0,
+                resolved_mem: 0,
+                gpu: gpu_id,
+                gpu_incarnation: 1,
+                space_pdb: pdb,
+                space_id: 7,
+                va,
+                size: 0x2000,
+                phys_gpu: gpu_id,
+                phys_size: 0,
+                phys_backing: None,
+                pending_cleanup: true,
+                permanently_frozen: true,
+                hw_mapped: true,
+                dma_sparse: true,
+            })
+            .is_ok());
+
+        let live = classes
+            .find_dma_map_for_space(
+                0x10,
+                0x20,
+                0x30,
+                va,
+                gpu_id,
+                memory::DmaRoot::SharedPdb(pdb),
+                7,
+            )
+            .expect("inc 2 live mapping must remain live and findable by explicit unmap");
+        assert!(!live.pending_cleanup);
+        assert_eq!(live.gpu_incarnation, 2);
+        assert_eq!(live.client, 0x10);
+        assert_eq!(live.dma, 0x20);
+    }
+
+    #[test]
+    fn unmap_memory_dma_succeeds_after_page_directory_rebind() {
+        let mut node = Box::new(Node::new());
+        let gpu_id = 0x1763u32;
+        node.gpus.add(ga106(0, gpu_id)).unwrap();
+        node.gpu_open(0).unwrap();
+        let who = caller(108, false, 1);
+        let mut os = TestOs::default();
+        let mut eng = TestEngine::active();
+
+        let cl = root(&mut node, &who);
+        let (st, dev) = alloc(&mut node, &who, cl, CLASS_DEVICE, &device_block(cl));
+        assert_eq!(st, 0);
+        let pdb_old = 0x1110_0000u64;
+        let pdb_new = 0x2220_0000u64;
+        assert_eq!(
+            node.classes.set_device_default_directory(
+                cl,
+                dev,
+                Some(crate::rmapi::channel::PageDir {
+                    address: pdb_old,
+                    entries: 512,
+                    sysmem: false,
+                }),
+            ),
+            status::OK
+        );
+        let mut v_params = [0u8; 24];
+        v_params[8..16].copy_from_slice(&0x1_0000_0000u64.to_le_bytes());
+        let dma = 0x7701u32;
+        assert_eq!(
+            alloc_with(
+                &mut node,
+                &mut os,
+                &mut eng,
+                who,
+                cl,
+                dev,
+                dma,
+                0x70,
+                &mut v_params
+            ),
+            0
+        );
+        let mut sys_p = [0u8; memory::PARAMS];
+        sys_p[0..4].copy_from_slice(&1u32.to_le_bytes());
+        sys_p[24..28].copy_from_slice(&(2u32 << 25).to_le_bytes());
+        sys_p[64..72].copy_from_slice(&0x2000u64.to_le_bytes());
+        let mem = 0x7702u32;
+        assert_eq!(
+            alloc_with(&mut node, &mut os, &mut eng, who, cl, dev, mem, 0x3e, &mut sys_p),
+            0
+        );
+
+        let mut map_top = [0u8; 0x40];
+        map_top[0..4].copy_from_slice(&cl.to_le_bytes());
+        map_top[4..8].copy_from_slice(&dev.to_le_bytes());
+        map_top[8..12].copy_from_slice(&dma.to_le_bytes());
+        map_top[12..16].copy_from_slice(&mem.to_le_bytes());
+        map_top[0x18..0x20].copy_from_slice(&0x2000u64.to_le_bytes());
+        assert_eq!(
+            run_escape(
+                &mut node,
+                &mut os,
+                &mut eng,
+                who,
+                0x57,
+                &mut map_top,
+                &mut []
+            ),
+            0
+        );
+        let va = u64::from_le_bytes(map_top[0x30..0x38].try_into().unwrap());
+
+        // Rebind the device's page directory while the live mapping still exists under `pdb_old`.
+        assert_eq!(
+            node.classes.set_device_default_directory(
+                cl,
+                dev,
+                Some(crate::rmapi::channel::PageDir {
+                    address: pdb_new,
+                    entries: 512,
+                    sysmem: false,
+                }),
+            ),
+            status::OK
+        );
+
+        eng.unmaps.clear();
+        let mut unmap_top = [0u8; 0x30];
+        unmap_top[0..4].copy_from_slice(&cl.to_le_bytes());
+        unmap_top[4..8].copy_from_slice(&dev.to_le_bytes());
+        unmap_top[8..12].copy_from_slice(&dma.to_le_bytes());
+        unmap_top[12..16].copy_from_slice(&mem.to_le_bytes());
+        unmap_top[24..32].copy_from_slice(&va.to_le_bytes());
+        unmap_top[32..40].copy_from_slice(&0x2000u64.to_le_bytes());
+        assert_eq!(
+            run_escape(
+                &mut node,
+                &mut os,
+                &mut eng,
+                who,
+                0x58,
+                &mut unmap_top,
+                &mut []
+            ),
+            0
+        );
+        assert_eq!(
+            eng.unmaps.last(),
+            Some(&(gpu_id, pdb_old, va, 0x2000)),
+            "unmap after PDB rebind must unmap under the mapping's stored root {pdb_old:#x}"
+        );
+        assert!(
+            node.classes.find_dma_map(cl, dma, mem, va).is_none(),
+            "rebound mapping record must be consumed"
+        );
+        assert!(
+            !node
+                .classes
+                .memory
+                .dma_mappings
+                .iter()
+                .flatten()
+                .any(|m| m.client == cl && m.dma == dma && m.base == va),
+            "rebound mapping's VA row must be removed"
+        );
+    }
+
+    #[test]
+    fn unmap_on_second_gpu_with_shared_zero_pdb_preserves_first_gpu_va_row() {
+        let mut node = Box::new(Node::new());
+        let mut g0 = v100(0);
+        g0.card.gpu_id = 0x1001;
+        let mut g1 = v100(1);
+        g1.card.pci_info.bus = 0xb4;
+        g1.card.gpu_id = 0x1002;
+        node.gpus.add(g0).unwrap();
+        node.gpus.add(g1).unwrap();
+        node.gpu_open(0).unwrap();
+        node.gpu_open(1).unwrap();
+        let who = caller(109, false, 0b11);
+        let mut os = TestOs::default();
+        let mut eng = TestEngine::active();
+
+        let cl = root(&mut node, &who);
+        let mut dev0_p = device_block(cl);
+        dev0_p[0..4].copy_from_slice(&0u32.to_le_bytes());
+        let (st0, dev0) = alloc(&mut node, &who, cl, CLASS_DEVICE, &dev0_p);
+        assert_eq!(st0, 0);
+        let mut dev1_p = device_block(cl);
+        dev1_p[0..4].copy_from_slice(&1u32.to_le_bytes());
+        let (st1, dev1) = alloc(&mut node, &who, cl, CLASS_DEVICE, &dev1_p);
+        assert_eq!(st1, 0);
+
+        let mut v_params = [0u8; 24];
+        v_params[8..16].copy_from_slice(&0x1_0000_0000u64.to_le_bytes());
+        let dma0 = 0x7801u32;
+        let dma1 = 0x7802u32;
+        assert_eq!(
+            alloc_with(
+                &mut node,
+                &mut os,
+                &mut eng,
+                who,
+                cl,
+                dev0,
+                dma0,
+                0x70,
+                &mut v_params
+            ),
+            0
+        );
+        assert_eq!(
+            alloc_with(
+                &mut node,
+                &mut os,
+                &mut eng,
+                who,
+                cl,
+                dev1,
+                dma1,
+                0x70,
+                &mut v_params
+            ),
+            0
+        );
+        let mut sys_p = [0u8; memory::PARAMS];
+        sys_p[0..4].copy_from_slice(&1u32.to_le_bytes());
+        sys_p[24..28].copy_from_slice(&(2u32 << 25).to_le_bytes());
+        sys_p[64..72].copy_from_slice(&0x2000u64.to_le_bytes());
+        let mem0 = 0x7811u32;
+        let mem1 = 0x7812u32;
+        assert_eq!(
+            alloc_with(&mut node, &mut os, &mut eng, who, cl, dev0, mem0, 0x3e, &mut sys_p),
+            0
+        );
+        assert_eq!(
+            alloc_with(&mut node, &mut os, &mut eng, who, cl, dev1, mem1, 0x3e, &mut sys_p),
+            0
+        );
+
+        // Map the exact same fixed VA on both GPUs under default pre-GSP `SharedPdb(0)`.
+        let va = 0x10_0000_0000u64;
+        for (dev, dma, mem) in [(dev0, dma0, mem0), (dev1, dma1, mem1)] {
+            let mut map_top = [0u8; 0x40];
+            map_top[0..4].copy_from_slice(&cl.to_le_bytes());
+            map_top[4..8].copy_from_slice(&dev.to_le_bytes());
+            map_top[8..12].copy_from_slice(&dma.to_le_bytes());
+            map_top[12..16].copy_from_slice(&mem.to_le_bytes());
+            map_top[0x18..0x20].copy_from_slice(&0x2000u64.to_le_bytes());
+            map_top[0x20..0x24].copy_from_slice(&0x0000_8000u32.to_le_bytes());
+            map_top[0x30..0x38].copy_from_slice(&va.to_le_bytes());
+            assert_eq!(
+                run_escape(
+                    &mut node,
+                    &mut os,
+                    &mut eng,
+                    who,
+                    0x57,
+                    &mut map_top,
+                    &mut []
+                ),
+                0
+            );
+        }
+
+        // Unmap GPU 1's mapping with `memory == 0` (offset-only) or explicit handle; GPU 0's VA
+        // row must stay intact even though both GPUs share `DmaRoot::SharedPdb(0)` at `va`.
+        let mut unmap1 = [0u8; 0x30];
+        unmap1[0..4].copy_from_slice(&cl.to_le_bytes());
+        unmap1[4..8].copy_from_slice(&dev1.to_le_bytes());
+        unmap1[8..12].copy_from_slice(&dma1.to_le_bytes());
+        unmap1[12..16].copy_from_slice(&mem1.to_le_bytes());
+        unmap1[24..32].copy_from_slice(&va.to_le_bytes());
+        unmap1[32..40].copy_from_slice(&0x2000u64.to_le_bytes());
+        assert_eq!(
+            run_escape(
+                &mut node,
+                &mut os,
+                &mut eng,
+                who,
+                0x58,
+                &mut unmap1,
+                &mut []
+            ),
+            0
+        );
+        assert!(
+            node.classes
+                .memory
+                .dma_mappings
+                .iter()
+                .flatten()
+                .any(|m| m.client == cl && m.gpu == 0x1001 && m.dma == dma0 && m.base == va),
+            "unmapping GPU 1 must preserve GPU 0's VA row under SharedPdb(0)"
+        );
+        assert!(
+            !node
+                .classes
+                .memory
+                .dma_mappings
+                .iter()
+                .flatten()
+                .any(|m| m.client == cl && m.gpu == 0x1002 && m.dma == dma1 && m.base == va),
+            "GPU 1's VA row must be removed"
+        );
     }
 }

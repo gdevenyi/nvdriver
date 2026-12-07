@@ -3261,8 +3261,15 @@ impl LiveEngine {
                 return SetPageDirOutcome::Unsupported;
             }
             let root_bytes = self.maxwell_v1_root_bytes();
-            if u64::from(num_entries).saturating_mul(8) < root_bytes {
-                // Reject undersized destination roots BEFORE quiescing channels or writing VRAM.
+            let engine_big_64k = self.maxwell_v1_big_shift() == 16;
+            if u64::from(num_entries).saturating_mul(8) < root_bytes
+                || nv_rs_core::rmapi::channel::gm20x_big_page_64k_for_entries(
+                    num_entries,
+                    engine_big_64k,
+                ) != engine_big_64k
+            {
+                // Reject undersized destination roots OR roots whose explicit entry count
+                // conflicts with the engine's live big-page geometry BEFORE quiescing channels.
                 return SetPageDirOutcome::InvalidArg;
             }
             let gpu_id = self.gpu_id;
@@ -3440,7 +3447,10 @@ impl LiveEngine {
                 }
                 off += 8;
             }
-            let big_64k = self.maxwell_v1_big_shift() == 16;
+            let big_64k = nv_rs_core::rmapi::channel::gm20x_big_page_64k_for_entries(
+                num_entries,
+                self.maxwell_v1_big_shift() == 16,
+            );
             let new_pdb = mmu_v1::encode_inst_pdb(
                 chip,
                 new_pde3,

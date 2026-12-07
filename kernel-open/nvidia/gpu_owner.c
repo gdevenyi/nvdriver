@@ -91,7 +91,7 @@ static bool runtime_engines = false;
 static bool runtime_engines = true;
 #endif
 module_param(runtime_engines, bool, 0400);
-MODULE_PARM_DESC(runtime_engines, "Run faithful first-open stages through Level 9 + BAR1 and keep engines live across RM API / UVM sessions (default: 1); tears down on remove");
+MODULE_PARM_DESC(runtime_engines, "Run faithful first-open stages through Level 9 + BAR1 and keep engines live across RM API / UVM sessions (default: 1); tears down on remove. On dedicated-USERD GPUs (Maxwell GM10x/GM20x and Pascal GP100/GP104), runtime_engines=1 replaces BAR1 with a USERD-only root and disables modeset, kernel, and user-space BAR1 framebuffer CPU mappings (pass runtime_engines=0 to retain BAR1 framebuffer CPU access)");
 bool nv_rs_runtime_engines(void) { return runtime_engines; }
 static bool live_pci_irq = true;
 module_param(live_pci_irq, bool, 0444);

@@ -1633,7 +1633,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         let (space_dir_gpu, space_pdb) = match self.classes.resolve_space_page_dir_checked_with_gpu(
             client,
             va_space_handle,
-            dev_handle,
+            h_device,
             dma,
         ) {
             Ok(Some((_, dir))) if dir.sysmem => return status::NOT_SUPPORTED,
@@ -1643,7 +1643,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         };
         let space_id = self
             .classes
-            .resolve_space_id(client, va_space_handle, dev_handle, dma);
+            .resolve_space_id(client, va_space_handle, h_device, dma);
         let (mem_h, ctx_off) = self.classes.resolve_memory_with_offset(client, handle);
         let Some(eff_offset) = mem_offset.checked_add(ctx_off) else {
             return status::INVALID_ARGUMENT;
@@ -2180,7 +2180,27 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         if retired_ok {
             if let Some(old) = self
                 .classes
-                .find_dma_map(rec.client, rec.dma, rec.memory, rec.va)
+                .find_dma_map_exact_space(
+                    rec.client,
+                    rec.dma,
+                    rec.memory,
+                    rec.va,
+                    rec.gpu,
+                    rec.space_pdb,
+                    rec.space_id,
+                )
+                .or_else(|| {
+                    (rec.space_pdb == 0 && rec.space_id != 0).then(|| {
+                        self.classes.find_dma_map_for_gpu_and_space_id(
+                            rec.client,
+                            rec.dma,
+                            rec.memory,
+                            rec.va,
+                            rec.gpu,
+                            rec.space_id,
+                        )
+                    })?
+                })
             {
                 // The post hook rolled back only the written prefix; trailing PTEs of the
                 // exact-remapped span still reference `old`'s backing, so retire the full
@@ -2545,9 +2565,15 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         if prep_st != status::OK {
             return Ok(prep_st);
         }
-        let existing_live =
-            self.classes
-                .find_dma_map(plan.client, plan.dma, plan.handle, plan.va_aligned);
+        let existing_live = self.classes.find_dma_map_exact_space(
+            plan.client,
+            plan.dma,
+            plan.handle,
+            plan.va_aligned,
+            plan.gpu,
+            plan.space_pdb,
+            plan.space_id,
+        );
         let mut mapped_bytes = 0u64;
         let mut failed_extent_len = 0u64;
         match self.classes.memory.visit_video_range(
@@ -3055,11 +3081,14 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                         }
                     }
                 } else if failed_touched {
-                    let existing_live = self.classes.find_dma_map(
+                    let existing_live = self.classes.find_dma_map_exact_space(
                         plan.client,
                         plan.dma,
                         plan.handle,
                         plan.va_aligned,
+                        plan.gpu,
+                        plan.space_pdb,
+                        plan.space_id,
                     );
                     if let Some(old) = existing_live {
                         return self.retire_failed_touched_exact_remap(os, engine, plan, old, st);
@@ -3250,13 +3279,21 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         let found_rec = match req_root_scope {
             Some((gpu, root, sid)) => self
                 .classes
-                .find_dma_map_for_space(client, dma, memory, va, gpu, root, sid),
+                .find_dma_map_for_space(client, dma, memory, va, gpu, root, sid)
+                .or_else(|| {
+                    // If the VA space / Device default directory was rebound after map time,
+                    // fall back to the live mapping recorded for the same `(gpu, space_id)`
+                    // and unmap/consume it under its stored map-time root.
+                    self.classes
+                        .find_dma_map_for_gpu_and_space_id(client, dma, memory, va, gpu, sid)
+                }),
             None => self.classes.find_dma_map(client, dma, memory, va),
         };
         let Some(rec) = found_rec else {
             if self.classes.memory.has_frozen_dma_va_in_root(
                 client,
                 va_space_handle,
+                req_gpu,
                 req_root_opt,
                 dma,
                 memory,
@@ -3267,6 +3304,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             return match self.classes.memory.take_dma_va_in_root(
                 client,
                 va_space_handle,
+                req_gpu,
                 req_root_opt,
                 dma,
                 memory,
@@ -3321,10 +3359,19 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 }
             }
         }
+        let rec_va_root = self.resolve_dma_map_hw_root(
+            rec.gpu,
+            client,
+            h_device,
+            va_space_handle,
+            rec.space_pdb,
+            rec.space_id,
+        );
         let _ = self.classes.memory.take_dma_va_in_root(
             client,
             va_space_handle,
-            req_root_opt,
+            Some(rec.gpu),
+            Some(rec_va_root),
             dma,
             rec.memory,
             va,

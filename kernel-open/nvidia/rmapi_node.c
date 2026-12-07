@@ -4281,7 +4281,10 @@ u32 nv_rs_rmapi_os_map_video(u32 gpu_id, u64 offset, u64 length, s32 descriptor,
     } else if (!nv_rs_rmapi_context_on_gpu(context, gpu_id)) {
         status = NV_RS_STATUS_INVALID_ARGUMENT;
     } else if (nv_rs_rmapi_gpu_nodes[context->gpu].pascal_userd_gpu && nv_rs_runtime_engines()) {
-        /* Do not create an identity-window mapping before or after BAR1 takeover. */
+        /* Dedicated-USERD GPUs (Maxwell GM10x/GM20x, Pascal GP100/GP104) reserve BAR1 for the
+         * USERD-only root whenever runtime_engines=1 (even before first open) so user-space
+         * BAR1 framebuffer mappings can never alias USERD across takeover. Pass
+         * runtime_engines=0 to retain BAR1 framebuffer CPU access. */
         status = 0x56; /* NV_ERR_NOT_SUPPORTED */
     } else if (!nv_rs_gpu_slot_validate_bar1((u32)context->gpu, context->generation,
                                              aligned_off, aligned_len, offset,
@@ -4335,6 +4338,8 @@ u32 nv_rs_rmapi_os_map_video_scatter(u32 gpu_id, u64 bar1_base,
         return NV_RS_STATUS_INVALID_ARGUMENT;
     }
     if (nv_rs_rmapi_gpu_nodes[context->gpu].pascal_userd_gpu && nv_rs_runtime_engines()) {
+        /* Part of the runtime_engines=1 dedicated-USERD BAR1 contract: user-space scatter
+         * BAR1 framebuffer mappings are rejected up front on Maxwell/GP100/GP104. */
         fput(target);
         return NV_RS_STATUS_NOT_SUPPORTED;
     }
@@ -4613,8 +4618,10 @@ out_put:
 
 /* Maxwell (GM10x/GM20x) and Pascal GP100/GP104 switch BAR1 to a dedicated
  * USERD-only page directory while `runtime_engines=1` is active, so no general
- * framebuffer identity window exists on BAR1. Modeset and kernel BAR1
- * framebuffer mappings are explicitly unsupported in that mode. */
+ * framebuffer identity window exists on BAR1. Modeset, kernel, and user-space
+ * (contiguous and scatter) BAR1 framebuffer CPU mappings are explicitly
+ * unsupported in that mode; pass `runtime_engines=0` to retain BAR1 framebuffer
+ * CPU access. */
 static bool nv_rs_rmapi_is_dedicated_userd_runtime_locked(
     const struct nv_rs_rmapi_gpu_node *node)
 {

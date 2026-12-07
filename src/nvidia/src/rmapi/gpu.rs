@@ -6757,14 +6757,21 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
                         && existing.va < end
                         && existing.va.saturating_add(existing.size) > rec.va
                     {
+                        // Never merge or demote a live mapping owned by a different PCI
+                        // incarnation (e.g., when freeing a frozen prior-incarnation sparse
+                        // reservation overlaps a replacement GPU's live mapping): keep the
+                        // replacement mapping live and insert `rec` in its own pending slot.
+                        if existing.gpu_incarnation != 0
+                            && rec.gpu_incarnation != 0
+                            && existing.gpu_incarnation != rec.gpu_incarnation
+                        {
+                            continue;
+                        }
                         let existing_end = existing.va.saturating_add(existing.size);
                         let merged_va = existing.va.min(rec.va);
                         let merged_size = existing_end.max(end).saturating_sub(merged_va);
-                        let same_backing = (existing.phys_backing.is_none()
-                            || existing.phys_backing == rec.phys_backing)
-                            && (existing.gpu_incarnation == rec.gpu_incarnation
-                                || existing.gpu_incarnation == 0
-                                || rec.gpu_incarnation == 0);
+                        let same_backing = existing.phys_backing.is_none()
+                            || existing.phys_backing == rec.phys_backing;
                         if same_backing {
                             let prev = *existing;
                             *existing = DmaMapRecord {
@@ -6856,6 +6863,12 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
             .iter()
             .flatten()
             .any(|r| r.pending_cleanup && !r.permanently_frozen && r.gpu == gpu)
+    }
+    #[cfg(test)]
+    pub fn has_zero_size_dma_reservation(&self, client: u32, dma: u32, va: u64) -> bool {
+        self.dma_maps.iter().flatten().any(|r| {
+            !r.pending_cleanup && r.client == client && r.dma == dma && r.va == va && r.size == 0
+        })
     }
     #[cfg(test)]
     pub fn has_pending_dma_map_at(&self, gpu: u32, va: u64, min_size: u64) -> bool {
@@ -7180,6 +7193,43 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
                 }
             };
             if !space_ok {
+                continue;
+            }
+            if rec.permanently_frozen {
+                return Some(rec);
+            }
+            if best.is_none() {
+                best = Some(rec);
+            }
+        }
+        best
+    }
+    /// Fallback lookup for a live DMA map record in `(gpu, req_space_id)` whose page directory
+    /// was rebound after map time (`rec.space_pdb` holds the map-time root while the VA space
+    /// now points to a new PDB), preferring a `permanently_frozen` record within that space.
+    pub fn find_dma_map_for_gpu_and_space_id(
+        &self,
+        client: u32,
+        dma: u32,
+        memory: u32,
+        va: u64,
+        gpu: u32,
+        req_space_id: u64,
+    ) -> Option<DmaMapRecord> {
+        if req_space_id == 0 {
+            return None;
+        }
+        let mut best: Option<DmaMapRecord> = None;
+        for rec in self.dma_maps.iter().flatten().copied() {
+            if rec.pending_cleanup
+                || rec.client != client
+                || rec.dma != dma
+                || rec.va != va
+                || rec.size == 0
+                || (memory != 0 && rec.memory != memory)
+                || rec.gpu != gpu
+                || rec.space_id != req_space_id
+            {
                 continue;
             }
             if rec.permanently_frozen {

@@ -8383,23 +8383,42 @@ mod tests {
         let ch2 = reg.channel_allocate(tsg2, ch_params).unwrap();
         reg.channel_set_hw(ch2, 31, 0, 11, 0xa_0000, 0xb0_0000);
 
-        // Freeze incarnation 1 (leaves incarnation 2 live).
+        let mut entries = [(0u16, 0u16, 0u64, 0u64); 8];
+        let ch1_hw = reg.channel_hw_info(ch1).unwrap().3;
+        let ch2_hw = reg.channel_hw_info(ch2).unwrap().3;
+
+        // Before freezing inc 1, incarnation isolation alone must exclude ch1 from inc 2 while
+        // inc 1 itself still reports ch1 as live.
+        let n_inc2_before = reg.collect_runlist_channels_for_incarnation(31, 2, 0, &mut entries);
+        assert_eq!(
+            n_inc2_before, 1,
+            "incarnation 2 collection must exclude prior-incarnation ch1 even before freeze"
+        );
+        assert_eq!(entries[0].1, ch2_hw);
+        assert_ne!(entries[0].1, ch1_hw);
+        assert_eq!(
+            reg.collect_runlist_channels_excluding_for_incarnation(31, 2, 0, ch2, &mut entries),
+            0,
+            "excluding ch2 before freeze must not leak prior-incarnation ch1"
+        );
+        let n_inc1_before = reg.collect_runlist_channels_for_incarnation(31, 1, 0, &mut entries);
+        assert_eq!(n_inc1_before, 1);
+        assert_eq!(entries[0].1, ch1_hw);
+
+        // Now freeze incarnation 1 (leaves incarnation 2 live): frozen-state filter alone must
+        // exclude ch1 when collecting incarnation 1, while inc 2 remains intact.
         assert!(reg.freeze_quarantined_for_gpu(31, 1));
 
-        let mut entries = [(0u16, 0u16, 0u64, 0u64); 8];
-        let n = reg.collect_runlist_channels_for_incarnation(31, 2, 0, &mut entries);
+        let n_inc1_after = reg.collect_runlist_channels_for_incarnation(31, 1, 0, &mut entries);
         assert_eq!(
-            n, 1,
-            "replacement runlist must include ONLY inc 2's live channel"
+            n_inc1_after, 0,
+            "frozen incarnation 1 must exclude frozen channel ch1"
         );
-        assert_eq!(entries[0].1, reg.channel_hw_info(ch2).unwrap().3);
-        assert_ne!(entries[0].1, reg.channel_hw_info(ch1).unwrap().3);
-
-        let n_excl =
-            reg.collect_runlist_channels_excluding_for_incarnation(31, 2, 0, ch2, &mut entries);
+        let n_inc2_after = reg.collect_runlist_channels_for_incarnation(31, 2, 0, &mut entries);
         assert_eq!(
-            n_excl, 0,
-            "excluding ch2 must not leak prior-incarnation ch1"
+            n_inc2_after, 1,
+            "freezing inc 1 must keep replacement inc 2 channel live"
         );
+        assert_eq!(entries[0].1, ch2_hw);
     }
 }
