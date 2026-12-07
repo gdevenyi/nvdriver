@@ -117,8 +117,10 @@ mod mock_hw_tests {
     unsafe extern "C" {
         fn nv_rs_test_mock_reset();
         fn nv_rs_test_mock_set_fail_bus_flush(fail: i32);
+        fn nv_rs_test_mock_set_mmu_ctrl(val: u32);
         fn nv_rs_test_mock_fail_vram_read(vram_addr: u64, skip_hits: u32, fail_count: u32);
         fn nv_rs_test_mock_fail_vram_write(vram_addr: u64, skip_hits: u32, fail_count: u32);
+        fn nv_rs_test_mock_fail_vram_write2(vram_addr: u64, skip_hits: u32, fail_count: u32);
         fn nv_rs_test_mock_clear_write_log();
         fn nv_rs_test_mock_write_log_len() -> u32;
         fn nv_rs_test_mock_write_log_get(idx: u32) -> u64;
@@ -732,11 +734,12 @@ mod mock_hw_tests {
         assert!(!eng.has_mapped_global_root(root_src));
         unsafe { nv_rs_test_mock_fail_vram_write(u64::MAX, 0, 0) };
 
-        // 2. Now fail both the copy and rollback restore of root_dst + 4 (count=2):
-        //    uvm_map_global_ctx_in_pde3(root_src) succeeds, copy writes root_dst + 0 then fails
-        //    on root_dst + 4 (triggering rollback), and rollback fails restoring root_dst + 4.
+        // 2. Instance-write error triggers rollback AFTER full src -> dst PDE copy, and restoring
+        //    root_dst's low PDE word fails, leaving root_dst still walking root_src's branch.
         unsafe {
-            nv_rs_test_mock_fail_vram_write(root_dst + 4, 0, 2);
+            nv_rs_test_mock_fail_vram_write(inst + 0x200, 0, 1);
+            // Skip write #0 (copy src_lo -> root_dst + 0), fail write #1 (rollback restore).
+            nv_rs_test_mock_fail_vram_write2(root_dst, 1, 1);
         }
         assert_eq!(
             eng.uvm_set_page_directory(root_src, true, root_src, false, root_dst, true, &[inst]),
@@ -744,12 +747,97 @@ mod mock_hw_tests {
         );
         unsafe {
             nv_rs_test_mock_fail_vram_write(u64::MAX, 0, 0);
+            nv_rs_test_mock_fail_vram_write2(u64::MAX, 0, 0);
         }
-        // Because restoring root_dst's PDE3[0] failed, root_dst may still reference root_src's
-        // branch, so root_src's global leaf PTEs MUST remain intact and tracked.
-        assert_ne!(read_v2_pte(root_src, 0x1_0000_6000) & 1, 0);
-        assert_ne!(read_v2_pte(root_src, 0x1_0020_0000) & 1, 0);
-        assert_ne!(read_v2_pte(root_src, 0x1_0100_0000) & 1, 0);
+        // root_dst STILL resolves root_src's branch, and root_src's global leaf PTEs MUST
+        // remain valid and tracked so live channels on root_dst keep valid global mappings.
+        let src_bundle = read_v2_pte(root_src, 0x1_0000_6000);
+        let src_pagepool = read_v2_pte(root_src, 0x1_0020_0000);
+        let src_attrib = read_v2_pte(root_src, 0x1_0100_0000);
+        assert_ne!(src_bundle & 1, 0);
+        assert_ne!(src_pagepool & 1, 0);
+        assert_ne!(src_attrib & 1, 0);
+        assert_eq!(read_v2_pte(root_dst, 0x1_0000_6000), src_bundle);
+        assert_eq!(read_v2_pte(root_dst, 0x1_0020_0000), src_pagepool);
+        assert_eq!(read_v2_pte(root_dst, 0x1_0100_0000), src_attrib);
         assert!(eng.has_mapped_global_root(root_src));
+    }
+
+    #[test]
+    fn v2_set_page_dir_accepts_driver_owned_global_ptes_after_forget_or_partial_rollback() {
+        unsafe { nv_rs_test_mock_reset() };
+        let mut eng = make_active_v2_engine();
+        let root_src = 0x10_0000;
+        let root_dst1 = 0x10_1000;
+        let root_dst2 = 0x10_2000;
+        let inst = 0x12_0000;
+
+        // 1. Confirmed dst1 + unpopulated prewired src: SET populates src, updates dst1,
+        //    and forgets src from mapped_global_roots while leaving valid driver-owned leaves.
+        assert_eq!(eng.uvm_map_global_ctx_in_pde3(root_dst1), UvmMapOutcome::Ok);
+        prewire_v2_unpopulated_root(root_src, 0x20_0000, 0x20_1000, 0x20_2000);
+        assert_eq!(
+            eng.uvm_set_page_directory(root_src, true, root_src, false, root_dst1, true, &[inst]),
+            SetPageDirOutcome::Ok
+        );
+        assert!(!eng.has_mapped_global_root(root_src));
+        assert_ne!(read_v2_pte(root_src, 0x1_0000_6000) & 1, 0);
+
+        // 2. Forget-only retirement of dst1 leaves driver-owned leaves in root_src without any
+        //    mapped_global_roots entry referencing root_src's PDE0.
+        eng.forget_mapped_global_root(root_dst1);
+
+        // 3. A subsequent legal SET from root_src to an independent confirmed root_dst2 MUST
+        //    accept the driver's own global PTEs in root_src and succeed cleanly.
+        assert_eq!(eng.uvm_map_global_ctx_in_pde3(root_dst2), UvmMapOutcome::Ok);
+        assert_eq!(
+            eng.uvm_set_page_directory(root_src, true, root_src, false, root_dst2, true, &[inst]),
+            SetPageDirOutcome::Ok
+        );
+        assert!(eng.has_mapped_global_root(root_dst2));
+        assert_eq!(
+            read_v2_pte(root_dst2, 0x1_0000_6000),
+            read_v2_pte(root_src, 0x1_0000_6000)
+        );
+    }
+
+    #[test]
+    fn maxwell_quarter_small_pt_bounds_rejected_before_oob_read() {
+        use nv_rs_core::gpu::legacy_hal::mmu_v1;
+        unsafe { nv_rs_test_mock_reset() };
+        let mut eng = make_active_v2_engine();
+        eng.arch_mode = EngineArchMode::Maxwell(ChipId::Gm107);
+        // Set NV_PFB_PRI_MMU_CTRL bit 0 for 64 KiB big-page mode (big_shift = 16),
+        // bits 23:16 nonzero for wait_pascal_mmu, and bit 15 clear (not busy).
+        unsafe { nv_rs_test_mock_set_mmu_ctrl(0x00ff_0001) };
+        let root_dst = 0x10_0000;
+        let root_src = 0x10_4000;
+        let inst = 0x12_0000;
+
+        // Establish confirmed globals on root_dst first.
+        assert_eq!(eng.uvm_map_global_ctx_in_pde3(root_dst), UvmMapOutcome::Ok);
+
+        // Populate root_src's PDE for 0x1_0000_0000 (index 64 in 64 KiB mode) with a Quarter
+        // small page table (4,096 entries -> max index 4,095), which cannot cover ATTRIBUTE_CB
+        // at 0x1_0100_0000 (small_pte_index == 4,096).
+        let walk = mmu_v1::walk_va(0x1_0000_6000, 16).unwrap();
+        let raw_pde = mmu_v1::encode_pde_multi(mmu_v1::PdeMultiParams {
+            size: mmu_v1::PdeSize::Quarter,
+            aperture_small: mmu_v1::PdeAperture::VideoMemory,
+            addr_small: 0x18_0000,
+            vol_small: false,
+            aperture_big: mmu_v1::PdeAperture::Invalid,
+            addr_big: 0,
+            vol_big: false,
+        });
+        unsafe {
+            nv_rs_test_mock_vram_write64(root_src + u64::from(walk.pde_index) * 8, raw_pde);
+        }
+
+        // Preflight MUST reject the undersized Quarter table before any OOB read or write.
+        assert_eq!(
+            eng.uvm_set_page_directory(root_src, true, root_src, false, root_dst, true, &[inst]),
+            SetPageDirOutcome::FailedRolledBack
+        );
     }
 }

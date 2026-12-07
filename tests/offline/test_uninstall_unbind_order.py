@@ -913,6 +913,9 @@ class InstallGm107FirmwareOrder(unittest.TestCase):
                 None,
                 'nvidia_rs.bringup=1',
             ),
+            ('bringup_hex_overflow_rejected', 'runtime_engines=0 bringup=0x100000000', None, ''),
+            ('bringup_dec_overflow_rejected', 'runtime_engines=0 bringup=4294967296', None, ''),
+            ('bringup_oct_overflow_rejected', 'runtime_engines=0 bringup=040000000000', None, ''),
         ):
             with self.subTest(case=label):
                 rc, events, stderr = self.exercise(
@@ -948,6 +951,9 @@ class InstallGm107FirmwareOrder(unittest.TestCase):
             ('runtime_1', 'runtime_engines=1', None, ''),
             ('runtime_0_bringup_1', 'runtime_engines=0 bringup=1', None, ''),
             ('runtime_0_bringup_plus_1', 'runtime_engines=0 bringup=+1', None, ''),
+            ('runtime_0_bringup_hex_leading_zeros', 'runtime_engines=0 bringup=0x000000001', None, ''),
+            ('runtime_0_bringup_oct_leading_zeros', 'runtime_engines=0 bringup=000000000001', None, ''),
+            ('runtime_0_bringup_plus_hex_max_u32', 'runtime_engines=0 bringup=+0x0000ffffffff', None, ''),
             ('kcmdline_bringup_1', 'runtime_engines=0', None, 'root=/dev/sda1 nvidia_rs.bringup=1'),
             (
                 'kcmdline_hyphen_bringup_plus_1',

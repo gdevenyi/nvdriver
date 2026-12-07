@@ -67,7 +67,7 @@ has_volta_gpu() {
 }
 
 apply_nvidia_rs_kv() {
-  local key=$1 has_eq=$2 val=$3 val_lower val_u
+  local key=$1 has_eq=$2 val=$3 val_lower val_u hex_digits oct_digits
   if [ "$has_eq" = "1" ] && [[ "$val" == \"* ]]; then
     val=${val#\"}
     if [ "${val%\"}" != "$val" ]; then
@@ -95,10 +95,31 @@ apply_nvidia_rs_kv() {
       fi
       ;;
     bringup)
+      # Match Linux kernel `param_set_uint()` / `kstrtouint(s, 0, &val)`:
+      # optional leading '+', base-0 (hex 0x/0X, octal 0..., decimal), arbitrary
+      # leading zeros, exact 32-bit unsigned int range [0, 4294967295].
       if [ "$has_eq" = "1" ]; then
         val_u=${val#+}
-        if [[ "$val_u" =~ ^(0[xX][0-9a-fA-F]{1,8}|0[0-7]{0,10}|[1-9][0-9]{0,9})$ ]]; then
-          opt_bringup=$((val_u))
+        if [[ "$val_u" =~ ^0[xX]([0-9a-fA-F]+)$ ]]; then
+          hex_digits=${BASH_REMATCH[1]}
+          hex_digits=${hex_digits#"${hex_digits%%[!0]*}"}
+          if [ -z "$hex_digits" ]; then
+            opt_bringup=0
+          elif [ "${#hex_digits}" -le 8 ]; then
+            opt_bringup=$((16#$hex_digits))
+          fi
+        elif [[ "$val_u" =~ ^0([0-7]*)$ ]]; then
+          oct_digits=${BASH_REMATCH[1]}
+          oct_digits=${oct_digits#"${oct_digits%%[!0]*}"}
+          if [ -z "$oct_digits" ]; then
+            opt_bringup=0
+          elif [ "${#oct_digits}" -le 11 ] && [ $((8#$oct_digits)) -le 4294967295 ]; then
+            opt_bringup=$((8#$oct_digits))
+          fi
+        elif [[ "$val_u" =~ ^[1-9][0-9]*$ ]]; then
+          if [ "${#val_u}" -le 10 ] && [ $((10#$val_u)) -le 4294967295 ]; then
+            opt_bringup=$((10#$val_u))
+          fi
         fi
       fi
       ;;

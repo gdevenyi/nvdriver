@@ -2785,11 +2785,13 @@ impl LiveEngine {
             if dst_was_confirmed && src_confirmed_key.is_none() {
                 // `new_pde3` already has confirmed global GR buffer mappings that live channels
                 // rely on, while `copy_src_vram_pde3` is not confirmed populated (e.g. a fresh
-                // MMU v2 VA space with a prewired `PDE3[0]` and no leaf PTEs yet). First verify
-                // that none of the 3 global buffer VA ranges already hold valid translations in
-                // `copy_src_vram_pde3` (so live GPFIFO/data translations are never overwritten),
-                // then install all 3 global mappings BEFORE writing `new_pde3`.
-                if self.source_global_ptes_are_clear(copy_src_vram_pde3) != Ok(true) {
+                // MMU v2 VA space with a prewired `PDE3[0]` and no leaf PTEs yet, or a root
+                // whose global leaves were previously installed by this driver and forgotten).
+                // Verify that every leaf PTE across all 3 global buffer VA ranges is either
+                // empty or already matches this driver's exact global mapping (rejecting any
+                // other live translation such as a colliding GPFIFO ring), then install all 3
+                // global mappings BEFORE writing `new_pde3`.
+                if self.source_global_ptes_compatible(copy_src_vram_pde3) != Ok(true) {
                     return SetPageDirOutcome::FailedRolledBack;
                 }
                 match self.uvm_map_global_ctx_in_pde3(copy_src_vram_pde3) {
@@ -3040,14 +3042,16 @@ impl LiveEngine {
         all_ok
     }
 
-    /// Verifies that no valid leaf PTE currently exists in `pde3` across any of the 3 global
-    /// GR circular-buffer VA ranges (`BUNDLE_CB`, `PAGEPOOL`, `ATTRIBUTE_CB`) before populating
-    /// an unconfirmed copy source, so live translations (such as GPFIFO rings) are never
-    /// overwritten. Returns `Ok(true)` if all leaf slots are clear, `Ok(false)` if any
-    /// overlapping translation is valid, or `Err(())` if PRAMIN readback fails.
+    /// Verifies that every leaf PTE in `pde3` across all 3 global GR circular-buffer VA ranges
+    /// (`BUNDLE_CB`, `PAGEPOOL`, `ATTRIBUTE_CB`) is either empty or already equals this driver's
+    /// exact global mapping PTE, and that any existing Maxwell small-page table can cover the
+    /// requested indices. Returns `Ok(true)` if safe to populate/refresh, `Ok(false)` if any
+    /// unrelated live translation overlaps or a Maxwell small-page table is too small, or
+    /// `Err(())` on PRAMIN readback failure.
     #[inline(never)]
-    fn source_global_ptes_are_clear(&self, pde3: u64) -> Result<bool, ()> {
+    fn source_global_ptes_compatible(&self, pde3: u64) -> Result<bool, ()> {
         use nv_rs_core::uvm::mmu_v2;
+        use nv_rs_core::uvm::va_space::Protection;
         if pde3 == 0 || self.pci.is_null() {
             return Err(());
         }
@@ -3086,9 +3090,30 @@ impl LiveEngine {
                         if dec.aperture_small != mmu_v1::PdeAperture::VideoMemory {
                             return Ok(false);
                         }
+                        let max_small_ptes = (1u32 << (big_shift - 2)) >> (dec.size as u32);
+                        if walk.small_pte_index >= max_small_ptes {
+                            return Ok(false);
+                        }
                         let pte = read64(dec.addr_small + u64::from(walk.small_pte_index) * 8)?;
                         if (pte & 1) != 0 {
-                            return Ok(false);
+                            let expected = mmu_v1::encode_pte(mmu_v1::PteParams {
+                                valid: true,
+                                privilege: false,
+                                read_only: false,
+                                encrypted: false,
+                                phys_addr: phys_base + p * mmu_v2::PAGE_4K,
+                                peer_id: 0,
+                                volatile: false,
+                                aperture: mmu_v1::PteAperture::VideoMemory,
+                                lock: false,
+                                kind: mmu_v1::NV_MMU_PTE_KIND_PITCH,
+                                comptagline: 0,
+                                read_disable: false,
+                                write_disable: false,
+                            });
+                            if pte != expected {
+                                return Ok(false);
+                            }
                         }
                     }
                     if dec.aperture_big != mmu_v1::PdeAperture::Invalid
@@ -3098,9 +3123,12 @@ impl LiveEngine {
                         if dec.aperture_big != mmu_v1::PdeAperture::VideoMemory {
                             return Ok(false);
                         }
-                        let pte = read64(dec.addr_big + u64::from(walk.big_pte_index) * 8)?;
-                        if (pte & 1) != 0 {
-                            return Ok(false);
+                        let max_big_ptes = (1u32 << 10) >> (dec.size as u32);
+                        if walk.big_pte_index < max_big_ptes {
+                            let pte = read64(dec.addr_big + u64::from(walk.big_pte_index) * 8)?;
+                            if (pte & 1) != 0 {
+                                return Ok(false);
+                            }
                         }
                     }
                 }
@@ -3112,7 +3140,7 @@ impl LiveEngine {
             if va_base == 0 || phys_base == 0 || size == 0 {
                 continue;
             }
-            let pages = size.div_ceil(mmu_v2::PAGE_4K);
+            let pages = size / mmu_v2::PAGE_4K;
             let mut cached_pde0: Option<((u16, u16, u16), Option<u64>)> = None;
             let mut cached_pt: Option<(u16, Option<u64>)> = None;
             for p in 0..pages {
@@ -3177,7 +3205,15 @@ impl LiveEngine {
                 };
                 let pte = read64(pt + u64::from(ip) * 8)?;
                 if (pte & 1) != 0 {
-                    return Ok(false);
+                    let expected = mmu_v2::make_pte_4k(
+                        phys_base + p * mmu_v2::PAGE_4K,
+                        true,
+                        Protection::ReadWriteAtomic,
+                        true,
+                    );
+                    if pte != expected {
+                        return Ok(false);
+                    }
                 }
             }
         }

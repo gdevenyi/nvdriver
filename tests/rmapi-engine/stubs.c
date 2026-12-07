@@ -10,6 +10,7 @@
 
 static uint8_t mock_vram[MOCK_VRAM_BYTES];
 static uint32_t mock_pramin_win;
+static uint32_t mock_mmu_ctrl = 0x00ff8000u;
 static int mock_fail_bus_flush;
 static uint64_t mock_fail_vram_read_addr;
 static uint32_t mock_fail_vram_read_skip;
@@ -17,12 +18,16 @@ static uint32_t mock_fail_vram_read_remaining;
 static uint64_t mock_fail_vram_write_addr;
 static uint32_t mock_fail_vram_write_skip;
 static uint32_t mock_fail_vram_write_remaining;
+static uint64_t mock_fail_vram_write2_addr;
+static uint32_t mock_fail_vram_write2_skip;
+static uint32_t mock_fail_vram_write2_remaining;
 static uint64_t mock_vram_write_log[MOCK_WRITE_LOG_CAP];
 static uint32_t mock_vram_write_log_len;
 
 void nv_rs_test_mock_reset(void) {
     memset(mock_vram, 0, sizeof(mock_vram));
     mock_pramin_win = 0;
+    mock_mmu_ctrl = 0x00ff8000u;
     mock_fail_bus_flush = 0;
     mock_fail_vram_read_addr = UINT64_MAX;
     mock_fail_vram_read_skip = 0;
@@ -30,11 +35,18 @@ void nv_rs_test_mock_reset(void) {
     mock_fail_vram_write_addr = UINT64_MAX;
     mock_fail_vram_write_skip = 0;
     mock_fail_vram_write_remaining = 0;
+    mock_fail_vram_write2_addr = UINT64_MAX;
+    mock_fail_vram_write2_skip = 0;
+    mock_fail_vram_write2_remaining = 0;
     mock_vram_write_log_len = 0;
 }
 
 void nv_rs_test_mock_set_fail_bus_flush(int fail) {
     mock_fail_bus_flush = fail;
+}
+
+void nv_rs_test_mock_set_mmu_ctrl(uint32_t val) {
+    mock_mmu_ctrl = val;
 }
 
 void nv_rs_test_mock_fail_vram_read(uint64_t vram_addr, uint32_t skip_hits, uint32_t fail_count) {
@@ -47,6 +59,12 @@ void nv_rs_test_mock_fail_vram_write(uint64_t vram_addr, uint32_t skip_hits, uin
     mock_fail_vram_write_addr = vram_addr;
     mock_fail_vram_write_skip = skip_hits;
     mock_fail_vram_write_remaining = fail_count;
+}
+
+void nv_rs_test_mock_fail_vram_write2(uint64_t vram_addr, uint32_t skip_hits, uint32_t fail_count) {
+    mock_fail_vram_write2_addr = vram_addr;
+    mock_fail_vram_write2_skip = skip_hits;
+    mock_fail_vram_write2_remaining = fail_count;
 }
 
 void nv_rs_test_mock_clear_write_log(void) {
@@ -120,7 +138,7 @@ static int mock_bar0_read32(uint64_t offset, uint32_t *value) {
         return 0;
     }
     if (offset == 0x100c80u) {
-        *value = 0x00ff8000u;
+        *value = mock_mmu_ctrl;
         return 0;
     }
     *value = 0;
@@ -142,6 +160,14 @@ static int mock_bar0_write32(uint64_t offset, uint32_t value) {
                 mock_fail_vram_write_skip--;
             } else if (mock_fail_vram_write_remaining > 0) {
                 mock_fail_vram_write_remaining--;
+                return -5;
+            }
+        }
+        if (phys == mock_fail_vram_write2_addr) {
+            if (mock_fail_vram_write2_skip > 0) {
+                mock_fail_vram_write2_skip--;
+            } else if (mock_fail_vram_write2_remaining > 0) {
+                mock_fail_vram_write2_remaining--;
                 return -5;
             }
         }
