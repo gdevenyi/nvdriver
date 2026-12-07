@@ -428,23 +428,28 @@ impl PmaGpuOverflow {
     }
 
     /// Clears only the non-frozen overflow entry belonging strictly to `incarnation`.
-    /// Returns `true` if `incarnation` itself remains blocked from reclaiming its own
-    /// `pma_quarantined_extents` (frozen overflow for `incarnation` or sticky mixed overflow);
-    /// returns `false` when only other incarnations still hold overflow entries.
-    fn clear_unfrozen_for_incarnation(&mut self, incarnation: u64) -> bool {
-        let mut blocked_for_inc = self.sticky;
+    fn clear_unfrozen_for_incarnation(&mut self, incarnation: u64) {
         for e in self.entries.iter_mut() {
-            if e.active && e.incarnation == incarnation {
-                if e.frozen {
-                    blocked_for_inc = true;
-                } else {
-                    e.active = false;
-                    e.incarnation = 0;
-                    e.frozen = false;
-                }
+            if e.active && e.incarnation == incarnation && !e.frozen {
+                e.active = false;
+                e.incarnation = 0;
+                e.frozen = false;
             }
         }
-        blocked_for_inc
+    }
+
+    /// Returns `true` when an active (or sticky) overflow still blocks reclaiming a quarantined
+    /// PMA extent tagged with `incarnation`.
+    fn blocks_incarnation(&self, incarnation: u64) -> bool {
+        if self.sticky {
+            return true;
+        }
+        if incarnation == 0 {
+            return self.has_any();
+        }
+        self.entries
+            .iter()
+            .any(|e| e.active && (e.incarnation == 0 || e.incarnation == incarnation))
     }
 
     fn tag_for_free(&self, dev_inc: u64) -> Option<(u64, bool)> {
@@ -583,6 +588,21 @@ struct ChannelSlot {
     hw_vas_pde0: u64,
     teardown_failed: bool,
     permanently_frozen: bool,
+}
+
+impl ChannelSlot {
+    /// Returns `true` when this channel has acquired GPU hardware state (bound channel,
+    /// instance/USERD phys, mapped GPFIFO VA) or entered an uncertain teardown state.
+    /// Pure software-only channels never touched hardware and can be released cleanly even
+    /// when their TSG's GPU incarnation is permanently frozen.
+    #[inline]
+    fn has_hw_or_uncertain_state(&self) -> bool {
+        self.hw_gpu_bound
+            || self.hw_inst_phys != 0
+            || self.hw_userd_phys != 0
+            || (self.hw_gpfifo_va != 0 && self.hw_gpfifo_len != 0)
+            || self.teardown_failed
+    }
 }
 
 #[allow(dead_code)]
@@ -1723,7 +1743,7 @@ impl<A: RmAlloc> UvmInterfaceRegistry<A> {
         for ch in self.channels.iter_mut() {
             if let Some(c) = ch.as_mut() {
                 if c.tsg_handle == tsg {
-                    if c.hw_inst_phys == 0 && !c.teardown_failed {
+                    if !c.has_hw_or_uncertain_state() {
                         *ch = None;
                     } else if c.teardown_failed {
                         c.tsg_handle = 0;
@@ -2807,12 +2827,14 @@ impl<A: RmAlloc> UvmInterfaceRegistry<A> {
         if va_space == 0 {
             return;
         }
+        let mut removed_gpu_id: Option<u32> = None;
         for slot in self.quarantined_pdbs.iter_mut() {
             if let Some(q) = *slot {
                 if !q.permanently_frozen
                     && q.va_space_handle == va_space
                     && (keep_phys == 0 || q.phys_address != keep_phys)
                 {
+                    removed_gpu_id = Some(q.gpu_id);
                     *slot = None;
                 }
             }
@@ -2821,6 +2843,26 @@ impl<A: RmAlloc> UvmInterfaceRegistry<A> {
             if vas.handle == va_space {
                 vas.has_unstopped_channels = false;
                 vas.unstopped_pdb_phys = 0;
+            }
+        }
+        if let Some(gpu_id) = removed_gpu_id {
+            for gpu_idx in 0..MAX_UVM_GPUS {
+                if self.gpus[gpu_idx]
+                    .as_ref()
+                    .is_some_and(|g| g.desc.gpu_id == gpu_id)
+                {
+                    let mut next_phys = self.gpus[gpu_idx].as_ref().unwrap().pma_next_phys;
+                    Self::reclaim_pma_quarantined_pool(
+                        &mut self.pma_free_extents[gpu_idx],
+                        &mut self.pma_quarantined_extents[gpu_idx],
+                        &self.quarantined_pdbs,
+                        &self.pma_overflows[gpu_idx],
+                        gpu_id,
+                        &mut next_phys,
+                        false,
+                    );
+                    self.gpus[gpu_idx].as_mut().unwrap().pma_next_phys = next_phys;
+                }
             }
         }
     }
@@ -3136,6 +3178,13 @@ impl<A: RmAlloc> UvmInterfaceRegistry<A> {
             }
         }
         for c in self.channels.iter_mut().flatten() {
+            // Pure software-only channels that never acquired hardware state (no hardware
+            // channel binding, no instance/USERD phys, no mapped GPFIFO VA, not teardown_failed)
+            // do not need to be permanently frozen and can be released cleanly without
+            // exhausting the fixed channel table.
+            if !c.has_hw_or_uncertain_state() {
+                continue;
+            }
             let owned_by_gpu = if c.hw_gpu_bound {
                 c.hw_gpu_id == gpu_id
             } else {
@@ -3210,19 +3259,16 @@ impl<A: RmAlloc> UvmInterfaceRegistry<A> {
                 continue;
             }
             let mut next_phys = self.gpus[gpu_idx].as_ref().unwrap().pma_next_phys;
-            let overflow_blocks_reclaim =
-                self.pma_overflows[gpu_idx].clear_unfrozen_for_incarnation(incarnation);
-            if !overflow_blocks_reclaim {
-                Self::reclaim_pma_quarantined_pool(
-                    &mut self.pma_free_extents[gpu_idx],
-                    &mut self.pma_quarantined_extents[gpu_idx],
-                    &self.quarantined_pdbs,
-                    gpu_id,
-                    Some(incarnation),
-                    &mut next_phys,
-                    false,
-                );
-            }
+            self.pma_overflows[gpu_idx].clear_unfrozen_for_incarnation(incarnation);
+            Self::reclaim_pma_quarantined_pool(
+                &mut self.pma_free_extents[gpu_idx],
+                &mut self.pma_quarantined_extents[gpu_idx],
+                &self.quarantined_pdbs,
+                &self.pma_overflows[gpu_idx],
+                gpu_id,
+                &mut next_phys,
+                false,
+            );
             self.gpus[gpu_idx].as_mut().unwrap().pma_next_phys = next_phys;
         }
         let devices = &self.devices;
@@ -3268,8 +3314,8 @@ impl<A: RmAlloc> UvmInterfaceRegistry<A> {
                     &mut self.pma_free_extents[gpu_idx],
                     &mut self.pma_quarantined_extents[gpu_idx],
                     &self.quarantined_pdbs,
+                    &self.pma_overflows[gpu_idx],
                     gpu_id,
-                    None,
                     &mut next_phys,
                     true,
                 );
@@ -3648,6 +3694,17 @@ impl<A: RmAlloc> UvmInterfaceRegistry<A> {
                 .any(|c| c.handle == channel && c.permanently_frozen)
     }
 
+    /// Returns `true` when `channel` has acquired any GPU hardware state (hardware binding,
+    /// instance/USERD phys, mapped GPFIFO VA) or entered an uncertain teardown state.
+    pub fn channel_has_hw_or_uncertain_state(&self, channel: u64) -> bool {
+        channel != 0
+            && self
+                .channels
+                .iter()
+                .flatten()
+                .any(|c| c.handle == channel && c.has_hw_or_uncertain_state())
+    }
+
     /// Returns `(gpu_id, gpu_incarnation)` for `channel` if resolvable.
     pub fn channel_gpu_incarnation(&self, channel: u64) -> Option<(u32, u64)> {
         let c = self
@@ -3755,10 +3812,33 @@ impl<A: RmAlloc> UvmInterfaceRegistry<A> {
         let mut purged = 0usize;
         for idx in 0..self.channels.len() {
             if let Some(c) = self.channels[idx] {
+                let owned_by_gpu = if c.hw_gpu_bound {
+                    c.hw_gpu_id == gpu_id
+                } else {
+                    c.tsg_handle != 0
+                        && self
+                            .tsgs
+                            .iter()
+                            .flatten()
+                            .find(|t| t.handle == c.tsg_handle)
+                            .and_then(|t| {
+                                self.address_spaces
+                                    .iter()
+                                    .flatten()
+                                    .find(|v| v.handle == t.va_space_handle)
+                            })
+                            .and_then(|v| {
+                                self.devices
+                                    .iter()
+                                    .flatten()
+                                    .find(|d| d.handle == v.device_handle)
+                            })
+                            .and_then(|d| self.gpus.get(d.gpu_index).and_then(Option::as_ref))
+                            .is_some_and(|g| g.desc.gpu_id == gpu_id)
+                };
                 if c.teardown_failed
                     && !c.permanently_frozen
-                    && c.hw_gpu_bound
-                    && c.hw_gpu_id == gpu_id
+                    && owned_by_gpu
                     && c.gpu_incarnation == incarnation
                 {
                     self.channels[idx] = None;
@@ -4072,14 +4152,17 @@ impl<A: RmAlloc> UvmInterfaceRegistry<A> {
         free_pool: &mut PmaExtentPool<A>,
         quarantined_pool: &mut PmaQuarantinePool<A>,
         quarantined_pdbs: &[Option<QuarantinedPdbSlot>],
+        pma_overflow: &PmaGpuOverflow,
         gpu_id: u32,
-        target_incarnation: Option<u64>,
         pma_next_phys: &mut u64,
         include_frozen: bool,
     ) {
         // Iterate to fixed point so ranges adjacent to `pma_next_phys` rewind even under
-        // tight slot caps, leaving any frozen, other-incarnation, PDB-overlapping, or
-        // un-returnable range recorded rather than dropping it.
+        // tight slot caps, leaving any frozen, overflow-blocked, PDB-overlapping, or
+        // un-returnable range recorded rather than dropping it. Retries any non-frozen
+        // extent whose last overlapping PDB root has been removed regardless of which
+        // incarnation originally tagged it, while keeping overflow-protected and
+        // still-overlapped extents quarantined.
         loop {
             let mut progress = false;
             for idx in 0..quarantined_pool.extents.len() {
@@ -4087,10 +4170,8 @@ impl<A: RmAlloc> UvmInterfaceRegistry<A> {
                 if len == 0 || (frozen && !include_frozen) {
                     continue;
                 }
-                if let Some(target_inc) = target_incarnation {
-                    if ext_inc != target_inc {
-                        continue;
-                    }
+                if !include_frozen && pma_overflow.blocks_incarnation(ext_inc) {
+                    continue;
                 }
                 if !include_frozen
                     && Self::pma_range_overlaps_quarantined_pdb(
@@ -7926,8 +8007,9 @@ mod tests {
                 },
             )
             .unwrap();
-        // Unbound channel on GPU 7: `hw_gpu_id == 0` default, `hw_gpu_bound == false`.
-        let ch7_unbound = reg
+        // Pure software-only channel on GPU 7: `hw_gpu_id == 0` default, `hw_gpu_bound == false`,
+        // never acquired hardware state.
+        let ch7_sw_only = reg
             .channel_allocate(
                 tsg7,
                 UvmGpuChannelAllocParams {
@@ -7937,6 +8019,19 @@ mod tests {
                 },
             )
             .unwrap();
+        // Unbound channel on GPU 7 with uncertain teardown state (`hw_gpu_bound == false`,
+        // default `hw_gpu_id == 0`, `teardown_failed == true`): ownership resolves via TSG.
+        let ch7_uncertain = reg
+            .channel_allocate(
+                tsg7,
+                UvmGpuChannelAllocParams {
+                    num_gp_fifo_entries: 64,
+                    gp_fifo_loc: 1,
+                    gp_put_loc: 1,
+                },
+            )
+            .unwrap();
+        reg.channel_mark_teardown_failed(ch7_uncertain);
         // Bound & detached channel on GPU 7: retains recorded hardware ownership after TSG destroy.
         let tsg7_det = reg
             .tsg_allocate(
@@ -7962,15 +8057,246 @@ mod tests {
         assert_eq!(reg.tsg_destroy(tsg7_det), NvStatus::OK);
 
         // Freezing GPU 0 through incarnation 8 must freeze GPU 0's channel only, NOT GPU 7's
-        // unbound channel (despite default `hw_gpu_id == 0`) or GPU 7's detached record.
+        // channels (despite default `hw_gpu_id == 0` on `ch7_sw_only` and `ch7_uncertain`).
         assert!(reg.freeze_quarantined_for_gpu(0, 8));
         assert!(reg.is_channel_frozen(ch0));
-        assert!(!reg.is_channel_frozen(ch7_unbound));
+        assert!(!reg.is_channel_frozen(ch7_sw_only));
+        assert!(!reg.is_channel_frozen(ch7_uncertain));
         assert!(!reg.is_channel_frozen(ch7_detached));
 
-        // Freezing GPU 7 through incarnation 3 freezes both GPU 7's unbound and detached channels.
+        // Freezing GPU 7 through incarnation 3 freezes channels with hardware or uncertain state
+        // (`ch7_uncertain` and `ch7_detached`), while leaving pure software-only `ch7_sw_only`
+        // unfrozen and cleanly releasable.
         assert!(reg.freeze_quarantined_for_gpu(7, 3));
-        assert!(reg.is_channel_frozen(ch7_unbound));
+        assert!(!reg.is_channel_frozen(ch7_sw_only));
+        assert!(!reg.channel_has_hw_or_uncertain_state(ch7_sw_only));
+        assert!(reg.is_channel_frozen(ch7_uncertain));
+        assert!(reg.channel_has_hw_or_uncertain_state(ch7_uncertain));
         assert!(reg.is_channel_frozen(ch7_detached));
+        assert!(reg.channel_has_hw_or_uncertain_state(ch7_detached));
+        assert_eq!(reg.channel_destroy(ch7_sw_only), NvStatus::OK);
+        assert!(!reg.channel_exists(ch7_sw_only));
+    }
+
+    #[test]
+    fn freeze_releases_software_only_channels_while_protecting_hw_and_uncertain_channels() {
+        let mut reg = UvmInterfaceRegistry::new(false, false);
+
+        let uuid = [0x1c; 16];
+        let mut desc = UvmGpuDescriptor::tesla_v100(uuid, 0x1db5, 0x200_0000);
+        desc.gpu_id = 12;
+        desc.incarnation = 1;
+        desc.live_probe = true;
+        reg.add_probed_gpu(desc).unwrap();
+
+        let (s, _) = reg.session_create().unwrap();
+        let dev = reg.device_create(s, &uuid).unwrap();
+        let (vas, _) = reg
+            .address_space_create(dev, 0x1000_0000, 0x1_0000_0000, false)
+            .unwrap();
+        let tsg = reg
+            .tsg_allocate(
+                vas,
+                UvmGpuTsgAllocParams {
+                    engine_type: 1,
+                    engine_index: 2,
+                },
+            )
+            .unwrap();
+
+        // Repeatedly allocate, freeze, and destroy software-only channels beyond the fixed
+        // 256-slot table capacity to prove software-only channels never leak slots on freeze.
+        for iter in 0..(MAX_UVM_CHANNELS + 16) {
+            let ch = reg
+                .channel_allocate(
+                    tsg,
+                    UvmGpuChannelAllocParams {
+                        num_gp_fifo_entries: 64,
+                        gp_fifo_loc: 1,
+                        gp_put_loc: 1,
+                    },
+                )
+                .unwrap_or_else(|e| panic!("sw-only channel alloc failed at iter {iter}: {e:?}"));
+            assert!(!reg.channel_has_hw_or_uncertain_state(ch));
+            assert!(!reg.freeze_quarantined_for_gpu(12, 1));
+            assert!(!reg.is_channel_frozen(ch));
+            assert_eq!(reg.channel_destroy(ch), NvStatus::OK);
+            assert!(!reg.channel_exists(ch));
+        }
+
+        // A channel with a mapped GPFIFO VA (even if not `hw_gpu_bound`) and a hardware-bound
+        // channel MUST still be frozen and protected.
+        let ch_gpfifo = reg
+            .channel_allocate(
+                tsg,
+                UvmGpuChannelAllocParams {
+                    num_gp_fifo_entries: 64,
+                    gp_fifo_loc: 1,
+                    gp_put_loc: 1,
+                },
+            )
+            .unwrap();
+        reg.channel_set_hw_gpfifo(ch_gpfifo, 0x1_0000_0000, 0x1000, 0x5000, 0x6000);
+        let ch_hw = reg
+            .channel_allocate(
+                tsg,
+                UvmGpuChannelAllocParams {
+                    num_gp_fifo_entries: 64,
+                    gp_fifo_loc: 1,
+                    gp_put_loc: 1,
+                },
+            )
+            .unwrap();
+        reg.channel_set_hw(ch_hw, 12, 6, 32, 0x8_0000, 0x90_0000);
+
+        assert!(reg.channel_has_hw_or_uncertain_state(ch_gpfifo));
+        assert!(reg.channel_has_hw_or_uncertain_state(ch_hw));
+        assert!(reg.freeze_quarantined_for_gpu(12, 1));
+        assert!(reg.is_channel_frozen(ch_gpfifo));
+        assert!(reg.is_channel_frozen(ch_hw));
+    }
+
+    #[test]
+    fn pma_overlapping_roots_reclaim_after_reverse_order_proofs_and_respect_freeze() {
+        // Case 1: Freed page `p[0]` overlaps PDB roots from BOTH incarnations 1 and 2.
+        // Proof 2 removes root 2 (page must stay quarantined because root 1 still overlaps).
+        // Proof 1 then removes root 1 (last overlapping root): `p[0]` MUST be reclaimed
+        // even though it was tagged with incarnation 2.
+        let mut reg = UvmInterfaceRegistry::new(false, false);
+        let uuid = [0x9e; 16];
+        let mut desc = UvmGpuDescriptor::tesla_v100(uuid, 0x1db5, 0x102_0000);
+        desc.gpu_id = 26;
+        desc.incarnation = 1;
+        desc.live_probe = true;
+        reg.add_probed_gpu(desc).unwrap();
+        reg.set_gpu_pma_base(&uuid, 0x100_0000);
+        let (s, _) = reg.session_create().unwrap();
+
+        let d1 = reg.device_create(s, &uuid).unwrap();
+        let (vas1, _) = reg
+            .address_space_create(d1, 0x1000_0000, 0x1_0000_0000, false)
+            .unwrap();
+        let mut p = [0u64; 2];
+        assert_eq!(reg.pma_alloc_pages(d1, 0x1_0000, &mut p), NvStatus::OK);
+        assert!(reg.quarantine_unstopped_pdb(vas1, 26, p[0], 0x1_0000));
+
+        desc.incarnation = 2;
+        reg.add_probed_gpu(desc).unwrap();
+        let d2 = reg.device_create(s, &uuid).unwrap();
+        let (vas2, _) = reg
+            .address_space_create(d2, 0x2000_0000, 0x1_0000_0000, false)
+            .unwrap();
+        assert!(reg.quarantine_unstopped_pdb(vas2, 26, p[0], 0x1_0000));
+
+        // Free `p[0]` while both roots overlap it -> tagged with max overlapping incarnation 2.
+        assert_eq!(reg.pma_free_pages(d2, &[p[0]], 0x1_0000), NvStatus::OK);
+        assert!(reg.pma_quarantined_extents[0].extents.iter().any(
+            |&(start, len, inc, frozen)| start == p[0] && len == 0x1_0000 && inc == 2 && !frozen
+        ));
+
+        // Proof 2 FIRST: removes root 2, but root 1 still overlaps `p[0]`, so `p[0]` stays withheld.
+        reg.reclaim_quarantined_allocs_for_gpu(26, 2);
+        assert!(reg.pma_quarantined_extents[0]
+            .extents
+            .iter()
+            .any(|&(start, len, _, _)| start == p[0] && len == 0x1_0000));
+        let mut out = [0u64; 1];
+        assert_eq!(
+            reg.pma_alloc_pages(d2, 0x1_0000, &mut out),
+            NV_ERR_INSUFFICIENT_RESOURCES
+        );
+
+        // Proof 1 SECOND: removes root 1 (last overlapping root) -> `p[0]` MUST be reclaimed.
+        reg.reclaim_quarantined_allocs_for_gpu(26, 1);
+        assert!(reg.pma_quarantined_extents[0].extents.is_empty());
+        assert_eq!(reg.pma_alloc_pages(d2, 0x1_0000, &mut out), NvStatus::OK);
+        assert_eq!(out[0], p[0]);
+
+        // Case 2: If incarnation 1 is frozen before reverse-order proofs, frozen root 1 MUST
+        // continue blocking `p[0]` across both proof 2 and proof 1.
+        let mut reg_f1 = UvmInterfaceRegistry::new(false, false);
+        let uuid_f1 = [0x9f; 16];
+        let mut desc_f1 = UvmGpuDescriptor::tesla_v100(uuid_f1, 0x1db5, 0x102_0000);
+        desc_f1.gpu_id = 27;
+        desc_f1.incarnation = 1;
+        desc_f1.live_probe = true;
+        reg_f1.add_probed_gpu(desc_f1).unwrap();
+        reg_f1.set_gpu_pma_base(&uuid_f1, 0x100_0000);
+        let (sf1, _) = reg_f1.session_create().unwrap();
+        let f1_d1 = reg_f1.device_create(sf1, &uuid_f1).unwrap();
+        let (f1_vas1, _) = reg_f1
+            .address_space_create(f1_d1, 0x1000_0000, 0x1_0000_0000, false)
+            .unwrap();
+        let mut pf1 = [0u64; 2];
+        assert_eq!(
+            reg_f1.pma_alloc_pages(f1_d1, 0x1_0000, &mut pf1),
+            NvStatus::OK
+        );
+        assert!(reg_f1.quarantine_unstopped_pdb(f1_vas1, 27, pf1[0], 0x1_0000));
+        desc_f1.incarnation = 2;
+        reg_f1.add_probed_gpu(desc_f1).unwrap();
+        let f1_d2 = reg_f1.device_create(sf1, &uuid_f1).unwrap();
+        let (f1_vas2, _) = reg_f1
+            .address_space_create(f1_d2, 0x2000_0000, 0x1_0000_0000, false)
+            .unwrap();
+        assert!(reg_f1.quarantine_unstopped_pdb(f1_vas2, 27, pf1[0], 0x1_0000));
+        assert_eq!(
+            reg_f1.pma_free_pages(f1_d2, &[pf1[0]], 0x1_0000),
+            NvStatus::OK
+        );
+        assert!(reg_f1.freeze_quarantined_for_gpu(27, 1));
+        reg_f1.reclaim_quarantined_allocs_for_gpu(27, 2);
+        reg_f1.reclaim_quarantined_allocs_for_gpu(27, 1);
+        assert!(reg_f1.pma_quarantined_extents[0]
+            .extents
+            .iter()
+            .any(|&(start, len, _, _)| start == pf1[0] && len == 0x1_0000));
+        assert_eq!(
+            reg_f1.pma_alloc_pages(f1_d2, 0x1_0000, &mut out),
+            NV_ERR_INSUFFICIENT_RESOURCES
+        );
+
+        // Case 3: If incarnation 2 is frozen while `pf2[0]` is tagged with incarnation 2,
+        // proof 1 MUST NOT release the frozen extent.
+        let mut reg_f2 = UvmInterfaceRegistry::new(false, false);
+        let uuid_f2 = [0xa0; 16];
+        let mut desc_f2 = UvmGpuDescriptor::tesla_v100(uuid_f2, 0x1db5, 0x102_0000);
+        desc_f2.gpu_id = 28;
+        desc_f2.incarnation = 1;
+        desc_f2.live_probe = true;
+        reg_f2.add_probed_gpu(desc_f2).unwrap();
+        reg_f2.set_gpu_pma_base(&uuid_f2, 0x100_0000);
+        let (sf2, _) = reg_f2.session_create().unwrap();
+        let f2_d1 = reg_f2.device_create(sf2, &uuid_f2).unwrap();
+        let (f2_vas1, _) = reg_f2
+            .address_space_create(f2_d1, 0x1000_0000, 0x1_0000_0000, false)
+            .unwrap();
+        let mut pf2 = [0u64; 2];
+        assert_eq!(
+            reg_f2.pma_alloc_pages(f2_d1, 0x1_0000, &mut pf2),
+            NvStatus::OK
+        );
+        assert!(reg_f2.quarantine_unstopped_pdb(f2_vas1, 28, pf2[0], 0x1_0000));
+        desc_f2.incarnation = 2;
+        reg_f2.add_probed_gpu(desc_f2).unwrap();
+        let f2_d2 = reg_f2.device_create(sf2, &uuid_f2).unwrap();
+        let (f2_vas2, _) = reg_f2
+            .address_space_create(f2_d2, 0x2000_0000, 0x1_0000_0000, false)
+            .unwrap();
+        assert!(reg_f2.quarantine_unstopped_pdb(f2_vas2, 28, pf2[0], 0x1_0000));
+        assert_eq!(
+            reg_f2.pma_free_pages(f2_d2, &[pf2[0]], 0x1_0000),
+            NvStatus::OK
+        );
+        assert!(reg_f2.freeze_quarantined_for_gpu(28, 2));
+        reg_f2.reclaim_quarantined_allocs_for_gpu(28, 1);
+        assert!(reg_f2.pma_quarantined_extents[0]
+            .extents
+            .iter()
+            .any(|&(start, len, _, frozen)| start == pf2[0] && len == 0x1_0000 && frozen));
+        assert_eq!(
+            reg_f2.pma_alloc_pages(f2_d2, 0x1_0000, &mut out),
+            NV_ERR_INSUFFICIENT_RESOURCES
+        );
     }
 }

@@ -57,14 +57,27 @@ struct Mock {
     /// Optional per-resource-id fault injection for `map_channel_resource` whose rollback could
     /// not confirm TLB invalidation (`ChannelMapOutcome::FailedRollbackUnconfirmed`).
     fail_map_resource_unconfirmed: Option<(u32, NvStatus)>,
-    /// Optional token on which `unmap_external` returns `Err(Unavailable("quarantine-pin-nomem"))`.
+    /// Optional token on which `unmap_external` returns `Err(Unavailable("quarantine-pin-nomem"))`
+    /// BEFORE clearing PTEs (`ptes_cleared: false`).
     fail_unmap_external_on_token: Option<u64>,
+    /// Optional token on which `unmap_external` clears PTEs and then fails TLB invalidation
+    /// (`ptes_cleared: true`).
+    fail_unmap_external_after_clear_on_token: Option<u64>,
+    /// Optional token on which `try_retire_gpu_va_space` refuses retirement (returns `Ok(false)`),
+    /// forcing file close to pin remaining external mappings and keep the tree.
+    fail_retire_gpu_va_space_on_token: Option<u64>,
     /// Optional `(token, status)` fault injection for `semaphore_pool_map_user`.
     fail_pool_map_user_on_token: Option<(u64, NvStatus)>,
     /// Optional token on which `semaphore_pool_unmap_user` fails TLB invalidation.
     fail_pool_unmap_user_on_token: Option<u64>,
     /// Records `(gpu_va_space, channel)` pairs received by `bind_channel`.
     bound_va_spaces: Vec<(u64, u64)>,
+    /// Records `(gpu_va_space, memory_client, memory_object)` passed to
+    /// `pin_external_for_kept_va_space`.
+    pinned_externals: Vec<(u64, u32, u32)>,
+    /// Retained semaphore pools `(base, pending_tree_tokens)` awaiting unmap/retirement
+    /// confirmation before `pool_free`.
+    retained_pools: Vec<(u64, Vec<u64>)>,
 }
 
 struct MockTree {
@@ -157,7 +170,31 @@ impl Backend for Mock {
     fn destroy_gpu_va_space(&mut self, token: u64) -> Result<(), Unavailable> {
         self.log.push(format!("destroy_gpu_va_space {token:x}"));
         self.trees.retain(|tree| tree.token != token);
+        let mut freed = Vec::new();
+        self.retained_pools.retain_mut(|(pool_base, pending)| {
+            pending.retain(|&t| t != token);
+            if pending.is_empty() {
+                freed.push(*pool_base);
+                return false;
+            }
+            true
+        });
+        for pool_base in freed {
+            self.log.push(format!("pool_free {pool_base:x}"));
+        }
         Ok(())
+    }
+    fn try_retire_gpu_va_space(&mut self, token: u64) -> Result<bool, Unavailable> {
+        if self.fail_retire_gpu_va_space_on_token == Some(token)
+            || self
+                .trees
+                .iter()
+                .any(|tree| tree.token == token && tree.hold.keeps_memory())
+        {
+            return Ok(false);
+        }
+        self.destroy_gpu_va_space(token)?;
+        Ok(true)
     }
     fn hold_gpu_va_space(&mut self, token: u64) -> Result<(), Unavailable> {
         self.log.push(format!("hold_gpu_va_space {token:x}"));
@@ -173,6 +210,16 @@ impl Backend for Mock {
         if let Some(tree) = self.tree(token) {
             tree.hold = TreeHold::Kept;
         }
+        Ok(())
+    }
+    fn pin_external_for_kept_va_space(
+        &mut self,
+        token: u64,
+        memory_client: u32,
+        memory_object: u32,
+    ) -> Result<(), Unavailable> {
+        self.pinned_externals
+            .push((token, memory_client, memory_object));
         Ok(())
     }
     fn external_map_table_full(&mut self, gpu: u8) {
@@ -208,15 +255,29 @@ impl Backend for Mock {
         length: u64,
         _memory_client: u32,
         _memory_object: u32,
-    ) -> Result<(), Unavailable> {
+    ) -> Result<(), ExternalUnmapFailure> {
         self.log
             .push(format!("unmap_external {token:x} {base:x} {length:x}"));
         if self.fail_unmap_external_on_token == Some(token) {
-            return Err(Unavailable("quarantine-pin-nomem"));
+            return Err(ExternalUnmapFailure {
+                error: Unavailable("quarantine-pin-nomem"),
+                ptes_cleared: false,
+            });
         }
         if let Some(tree) = self.tree(token) {
             tree.mapped
                 .retain(|&(start, end)| end <= base || start >= base + length);
+        }
+        if self.fail_unmap_external_after_clear_on_token == Some(token) {
+            if let Some(tree) = self.tree(token) {
+                if tree.hold == TreeHold::Normal {
+                    tree.hold = TreeHold::Unstopped;
+                }
+            }
+            return Err(ExternalUnmapFailure {
+                error: Unavailable("tlb-invalidate-failed"),
+                ptes_cleared: true,
+            });
         }
         Ok(())
     }
@@ -389,23 +450,53 @@ impl Backend for Mock {
         if self.fail_pool_unmap_user_on_token == Some(token) {
             return Err(Unavailable("tlb-invalidate-failed"));
         }
+        let mut freed = Vec::new();
+        self.retained_pools.retain_mut(|(pool_base, pending)| {
+            if *pool_base == base {
+                pending.retain(|&t| t != token);
+                if pending.is_empty() {
+                    freed.push(*pool_base);
+                    return false;
+                }
+            }
+            true
+        });
+        for pool_base in freed {
+            self.log.push(format!("pool_free {pool_base:x}"));
+        }
         Ok(())
     }
     fn semaphore_pool_map_cpu(&mut self, base: u64) -> Result<NvStatus, Unavailable> {
         Ok(self.step("pool_map_cpu", format!("pool_map_cpu {base:x}")))
     }
-    /// As `KernelUvmBackend::semaphore_pool_free`: the pages stay, owned by no file, while a
-    /// page tree of the file may map them for a channel that was not confirmed stopped.
+    /// As `KernelUvmBackend::semaphore_pool_free`: the pages stay keyed to any held/kept page
+    /// trees of the file that may still map them, and free automatically once those trees retire.
     fn semaphore_pool_free(&mut self, base: u64) -> Result<(), Unavailable> {
-        if self.trees.iter().any(|tree| tree.hold.keeps_memory()) {
+        let held: Vec<u64> = self
+            .trees
+            .iter()
+            .filter(|tree| tree.hold.keeps_memory())
+            .map(|tree| tree.token)
+            .collect();
+        if !held.is_empty() {
             self.log.push(format!("pool_disown {base:x}"));
+            self.retained_pools.push((base, held));
         } else {
             self.log.push(format!("pool_free {base:x}"));
         }
         Ok(())
     }
-    fn semaphore_pool_retain(&mut self, base: u64) -> Result<(), Unavailable> {
+    fn semaphore_pool_retain(
+        &mut self,
+        base: u64,
+        pending_trees: &[u64],
+    ) -> Result<(), Unavailable> {
         self.log.push(format!("pool_retain {base:x}"));
+        if pending_trees.is_empty() {
+            self.log.push(format!("pool_free {base:x}"));
+        } else {
+            self.retained_pools.push((base, pending_trees.to_vec()));
+        }
         Ok(())
     }
     /// The eager path of `KernelUvmBackend::managed_map_cpu_gpu` (no replayable fault
@@ -6133,7 +6224,8 @@ fn alloc_semaphore_pool_rolls_back_earlier_gpus_and_retains_on_unconfirmed_unmap
     mock.taken();
 
     // Case 1: GPU A (0x101) maps the pool, GPU B (0x102) fails with 0x65 (confirmed rollback on B).
-    // Earlier GPU A MUST be unmapped before `pool_free` releases the backing.
+    // Earlier GPU A MUST be unmapped before `pool_free` releases the backing, and the VA span
+    // MUST be immediately reusable.
     mock.fail_pool_map_user_on_token = Some((0x102, NvStatus(0x65)));
     assert_eq!(
         pool(&mut file, &mut mock, 0x3000_0000, 0x1000, &[], 0),
@@ -6152,9 +6244,27 @@ fn alloc_semaphore_pool_rolls_back_earlier_gpus_and_retains_on_unconfirmed_unmap
         unmap_pos < free_pos,
         "GPU A unmap must complete before freeing pool backing: {log1:?}"
     );
+    assert!(mock.retained_pools.is_empty());
+    assert_eq!(
+        range(
+            &mut file,
+            &mut mock,
+            ioctl::UVM_CREATE_EXTERNAL_RANGE,
+            0x3000_0000,
+            0x1000
+        ),
+        0,
+        "confirmed rollback must release the VA range immediately"
+    );
+    assert_eq!(
+        range(&mut file, &mut mock, ioctl::UVM_FREE, 0x3000_0000, 0x1000),
+        0
+    );
+    mock.taken();
 
     // Case 2: GPU A (0x101) maps the pool, GPU B (0x102) fails with 0x65, and GPU A's rollback
-    // unmap/invalidation cannot be confirmed. The pool backing MUST be retained, NOT freed!
+    // unmap/invalidation cannot be confirmed. BOTH the pool backing AND the VA span MUST stay
+    // reserved until unmap/invalidation confirms!
     mock.fail_pool_unmap_user_on_token = Some(0x101);
     assert_eq!(
         pool(&mut file, &mut mock, 0x3100_0000, 0x1000, &[], 0),
@@ -6173,4 +6283,518 @@ fn alloc_semaphore_pool_rolls_back_earlier_gpus_and_retains_on_unconfirmed_unmap
         !log2.iter().any(|e| e == "pool_free 31000000"),
         "unconfirmed rollback must NEVER free semaphore pool backing: {log2:?}"
     );
+    assert_eq!(mock.retained_pools, vec![(0x3100_0000, vec![0x101])]);
+    // While the rollback timeout persists, the same VA must remain unavailable to all range ops.
+    assert_eq!(
+        range(
+            &mut file,
+            &mut mock,
+            ioctl::UVM_CREATE_EXTERNAL_RANGE,
+            0x3100_0000,
+            0x1000
+        ),
+        IN_USE,
+        "retained semaphore pool VA must stay reserved while rollback unmap is unconfirmed"
+    );
+    assert_eq!(
+        range(&mut file, &mut mock, ioctl::UVM_FREE, 0x3100_0000, 0x1000),
+        status::INVALID_ADDRESS.0,
+        "UVM_FREE must not remove a retained semaphore pool reservation"
+    );
+    assert_eq!(
+        pool(&mut file, &mut mock, 0x3100_0000, 0x1000, &[], 0),
+        IN_USE,
+        "retrying pool allocation at the same VA while unmap still fails must reject reuse"
+    );
+    let log_still_failing = mock.taken();
+    assert!(
+        !log_still_failing.iter().any(|e| e == "pool_free 31000000"),
+        "failing retry must not free retained backing: {log_still_failing:?}"
+    );
+    assert_eq!(mock.retained_pools, vec![(0x3100_0000, vec![0x101])]);
+
+    // Clear the transient fault and trigger zombie cleanup: confirmed unmap MUST free the
+    // retained backing AND make the exact same VA available again.
+    mock.fail_pool_unmap_user_on_token = None;
+    mock.fail_pool_map_user_on_token = None;
+    assert_eq!(
+        call(
+            &mut file,
+            &mut mock,
+            ioctl::UVM_CLEAN_UP_ZOMBIE_RESOURCES,
+            &[]
+        )
+        .0,
+        0
+    );
+    let log_reclaim = mock.taken();
+    let reclaim_unmap = log_reclaim
+        .iter()
+        .position(|e| e == "pool_unmap_user 31000000 101")
+        .expect("cleanup must retry semaphore_pool_unmap_user on pending GPU A");
+    let reclaim_free = log_reclaim
+        .iter()
+        .position(|e| e == "pool_free 31000000")
+        .expect("confirmed cleanup must free retained semaphore pool backing");
+    assert!(
+        reclaim_unmap < reclaim_free,
+        "confirmed unmap must precede pool_free: {log_reclaim:?}"
+    );
+    assert!(mock.retained_pools.is_empty());
+    assert_eq!(
+        range(
+            &mut file,
+            &mut mock,
+            ioctl::UVM_CREATE_EXTERNAL_RANGE,
+            0x3100_0000,
+            0x1000
+        ),
+        0,
+        "same VA must become available again once retained pool cleanup confirms"
+    );
+    assert_eq!(
+        range(&mut file, &mut mock, ioctl::UVM_FREE, 0x3100_0000, 0x1000),
+        0
+    );
+    mock.taken();
+
+    // Case 3: Direct retry of `UVM_ALLOC_SEMAPHORE_POOL` at the same VA after the transient
+    // fault clears confirms unmap, frees old backing, and allocates the new pool cleanly.
+    mock.fail_pool_map_user_on_token = Some((0x102, NvStatus(0x65)));
+    mock.fail_pool_unmap_user_on_token = Some(0x101);
+    assert_eq!(
+        pool(&mut file, &mut mock, 0x3200_0000, 0x1000, &[], 0),
+        0x65
+    );
+    assert_eq!(mock.retained_pools, vec![(0x3200_0000, vec![0x101])]);
+    mock.fail_pool_map_user_on_token = None;
+    mock.fail_pool_unmap_user_on_token = None;
+    mock.taken();
+    assert_eq!(pool(&mut file, &mut mock, 0x3200_0000, 0x1000, &[], 0), 0);
+    let log_retry = mock.taken();
+    let retry_free = log_retry
+        .iter()
+        .position(|e| e == "pool_free 32000000")
+        .expect("retrying pool at same VA must free reclaimed backing first");
+    let retry_alloc = log_retry
+        .iter()
+        .position(|e| e == "pool_alloc 32000000 1000")
+        .expect("retrying pool at same VA must allocate fresh pool after reclaim");
+    assert!(
+        retry_free < retry_alloc,
+        "old backing must free before allocating fresh pool at same VA: {log_retry:?}"
+    );
+    assert!(mock.retained_pools.is_empty());
+    assert_eq!(
+        range(&mut file, &mut mock, ioctl::UVM_FREE, 0x3200_0000, 0x1000),
+        0
+    );
+    mock.taken();
+
+    // Case 4: Detaching GPU A while rollback unmap still fails keeps GPU A's tree and keeps the
+    // backing keyed to kept tree 0x101, while releasing the VA reservation on the VaSpace.
+    mock.fail_pool_map_user_on_token = Some((0x102, NvStatus(0x65)));
+    mock.fail_pool_unmap_user_on_token = Some(0x101);
+    assert_eq!(
+        pool(&mut file, &mut mock, 0x3300_0000, 0x1000, &[], 0),
+        0x65
+    );
+    mock.taken();
+    assert_eq!(
+        call(
+            &mut file,
+            &mut mock,
+            ioctl::UVM_UNREGISTER_GPU_VASPACE,
+            &[(0, &UUID_A)]
+        )
+        .0,
+        0
+    );
+    let log_detach = mock.taken();
+    assert!(
+        log_detach
+            .iter()
+            .any(|e| e == "pool_unmap_user 33000000 101"),
+        "unregister_gpu_va_space must retry retained pool unmap: {log_detach:?}"
+    );
+    assert!(
+        log_detach.iter().any(|e| e == "keep_gpu_va_space 101"),
+        "failed retained pool unmap during detach must keep GPU A's page tree: {log_detach:?}"
+    );
+    assert!(
+        !log_detach.iter().any(|e| e == "pool_free 33000000"),
+        "backing mapped by kept tree 0x101 must stay retained until 0x101 retires: {log_detach:?}"
+    );
+    assert_eq!(mock.retained_pools, vec![(0x3300_0000, vec![0x101])]);
+    assert_eq!(
+        range(
+            &mut file,
+            &mut mock,
+            ioctl::UVM_CREATE_EXTERNAL_RANGE,
+            0x3300_0000,
+            0x1000
+        ),
+        0,
+        "VA reservation must clear once pending GPU VA space is detached"
+    );
+}
+
+#[test]
+fn file_close_retires_or_pins_external_maps_before_keeping_page_tree() {
+    fn map_obj(
+        file: &mut TestFile,
+        mock: &mut Mock,
+        base: u64,
+        length: u64,
+        entries: &[Vec<u8>],
+        client: u32,
+        object: u32,
+    ) -> u32 {
+        let route = ioctl::route_of(ioctl::UVM_MAP_EXTERNAL_ALLOCATION).unwrap();
+        let mut block = vec![0u8; route.size];
+        put64(&mut block, 0, base);
+        put64(&mut block, 8, length);
+        for (index, entry) in entries.iter().enumerate() {
+            block[0x18 + 0x24 * index..0x18 + 0x24 * (index + 1)].copy_from_slice(entry);
+        }
+        put64(&mut block, 0x2418, entries.len() as u64);
+        put32(&mut block, 0x2420, 8);
+        put32(&mut block, 0x2424, client);
+        put32(&mut block, 0x2428, object);
+        assert_eq!(
+            file.ioctl(&ENV, mock, route.command, &mut block, MmTarget::NotUvm),
+            Ok(0)
+        );
+        ioctl::get32(&block, route.status)
+    }
+
+    let attr_a = attributes(&UUID_A, [1, 0, 0, 0, 0]);
+    let attr_b = attributes(&UUID_B, [1, 0, 0, 0, 0]);
+
+    // Case A: pre-clear unmap failure (quarantine-pin-nomem) AND page-directory retirement fails
+    // on file close -> MUST pin EVERY remaining external mapping before keeping the page tree.
+    let (mut file, mut mock) = ready();
+    for base in [0x2000_0000u64, 0x2001_0000] {
+        assert_eq!(
+            range(
+                &mut file,
+                &mut mock,
+                ioctl::UVM_CREATE_EXTERNAL_RANGE,
+                base,
+                0x1_0000
+            ),
+            0
+        );
+    }
+    assert_eq!(
+        map_obj(
+            &mut file,
+            &mut mock,
+            0x2000_0000,
+            0x1_0000,
+            core::slice::from_ref(&attr_a),
+            0xc1d0_0001,
+            0x5c00_0051
+        ),
+        0
+    );
+    assert_eq!(
+        map_obj(
+            &mut file,
+            &mut mock,
+            0x2001_0000,
+            0x1_0000,
+            core::slice::from_ref(&attr_a),
+            0xc1d0_0001,
+            0x5c00_0052
+        ),
+        0
+    );
+    mock.fail_unmap_external_on_token = Some(0x101);
+    mock.fail_retire_gpu_va_space_on_token = Some(0x101);
+    mock.taken();
+    assert_eq!(file.release(&mut mock), Ok(()));
+    let log_a = mock.taken();
+    assert!(
+        log_a.iter().any(|e| e == "keep_gpu_va_space 101"),
+        "failed page-dir retirement on close must keep page tree: {log_a:?}"
+    );
+    assert!(
+        !log_a.iter().any(|e| e == "destroy_gpu_va_space 101"),
+        "unretired page tree must not be destroyed: {log_a:?}"
+    );
+    assert_eq!(
+        mock.mapped(0x101),
+        vec![(0x2000_0000, 0x2001_0000), (0x2001_0000, 0x2002_0000)],
+        "kept tree still maps both external allocations"
+    );
+    assert_eq!(
+        mock.pinned_externals,
+        vec![
+            (0x101, 0xc1d0_0001, 0x5c00_0051),
+            (0x101, 0xc1d0_0001, 0x5c00_0052),
+        ],
+        "file close must infallibly pin every remaining external mapping before keeping a tree"
+    );
+
+    // Case B: pre-clear unmap failure on file close when page-directory retirement SUCCEEDS ->
+    // tree is retired cleanly without keeping or pinning.
+    let (mut file, mut mock) = ready();
+    assert_eq!(
+        range(
+            &mut file,
+            &mut mock,
+            ioctl::UVM_CREATE_EXTERNAL_RANGE,
+            0x2000_0000,
+            0x1_0000
+        ),
+        0
+    );
+    assert_eq!(
+        map_obj(
+            &mut file,
+            &mut mock,
+            0x2000_0000,
+            0x1_0000,
+            core::slice::from_ref(&attr_a),
+            0xc1d0_0001,
+            0x5c00_0051
+        ),
+        0
+    );
+    mock.fail_unmap_external_on_token = Some(0x101);
+    mock.taken();
+    assert_eq!(file.release(&mut mock), Ok(()));
+    let log_b = mock.taken();
+    assert!(
+        log_b.iter().any(|e| e == "destroy_gpu_va_space 101"),
+        "successful page-dir retirement must destroy tree on close: {log_b:?}"
+    );
+    assert!(
+        !log_b.iter().any(|e| e == "keep_gpu_va_space 101"),
+        "retired tree must not be kept: {log_b:?}"
+    );
+    assert!(mock.trees.is_empty());
+    assert!(mock.pinned_externals.is_empty());
+
+    // Case C: multi-GPU close where GPU A fails TLB invalidation on its first external mapping
+    // (leaving its second external mapping unvisited) while GPU B is healthy -> GPU A keeps its
+    // tree with BOTH mappings pinned AND GPU B is still unmapped and destroyed cleanly.
+    let (mut file, mut mock) = ready();
+    assert_eq!(register_gpu(&mut file, &mut mock, &UUID_B).0, 0);
+    assert_eq!(register_va_space(&mut file, &mut mock, &UUID_B), 0);
+    for base in [0x2000_0000u64, 0x2001_0000, 0x2002_0000] {
+        assert_eq!(
+            range(
+                &mut file,
+                &mut mock,
+                ioctl::UVM_CREATE_EXTERNAL_RANGE,
+                base,
+                0x1_0000
+            ),
+            0
+        );
+    }
+    assert_eq!(
+        map_obj(
+            &mut file,
+            &mut mock,
+            0x2000_0000,
+            0x1_0000,
+            core::slice::from_ref(&attr_a),
+            0xc1d0_0001,
+            0x5c00_0051
+        ),
+        0
+    );
+    assert_eq!(
+        map_obj(
+            &mut file,
+            &mut mock,
+            0x2001_0000,
+            0x1_0000,
+            core::slice::from_ref(&attr_a),
+            0xc1d0_0001,
+            0x5c00_0052
+        ),
+        0
+    );
+    assert_eq!(
+        map_obj(
+            &mut file,
+            &mut mock,
+            0x2002_0000,
+            0x1_0000,
+            core::slice::from_ref(&attr_b),
+            0xc1d0_0001,
+            0x5c00_0053
+        ),
+        0
+    );
+    mock.fail_unmap_external_after_clear_on_token = Some(0x101);
+    mock.taken();
+    assert_eq!(file.release(&mut mock), Ok(()));
+    let log_c = mock.taken();
+    assert!(
+        log_c.iter().any(|e| e == "keep_gpu_va_space 101"),
+        "GPU A must be kept after post-clear TLB failure: {log_c:?}"
+    );
+    assert!(
+        log_c
+            .iter()
+            .any(|e| e == "unmap_external 102 20020000 10000"),
+        "failure on GPU A must not skip unmapping healthy GPU B: {log_c:?}"
+    );
+    assert!(
+        log_c.iter().any(|e| e == "destroy_gpu_va_space 102"),
+        "failure on GPU A must not skip destroying healthy GPU B: {log_c:?}"
+    );
+    assert_eq!(
+        mock.pinned_externals,
+        vec![
+            (0x101, 0xc1d0_0001, 0x5c00_0051),
+            (0x101, 0xc1d0_0001, 0x5c00_0052),
+        ],
+        "both GPU A external mappings must be pinned before keeping GPU A's tree, and none for GPU B"
+    );
+}
+
+#[test]
+fn external_object_distinguishes_pre_clear_and_post_clear_unmap_failures() {
+    fn try_unmap_external(
+        file: &mut TestFile,
+        mock: &mut Mock,
+        base: u64,
+        length: u64,
+        uuid: &[u8; 16],
+    ) -> Result<i32, Unavailable> {
+        let route = ioctl::route_of(ioctl::UVM_UNMAP_EXTERNAL).unwrap();
+        let mut block = vec![0u8; route.size];
+        block[0..8].copy_from_slice(&base.to_le_bytes());
+        block[8..16].copy_from_slice(&length.to_le_bytes());
+        block[0x10..0x20].copy_from_slice(uuid);
+        file.ioctl(&ENV, mock, route.command, &mut block, MmTarget::NotUvm)
+    }
+
+    let (mut file, mut mock) = ready();
+    assert_eq!(
+        range(
+            &mut file,
+            &mut mock,
+            ioctl::UVM_CREATE_EXTERNAL_RANGE,
+            0x2000_0000,
+            0x3000
+        ),
+        0
+    );
+    let attr_a = attributes(&UUID_A, [1, 0, 0, 0, 0]);
+    assert_eq!(
+        map(
+            &mut file,
+            &mut mock,
+            0x2000_0000,
+            0x3000,
+            core::slice::from_ref(&attr_a),
+            1
+        ),
+        0
+    );
+
+    // Subcase 1: pre-clear failure (`quarantine-pin-nomem`) leaves PTEs intact, so the mapping
+    // MUST remain visible in `external_object(...)`.
+    mock.fail_unmap_external_on_token = Some(0x101);
+    assert_eq!(
+        try_unmap_external(&mut file, &mut mock, 0x2000_0000, 0x3000, &UUID_A),
+        Err(Unavailable("quarantine-pin-nomem"))
+    );
+    assert_eq!(
+        file.external_object(0x2000_0000, 0x3000),
+        Some((0xc1d0_0001, 0x5c00_0052, 0)),
+        "pre-clear unmap failure must leave mapping visible to external_object"
+    );
+    assert_eq!(checked_maps(&file), vec![(0, 0x2000_0000, 0x2000_2fff, 0)]);
+    mock.fail_unmap_external_on_token = None;
+
+    // Subcase 2: post-clear partial hole-punch failure (`tlb-invalidate-failed`) clears PTEs for
+    // the middle page only -> left and right subranges stay visible in `external_object`, while
+    // the cleared middle hole is excluded from `external_object` yet retained in the map ledger
+    // for retry/cleanup.
+    mock.fail_unmap_external_after_clear_on_token = Some(0x101);
+    assert_eq!(
+        try_unmap_external(&mut file, &mut mock, 0x2000_1000, 0x1000, &UUID_A),
+        Err(Unavailable("tlb-invalidate-failed"))
+    );
+    assert_eq!(
+        file.external_object(0x2000_0000, 0x1000),
+        Some((0xc1d0_0001, 0x5c00_0052, 0)),
+        "live left subrange must remain visible"
+    );
+    assert_eq!(
+        file.external_object(0x2000_2000, 0x1000),
+        Some((0xc1d0_0001, 0x5c00_0052, 0x2000)),
+        "live right subrange must remain visible with exact offset"
+    );
+    assert_eq!(
+        file.external_object(0x2000_1000, 0x1000),
+        None,
+        "post-clear failed unmap must exclude cleared hole from external_object"
+    );
+    assert_eq!(
+        file.external_object(0x2000_0000, 0x3000),
+        None,
+        "range spanning a post-clear failed hole must not resolve in external_object"
+    );
+    assert_eq!(
+        checked_maps(&file),
+        vec![
+            (0, 0x2000_0000, 0x2000_0fff, 0),
+            (0, 0x2000_1000, 0x2000_1fff, 0x1000),
+            (0, 0x2000_2000, 0x2000_2fff, 0x2000),
+        ],
+        "cleared middle hole must remain in the software ledger for retry/cleanup"
+    );
+
+    // Clearing the TLB fault and retrying the middle hole removes ONLY the hole entry.
+    mock.fail_unmap_external_after_clear_on_token = None;
+    assert_eq!(
+        unmap_external(&mut file, &mut mock, 0x2000_1000, 0x1000, &UUID_A),
+        0
+    );
+    assert_eq!(
+        checked_maps(&file),
+        vec![
+            (0, 0x2000_0000, 0x2000_0fff, 0),
+            (0, 0x2000_2000, 0x2000_2fff, 0x2000),
+        ]
+    );
+    assert_eq!(
+        file.external_object(0x2000_0000, 0x1000),
+        Some((0xc1d0_0001, 0x5c00_0052, 0))
+    );
+    assert_eq!(
+        file.external_object(0x2000_2000, 0x1000),
+        Some((0xc1d0_0001, 0x5c00_0052, 0x2000))
+    );
+
+    // Subcase 3: post-clear failure on a full entry excludes it from `external_object` while
+    // retaining it in the ledger until retry confirms invalidation.
+    mock.fail_unmap_external_after_clear_on_token = Some(0x101);
+    assert_eq!(
+        try_unmap_external(&mut file, &mut mock, 0x2000_2000, 0x1000, &UUID_A),
+        Err(Unavailable("tlb-invalidate-failed"))
+    );
+    assert_eq!(file.external_object(0x2000_2000, 0x1000), None);
+    assert_eq!(
+        checked_maps(&file),
+        vec![
+            (0, 0x2000_0000, 0x2000_0fff, 0),
+            (0, 0x2000_2000, 0x2000_2fff, 0x2000),
+        ]
+    );
+    mock.fail_unmap_external_after_clear_on_token = None;
+    assert_eq!(
+        unmap_external(&mut file, &mut mock, 0x2000_2000, 0x1000, &UUID_A),
+        0
+    );
+    assert_eq!(checked_maps(&file), vec![(0, 0x2000_0000, 0x2000_0fff, 0)]);
 }

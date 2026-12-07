@@ -6832,6 +6832,10 @@ fn schedule_confirmed_retiring_retry_allows_replacement_default_runlist() {
     assert_eq!(ch_3b0.runlist, 0);
     assert!(ch_3b0.runlist_set);
     assert!(
+        ch_3b0.bound && ch_3b0.on_runlist && ch_3b0.enabled && ch_3b0.enable_staged,
+        "confirmed retirement retry must bind, enable, and stage replacement CH_3B0"
+    );
+    assert!(
         world.engine.log.iter().any(|e| e.starts_with("unbind "))
             && world
                 .engine
@@ -6839,6 +6843,21 @@ fn schedule_confirmed_retiring_retry_allows_replacement_default_runlist() {
                 .iter()
                 .any(|e| e.starts_with("instance-free ")),
         "schedule must finalize retiring CE channel on runlist 5 before selecting GR0: {:?}",
+        world.engine.log
+    );
+    assert!(
+        world
+            .engine
+            .log
+            .iter()
+            .any(|e| e.starts_with(&format!("bind ch={:x} ", ch_3b0.id)))
+            && world
+                .engine
+                .log
+                .iter()
+                .any(|e| e == &format!("enable ch={:x}", ch_3b0.id))
+            && world.engine.log.iter().any(|e| e == "runlist-submit rl=0"),
+        "schedule must bind, enable, and submit replacement CH_3B0 on runlist 0: {:?}",
         world.engine.log
     );
 }
@@ -7082,6 +7101,201 @@ fn checked_unbind_failure_retains_channel_and_userd_until_recovery_succeeds() {
                 .any(|e| e.starts_with("instance-free ")),
         "recovery must finalize retired channel once unbind succeeds: {:?}",
         world.engine.log
+    );
+}
+
+#[test]
+fn group_free_with_channel_preempt_retains_group_for_sibling_channel_unbind() {
+    let mut world = World::new();
+    world.engine.ce2_runlist = Some(5);
+    const TSG_H: u32 = 0x5c00_00f0;
+    const CH_B: u32 = 0x5c00_00f1;
+    const CH_A: u32 = 0x5c00_00f2;
+    const COPY_OBJ: u32 = 0x5c00_00f3;
+    const COPY_OBJ_B: u32 = 0x5c00_00f5;
+    const TSG_NEXT: u32 = 0x5c00_00f4;
+
+    assert_eq!(
+        world
+            .alloc(
+                DEVICE,
+                TSG_H,
+                channel::CLASS_GROUP,
+                &group_params(0, SPACE, channel::ENGINE_COPY0 + 2),
+            )
+            .0,
+        0
+    );
+    let client = world.client;
+    let hw_tsg = world.node.classes.channels.group(client, TSG_H).unwrap().id;
+
+    // Allocate `flag_3b0` sibling `CH_B` first (slot 0) and ordinary `CH_A` second (slot 1)
+    // so recovery visits `CH_B` (which relies on the group-level pending-preempt record) first.
+    let mut ch_b_bytes = ChannelParams::workload(0, NOTIFIER, 0).bytes();
+    let orig_flags = u32::from_le_bytes(ch_b_bytes[0x14..0x18].try_into().unwrap());
+    ch_b_bytes[0x14..0x18].copy_from_slice(&(orig_flags | (1 << 6)).to_le_bytes());
+    assert_eq!(
+        world
+            .alloc(TSG_H, CH_B, channel::CLASS_CHANNEL, &ch_b_bytes)
+            .0,
+        0
+    );
+    let ch_a_params = ChannelParams::workload(1, NOTIFIER, 0);
+    assert_eq!(
+        world
+            .alloc(TSG_H, CH_A, channel::CLASS_CHANNEL, &ch_a_params.bytes())
+            .0,
+        0
+    );
+    assert_eq!(
+        world
+            .alloc(CH_A, COPY_OBJ, channel::CLASS_COPY, &copy_params(0, 2))
+            .0,
+        0
+    );
+    assert_eq!(
+        world
+            .alloc(CH_B, COPY_OBJ_B, channel::CLASS_COPY, &copy_params(0, 2))
+            .0,
+        0
+    );
+    assert_eq!(world.control(TSG_H, channel::CMD_SCHEDULE, &[1, 0, 0]).0, 0);
+    let ch_b_id = world
+        .node
+        .classes
+        .channels
+        .channel(client, CH_B)
+        .unwrap()
+        .id;
+    let ch_a_id = world
+        .node
+        .classes
+        .channels
+        .channel(client, CH_A)
+        .unwrap()
+        .id;
+    assert!(
+        world
+            .node
+            .classes
+            .channels
+            .channel(client, CH_B)
+            .unwrap()
+            .bound
+    );
+    assert!(
+        world
+            .node
+            .classes
+            .channels
+            .channel(client, CH_A)
+            .unwrap()
+            .bound
+    );
+
+    // Retire `CH_A` with preempt failing (sets `CH_A.pending_preempt_group = Some(hw_tsg)`),
+    // then retire `CH_B` (`flag_3b0`, so `CH_B` stays bound with `pending_preempt_group == None`),
+    // then free `TSG_H` (`has_channel_preempt == true`).
+    world.engine.fail = Some(("preempt", NvStatus(0x65)));
+    assert_eq!(world.free(CH_A), 0);
+    assert_eq!(world.free(CH_B), 0);
+    assert_eq!(world.free(TSG_H), 0);
+
+    // While TSG preempt still fails, recovery MUST retain the group record so `CH_B` also
+    // retries preemption and is NEVER unbound before TSG preemption is confirmed.
+    world.engine.take();
+    world
+        .node
+        .classes
+        .channels
+        .recover_retired_channels(&mut world.engine, GPU);
+    assert!(
+        world
+            .engine
+            .log
+            .iter()
+            .any(|e| e.starts_with(&format!("preempt group={hw_tsg:x} "))),
+        "expected preempt retry on retained group: {:?}",
+        world.engine.log
+    );
+    assert!(
+        !world.engine.log.iter().any(|e| e.starts_with("unbind "))
+            && !world
+                .engine
+                .log
+                .iter()
+                .any(|e| e.starts_with("instance-free "))
+            && !world
+                .engine
+                .log
+                .iter()
+                .any(|e| e.starts_with("method-buffers-free ")),
+        "sibling bound channel must NOT unbind or free while TSG preempt remains unconfirmed: {:?}",
+        world.engine.log
+    );
+
+    // Once preempt succeeds, recovery unbinds and frees BOTH channels and frees the group once.
+    world.engine.fail = None;
+    world.engine.take();
+    world
+        .node
+        .classes
+        .channels
+        .recover_retired_channels(&mut world.engine, GPU);
+    assert!(
+        world
+            .engine
+            .log
+            .iter()
+            .any(|e| e == &format!("unbind ch={ch_b_id:x}"))
+            && world
+                .engine
+                .log
+                .iter()
+                .any(|e| e == &format!("unbind ch={ch_a_id:x}")),
+        "recovery must unbind both retired sibling channels once preempt confirms: {:?}",
+        world.engine.log
+    );
+    assert_eq!(
+        world
+            .engine
+            .log
+            .iter()
+            .filter(|e| e.starts_with("instance-free "))
+            .count(),
+        2
+    );
+    assert_eq!(
+        world
+            .engine
+            .log
+            .iter()
+            .filter(|e| *e == &format!("method-buffers-free group={hw_tsg:x}"))
+            .count(),
+        1
+    );
+
+    // Hardware TSG ID is now cleanly reusable.
+    assert_eq!(
+        world
+            .alloc(
+                DEVICE,
+                TSG_NEXT,
+                channel::CLASS_GROUP,
+                &group_params(0, SPACE, channel::ENGINE_COPY0 + 2),
+            )
+            .0,
+        0
+    );
+    assert_eq!(
+        world
+            .node
+            .classes
+            .channels
+            .group(client, TSG_NEXT)
+            .unwrap()
+            .id,
+        hw_tsg
     );
 }
 

@@ -1456,13 +1456,21 @@ unsafe fn destroy_channel_hw(iface: &mut KernelUvmRegistry, channel: u64) -> u32
     unsafe {
         let vas = iface.channel_va_space(channel);
         let chan_identity = iface.channel_gpu_incarnation(channel);
+        let has_hw_state = iface.channel_has_hw_or_uncertain_state(channel);
         let frozen = iface.is_channel_frozen(channel)
             || chan_identity
                 .is_some_and(|(gid, inc)| crate::rmapi_node::is_gpu_incarnation_frozen(gid, inc));
         if frozen {
-            // Channel belongs to a permanently-frozen prior PCI incarnation: skip all
-            // hardware dispatch (disable/preempt/runlist/unbind/unmap) and retain the
-            // channel record and GPFIFO VA reservation indefinitely.
+            if !has_hw_state {
+                // Pure software-only channel that never acquired hardware state (never bound,
+                // never mapped GPFIFO, not teardown_failed): release cleanly without touching
+                // hardware or leaking a fixed channel table slot.
+                return iface.channel_destroy(channel).0;
+            }
+            // Channel has hardware or uncertain teardown state and belongs to a
+            // permanently-frozen prior PCI incarnation: skip all hardware dispatch
+            // (disable/preempt/runlist/unbind/unmap) and retain the channel record and
+            // GPFIFO VA reservation indefinitely.
             iface.channel_mark_frozen_teardown_failed(channel);
             if let Some(v) = vas {
                 iface.mark_vas_quarantine_overflow(v);

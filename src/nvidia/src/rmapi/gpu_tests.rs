@@ -22132,7 +22132,7 @@ mod pr10_tests {
         };
         let r2 = UvmPinRange {
             gpu_va_space: vas,
-            base: 0x2000_0000,
+            base: 0x4000_0000,
             length: 0x1000,
         };
         let r3 = UvmPinRange {
@@ -22339,19 +22339,20 @@ mod pr10_tests {
     fn find_dma_map_for_root_ignores_earlier_other_root_and_returns_frozen_row() {
         let mut classes = GpuClasses::<8>::new();
         let (client, dma, mem, va) = (0xc1d0_0001u32, 0x7501u32, 0x7502u32, 0x2000_0000u64);
-        // Slot 0: unfrozen row for another GPU/space with the same `(client, dma, mem, va)` key.
+        // Slot 0: unfrozen row for the SAME GPU (`0x1002`) but a different nonzero `space_id` (`10`)
+        // with the same `(client, dma, mem, va)` key so root filtering is tested independently of GPU.
         assert!(classes
             .record_dma_map(DmaMapRecord {
                 client,
                 dma,
                 memory: mem,
                 resolved_mem: mem,
-                gpu: 0x1001,
+                gpu: 0x1002,
                 space_pdb: 0x1100_0000,
                 space_id: 10,
                 va,
                 size: 0x2000,
-                phys_gpu: 0x1001,
+                phys_gpu: 0x1002,
                 phys_size: 0x2000,
                 phys_backing: None,
                 pending_cleanup: false,
@@ -22360,7 +22361,7 @@ mod pr10_tests {
                 dma_sparse: false,
             })
             .is_ok());
-        // Slot 1: frozen row for the requested GPU/space (same key, later in slot order).
+        // Slot 1: frozen row for the requested GPU/space (same key & GPU, later in slot order).
         assert!(classes
             .record_dma_map(DmaMapRecord {
                 client,
@@ -22382,11 +22383,12 @@ mod pr10_tests {
             })
             .is_ok());
 
-        // Plain `find_dma_map` hits slot 0 (wrong GPU), whereas `find_dma_map_for_root` filters
-        // inside the lookup and returns slot 1 (frozen) for `(0x1002, DeviceDefaultSpace(20))`.
+        // Plain `find_dma_map` hits slot 0 (wrong root `space_id = 10`), whereas
+        // `find_dma_map_for_root` filters on `req_root` independently of GPU and returns slot 1
+        // (frozen) for `(0x1002, DeviceDefaultSpace(20))`.
         assert_eq!(
-            classes.find_dma_map(client, dma, mem, va).unwrap().gpu,
-            0x1001
+            classes.find_dma_map(client, dma, mem, va).unwrap().space_id,
+            10
         );
         let found = classes
             .find_dma_map_for_root(
@@ -22397,7 +22399,9 @@ mod pr10_tests {
                 0x1002,
                 memory::DmaRoot::DeviceDefaultSpace(20),
             )
-            .expect("must find matching root's frozen record despite earlier other-GPU row");
+            .expect(
+                "must find matching root's frozen record despite earlier same-GPU other-root row",
+            );
         assert_eq!(found.gpu, 0x1002);
         assert_eq!(found.space_id, 20);
         assert!(found.permanently_frozen);

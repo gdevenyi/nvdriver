@@ -2748,6 +2748,26 @@ pub struct DmaPinReservation {
     count: usize,
 }
 
+/// Per-`objects`-slot fallback quarantine metadata pre-allocated during [`Table::insert`] so
+/// a kept UVM page tree can pin an existing live RM memory object infallibly even when
+/// `dma_quarantine_pins` cannot grow under OOM.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct InlineQuarantinePin {
+    active: bool,
+    quarantine_gpu: u32,
+    incarnation: u64,
+    permanently_frozen: bool,
+}
+
+impl InlineQuarantinePin {
+    const EMPTY: Self = Self {
+        active: false,
+        quarantine_gpu: 0,
+        incarnation: 0,
+        permanently_frozen: false,
+    };
+}
+
 /// The memory objects and CPU mappings of a node.
 pub struct Table<A: RmAlloc = DefaultAlloc> {
     pub objects: Slab<Object, 0, A>,
@@ -2757,6 +2777,9 @@ pub struct Table<A: RmAlloc = DefaultAlloc> {
     /// `memory`), allowing `remove()` to skip scanning `dma_mappings` when zero.
     dma_refs: DynVec<u32, A>,
     dma_refs_disabled: bool,
+    /// Per-`objects`-slot fallback quarantine pin pre-allocated on `insert()` so a kept page
+    /// tree can retain an existing object's backing with zero allocation under OOM.
+    inline_quarantine: DynVec<InlineQuarantinePin, A>,
     pub mappings: Slab<Mapping, 0, A>,
     pub dma_mappings: Slab<DmaMapping, 0, A>,
     /// O(1) chained hash index over `dma_mappings` keyed by `(client, dma_base_key(base))`.
@@ -2831,6 +2854,7 @@ impl<A: RmAlloc> Table<A> {
             obj_index: HandleIndex::new(),
             dma_refs: DynVec::new(),
             dma_refs_disabled: false,
+            inline_quarantine: DynVec::new(),
             mappings: Slab::new(),
             dma_mappings: Slab::new(),
             dma_index: HandleIndex::new(),
@@ -4174,6 +4198,93 @@ impl<A: RmAlloc> Table<A> {
     ) {
         self.pin_object_for_gpu_quarantine_incarnation(quarantine_gpu, 0, false, obj, pin_res);
     }
+    /// Pins `(client, handle)`'s backing against `(quarantine_gpu, incarnation)` infallibly
+    /// without requiring a pre-reserved [`DmaPinReservation`]: reuses an existing matching pin
+    /// or allocates a `dma_quarantine_pins` slot when available, and falls back to arming the
+    /// object's pre-allocated inline quarantine slot in-place (zero allocation) under OOM so
+    /// a kept UVM page tree can never point to unreferenced RM memory.
+    #[inline(never)]
+    pub fn pin_object_for_gpu_quarantine_infallible(
+        &mut self,
+        client: u32,
+        handle: u32,
+        quarantine_gpu: u32,
+        incarnation: u64,
+        permanently_frozen: bool,
+    ) -> bool {
+        let Some(slot) = self.obj_slot(client, handle) else {
+            return false;
+        };
+        let Some(obj) = self.objects[slot] else {
+            return false;
+        };
+        if !matches!(
+            obj.backing,
+            Backing::Video { .. } | Backing::System { .. } | Backing::UserPages { .. }
+        ) {
+            return false;
+        }
+        if let Some(existing_slot) = self.dma_quarantine_pins.iter_mut().flatten().find(|s| {
+            matches!(
+                **s,
+                QuarantinePinSlot::Pinned {
+                    quarantine_gpu: existing_qgpu,
+                    incarnation: existing_inc,
+                    obj: existing,
+                    uvm_range: None,
+                    ..
+                } if existing_qgpu == quarantine_gpu
+                    && existing_inc == incarnation
+                    && existing.gpu == obj.gpu
+                    && backing_shares_resource(existing.gpu, existing.backing, obj.gpu, obj.backing)
+            )
+        }) {
+            if permanently_frozen {
+                if let QuarantinePinSlot::Pinned {
+                    permanently_frozen: pf,
+                    ..
+                } = existing_slot
+                {
+                    *pf = true;
+                }
+            }
+            return true;
+        }
+        if let Some(idx) = self.dma_quarantine_pins.alloc_slot() {
+            self.dma_quarantine_pins[idx] = Some(QuarantinePinSlot::Pinned {
+                quarantine_gpu,
+                incarnation,
+                obj: Object {
+                    client: 0,
+                    handle: 0,
+                    ..obj
+                },
+                permanently_frozen,
+                uvm_range: None,
+            });
+            self.video_cache_on_add(obj.gpu, obj.backing);
+            return true;
+        }
+        if slot < self.inline_quarantine.len() {
+            let pin = &mut self.inline_quarantine[slot];
+            if !pin.active {
+                *pin = InlineQuarantinePin {
+                    active: true,
+                    quarantine_gpu,
+                    incarnation,
+                    permanently_frozen,
+                };
+            } else if pin.quarantine_gpu == quarantine_gpu && pin.incarnation == incarnation {
+                pin.permanently_frozen |= permanently_frozen;
+            } else {
+                // Two distinct `(gpu, incarnation)` pairs both hit OOM on the same object:
+                // freeze so neither GPU's quiescence can drop the other's pin prematurely.
+                pin.permanently_frozen = true;
+            }
+            return true;
+        }
+        false
+    }
     /// Pins `obj`'s backing into a pre-reserved quarantine slot owned by a specific unconfirmed
     /// UVM `unmap_external` range on `(quarantine_gpu, incarnation)` so confirming that range
     /// later releases ONLY its own pin without dropping pins owned by other ranges or
@@ -4421,6 +4532,10 @@ impl<A: RmAlloc> Table<A> {
                     } if *quarantine_gpu == gpu && !*permanently_frozen
                 )
             })
+            || self
+                .inline_quarantine
+                .iter()
+                .any(|pin| pin.active && !pin.permanently_frozen && pin.quarantine_gpu == gpu)
             || self.objects.iter().flatten().any(|o| {
                 o.gpu == gpu
                     && matches!(
@@ -4486,6 +4601,12 @@ impl<A: RmAlloc> Table<A> {
                     *permanently_frozen = true;
                     any_frozen = true;
                 }
+            }
+        }
+        for pin in self.inline_quarantine.iter_mut() {
+            if pin.active && pin.quarantine_gpu == gpu {
+                pin.permanently_frozen = true;
+                any_frozen = true;
             }
         }
         any_frozen
@@ -4554,6 +4675,29 @@ impl<A: RmAlloc> Table<A> {
                         if matches!(obj.backing, Backing::Video { scatter_id, .. } if scatter_id != 0)
                         {
                             self.release_video_scatter(obj.backing);
+                        }
+                    }
+                }
+            }
+        }
+        let inline_len = self.inline_quarantine.len().min(self.objects.len());
+        for i in 0..inline_len {
+            let pin = self.inline_quarantine[i];
+            if pin.active
+                && pin.quarantine_gpu == gpu
+                && !pin.permanently_frozen
+                && (pin.incarnation == 0 || incarnation_matches(pin.incarnation))
+            {
+                self.inline_quarantine[i] = InlineQuarantinePin::EMPTY;
+                if self.objects[i].is_some_and(|o| o.client == 0 && o.handle == 0) {
+                    if let Some(obj) = self.objects.clear_slot(i) {
+                        self.video_cache_on_remove(obj.gpu, obj.backing);
+                        if !self.has_backing_ref(obj.gpu, obj.backing) {
+                            release(&obj, os);
+                            if matches!(obj.backing, Backing::Video { scatter_id, .. } if scatter_id != 0)
+                            {
+                                self.release_video_scatter(obj.backing);
+                            }
                         }
                     }
                 }
@@ -5194,15 +5338,30 @@ impl<A: RmAlloc> Table<A> {
     ) -> Result<Option<u64>, NvStatus> {
         self.take_dma_va_in_root(client, space, None, dma, memory, va, req_size)
     }
+    fn is_inline_quarantined_orphan(&self, slot: usize, object: Object) -> bool {
+        object.client == 0
+            && object.handle == 0
+            && self
+                .inline_quarantine
+                .get(slot)
+                .is_some_and(|pin| pin.active)
+    }
     fn obj_slot(&self, client: u32, handle: u32) -> Option<usize> {
         if self.obj_index.is_active() {
             return self.obj_index.find(client, handle, |slot| {
-                self.objects[slot]
-                    .is_some_and(|object| object.client == client && object.handle == handle)
+                self.objects[slot].is_some_and(|object| {
+                    object.client == client
+                        && object.handle == handle
+                        && !self.is_inline_quarantined_orphan(slot, object)
+                })
             });
         }
-        self.objects.iter().position(|slot| {
-            slot.is_some_and(|object| object.client == client && object.handle == handle)
+        self.objects.iter().enumerate().position(|(slot, entry)| {
+            entry.is_some_and(|object| {
+                object.client == client
+                    && object.handle == handle
+                    && !self.is_inline_quarantined_orphan(slot, object)
+            })
         })
     }
     pub fn find(&self, client: u32, handle: u32) -> Option<Object> {
@@ -5227,6 +5386,13 @@ impl<A: RmAlloc> Table<A> {
             .objects
             .insert(object)
             .ok_or(status::INSUFFICIENT_RESOURCES)?;
+        while self.inline_quarantine.len() <= slot {
+            if !self.inline_quarantine.try_push(InlineQuarantinePin::EMPTY) {
+                let _ = self.objects.clear_slot(slot);
+                return Err(status::INSUFFICIENT_RESOURCES);
+            }
+        }
+        self.inline_quarantine[slot] = InlineQuarantinePin::EMPTY;
         self.obj_index.insert(object.client, object.handle, slot);
         if !self.dma_refs_disabled {
             while self.dma_refs.len() <= slot {
@@ -5267,6 +5433,43 @@ impl<A: RmAlloc> Table<A> {
             }
         }
         let slot = obj_slot?;
+        let inline_pin = self
+            .inline_quarantine
+            .get(slot)
+            .copied()
+            .unwrap_or(InlineQuarantinePin::EMPTY);
+        if inline_pin.active {
+            let removed = self.objects[slot]?;
+            self.obj_index.remove(client, handle, slot);
+            if !self.dma_refs_disabled && slot < self.dma_refs.len() {
+                self.dma_refs[slot] = 0;
+            }
+            // Promote to `dma_quarantine_pins` if memory is available; otherwise keep the
+            // backing in-place as a `(0, 0)` inline-quarantined orphan (zero allocation) so
+            // `has_backing_ref()` and `video_cache` remain intact until GPU quiescence.
+            if let Some(pin_idx) = self.dma_quarantine_pins.alloc_slot() {
+                let _ = self.objects.clear_slot(slot);
+                self.inline_quarantine[slot] = InlineQuarantinePin::EMPTY;
+                self.dma_quarantine_pins[pin_idx] = Some(QuarantinePinSlot::Pinned {
+                    quarantine_gpu: inline_pin.quarantine_gpu,
+                    incarnation: inline_pin.incarnation,
+                    obj: Object {
+                        client: 0,
+                        handle: 0,
+                        ..removed
+                    },
+                    permanently_frozen: inline_pin.permanently_frozen,
+                    uvm_range: None,
+                });
+            } else {
+                self.objects[slot] = Some(Object {
+                    client: 0,
+                    handle: 0,
+                    ..removed
+                });
+            }
+            return Some(removed);
+        }
         let removed = self.objects.clear_slot(slot)?;
         self.obj_index.remove(client, handle, slot);
         if !self.dma_refs_disabled && slot < self.dma_refs.len() {
@@ -5367,6 +5570,9 @@ impl<A: RmAlloc> Table<A> {
     pub fn drop_video_orphan(&mut self, gpu: u32, offset: u64) {
         let mut released = None;
         for i in 0..self.objects.len() {
+            if self.inline_quarantine.get(i).is_some_and(|pin| pin.active) {
+                continue;
+            }
             if let Some(object) = self.objects[i] {
                 if object.gpu == gpu && object.handle == 0 {
                     if let Backing::Video {
@@ -5398,9 +5604,14 @@ impl<A: RmAlloc> Table<A> {
     /// still retained in the table.
     pub fn has_system_orphan(&self, pages: OsToken) -> bool {
         pages != 0
-            && self.objects.iter().flatten().any(|object| {
-                object.handle == 0
-                    && matches!(object.backing, Backing::System { pages: p, .. } if p == pages)
+            && self.objects.iter().enumerate().any(|(slot, entry)| {
+                !self
+                    .inline_quarantine
+                    .get(slot)
+                    .is_some_and(|pin| pin.active) && entry.is_some_and(|object| {
+                    object.handle == 0
+                        && matches!(object.backing, Backing::System { pages: p, .. } if p == pages)
+                })
             })
     }
     /// Removes and returns the orphaned (`handle == 0`) system-memory allocation for `pages`
@@ -5409,11 +5620,15 @@ impl<A: RmAlloc> Table<A> {
         if pages == 0 {
             return None;
         }
-        let slot = self.objects.iter().position(|slot| {
-            slot.is_some_and(|object| {
-                object.handle == 0
-                    && matches!(object.backing, Backing::System { pages: p, .. } if p == pages)
-            })
+        let slot = self.objects.iter().enumerate().position(|(slot, entry)| {
+            !self
+                .inline_quarantine
+                .get(slot)
+                .is_some_and(|pin| pin.active)
+                && entry.is_some_and(|object| {
+                    object.handle == 0
+                        && matches!(object.backing, Backing::System { pages: p, .. } if p == pages)
+                })
         })?;
         let obj = self.objects.clear_slot(slot)?;
         self.obj_index.remove(obj.client, obj.handle, slot);
@@ -5495,7 +5710,13 @@ impl<A: RmAlloc> Table<A> {
         mut each: impl FnMut(u32, u64, VideoShare),
     ) -> Result<(), NvStatus> {
         self.scratch.clear();
-        for object in self.objects.iter().flatten() {
+        for (slot, entry) in self.objects.iter().enumerate() {
+            let Some(object) = entry else {
+                continue;
+            };
+            if self.is_inline_quarantined_orphan(slot, *object) {
+                continue;
+            }
             if let Backing::Video { offset, bytes, .. } = object.backing {
                 if object.gpu == gpu && bytes != 0 {
                     let ext = Extent {
@@ -5510,7 +5731,13 @@ impl<A: RmAlloc> Table<A> {
         }
         sort_extents_by_base(self.scratch.as_mut_slice());
         let sorted = self.scratch.as_slice();
-        for object in self.objects.iter().flatten() {
+        for (slot, entry) in self.objects.iter().enumerate() {
+            let Some(object) = entry else {
+                continue;
+            };
+            if self.is_inline_quarantined_orphan(slot, *object) {
+                continue;
+            }
             let Backing::Video { offset, bytes, .. } = object.backing else {
                 continue;
             };
@@ -7342,5 +7569,246 @@ mod tests {
         check(&mut table, 1, 0x10);
         table.drop_orphans(1, 0x10);
         check(&mut table, 1, 0x10);
+    }
+
+    #[test]
+    fn infallible_quarantine_pin_holds_backing_under_oom_until_quiescence() {
+        use crate::rmapi::slab::{SlotStorage, VecStorage};
+        use core::cell::Cell;
+
+        std::thread_local! {
+            static OOM_ACTIVE: Cell<bool> = const { Cell::new(false) };
+        }
+        struct OomAlloc;
+        struct OomSlots<T>(std::vec::Vec<Option<T>>);
+        struct OomVec<T>(std::vec::Vec<T>);
+
+        impl<T> SlotStorage<T> for OomSlots<T> {
+            const EMPTY: Self = Self(std::vec::Vec::new());
+            fn as_slice(&self) -> &[Option<T>] {
+                self.0.as_slice()
+            }
+            fn as_mut_slice(&mut self) -> &mut [Option<T>] {
+                self.0.as_mut_slice()
+            }
+            fn push_none(&mut self) -> Option<usize> {
+                if OOM_ACTIVE.with(Cell::get) {
+                    return None;
+                }
+                let idx = self.0.len();
+                self.0.push(None);
+                Some(idx)
+            }
+        }
+        impl<T> VecStorage<T> for OomVec<T> {
+            const EMPTY: Self = Self(std::vec::Vec::new());
+            fn as_slice(&self) -> &[T] {
+                self.0.as_slice()
+            }
+            fn as_mut_slice(&mut self) -> &mut [T] {
+                self.0.as_mut_slice()
+            }
+            fn capacity(&self) -> usize {
+                self.0.capacity()
+            }
+            fn clear(&mut self) {
+                self.0.clear();
+            }
+            fn try_reserve(&mut self, min_cap: usize) -> bool {
+                if self.0.capacity() >= min_cap {
+                    return true;
+                }
+                if OOM_ACTIVE.with(Cell::get) {
+                    return false;
+                }
+                self.0
+                    .try_reserve(min_cap.saturating_sub(self.0.len()))
+                    .is_ok()
+            }
+            fn try_push(&mut self, value: T) -> bool {
+                if self.0.len() == self.0.capacity() && OOM_ACTIVE.with(Cell::get) {
+                    return false;
+                }
+                self.0.push(value);
+                true
+            }
+        }
+        impl RmAlloc for OomAlloc {
+            type Slots<T> = OomSlots<T>;
+            type Vec<T> = OomVec<T>;
+        }
+        struct TrackOs {
+            freed_tokens: std::vec::Vec<OsToken>,
+        }
+        impl OsMemory for TrackOs {
+            fn alloc_pages(
+                &mut self,
+                _: u32,
+                _: u64,
+                _: u64,
+                _: bool,
+                _: u32,
+                _: i32,
+            ) -> Result<OsToken, NvStatus> {
+                Err(status::NOT_SUPPORTED)
+            }
+            fn free_pages(&mut self, _: u32, pages: OsToken, _: u64, _: bool, _: u32) {
+                self.freed_tokens.push(pages);
+            }
+            fn kernel_map(&mut self, _: u32, _: OsToken, _: u64) -> Result<(), NvStatus> {
+                Err(status::NOT_SUPPORTED)
+            }
+            fn kernel_unmap(&mut self, _: u32, _: OsToken) {}
+            fn user_map(
+                &mut self,
+                _: OsToken,
+                _: u64,
+                _: u32,
+                _: u64,
+                _: u32,
+            ) -> Result<u64, NvStatus> {
+                Err(status::NOT_SUPPORTED)
+            }
+            fn user_unmap(&mut self, _: OsToken, _: u64) {}
+            fn match_offset(&mut self, _: OsToken, _: u64) -> Option<u64> {
+                None
+            }
+            fn add_context(&mut self, _: &MappingContext) -> NvStatus {
+                status::NOT_SUPPORTED
+            }
+            fn lock_user_pages(&mut self, _: u64, _: u64, _: bool) -> Result<OsToken, NvStatus> {
+                Err(status::NOT_SUPPORTED)
+            }
+            fn unlock_user_pages(&mut self, _: OsToken, _: u64, _: bool) {}
+            fn lookup_user_io(&mut self, _: u64, _: u64) -> NvStatus {
+                status::NOT_SUPPORTED
+            }
+            fn register_user_pages(
+                &mut self,
+                _: u32,
+                _: OsToken,
+                _: u64,
+                _: bool,
+            ) -> Result<OsToken, NvStatus> {
+                Err(status::NOT_SUPPORTED)
+            }
+            fn unregister_user_pages(&mut self, _: u32, _: OsToken, _: u64) {}
+            fn reserve_page_tables(&mut self, _: u32, _: u64, _: u64) -> NvStatus {
+                status::NOT_SUPPORTED
+            }
+            fn flush_gpu_cache(&mut self, _: u32) {}
+            fn map_video(&mut self, _: u32, _: u64, _: u64, _: i32) -> Result<u64, NvStatus> {
+                Err(status::NOT_SUPPORTED)
+            }
+            fn unmap_video(&mut self, _: u32, _: u64) {}
+        }
+
+        let mut table: Table<OomAlloc> = Table::new();
+        let gpu_id = 0x100;
+        let sys_backing = Backing::System {
+            pages: 0xbeef_1000,
+            contiguous: true,
+            cache: 0,
+            gpu_cacheable: false,
+            kernel_mapped: false,
+            shared: false,
+        };
+        let vid_backing = Backing::Video {
+            offset: 0x20_0000,
+            bytes: 0x10_0000,
+            page: PAGE_64K,
+            pte_kind: 0,
+            scatter_id: 0,
+        };
+        let frozen_backing = Backing::System {
+            pages: 0xbeef_2000,
+            contiguous: true,
+            cache: 0,
+            gpu_cacheable: false,
+            kernel_mapped: false,
+            shared: false,
+        };
+        table
+            .insert(Object {
+                client: 1,
+                handle: 0x10,
+                gpu: gpu_id,
+                size: PAGE_4K,
+                backing: sys_backing,
+                p2p: 0,
+                duped: false,
+            })
+            .unwrap();
+        table
+            .insert(Object {
+                client: 1,
+                handle: 0x20,
+                gpu: gpu_id,
+                size: 0x10_0000,
+                backing: vid_backing,
+                p2p: 0,
+                duped: false,
+            })
+            .unwrap();
+        table
+            .insert(Object {
+                client: 1,
+                handle: 0x30,
+                gpu: gpu_id,
+                size: PAGE_4K,
+                backing: frozen_backing,
+                p2p: 0,
+                duped: false,
+            })
+            .unwrap();
+
+        // Warm the video cache before injecting OOM.
+        assert_eq!(table.video_allocated_bytes(gpu_id).unwrap(), 0x10_0000);
+
+        // Simulate OOM: `reserve_dma_quarantine_pins(1)` fails, yet infallible pinning succeeds
+        // using the pre-allocated inline quarantine slots on `objects`.
+        OOM_ACTIVE.with(|f| f.set(true));
+        assert!(table.reserve_dma_quarantine_pins(1).is_none());
+        assert!(table.pin_object_for_gpu_quarantine_infallible(1, 0x10, gpu_id, 7, false));
+        assert!(table.pin_object_for_gpu_quarantine_infallible(1, 0x20, gpu_id, 7, false));
+        assert!(table.pin_object_for_gpu_quarantine_infallible(1, 0x30, gpu_id, 7, true));
+
+        // Client frees all three handles while still under OOM: inline orphans MUST retain
+        // backing references (`has_backing_ref() == true`) and hide the freed handles from lookup.
+        let r_sys = table.remove(1, 0x10).unwrap();
+        let r_vid = table.remove(1, 0x20).unwrap();
+        let r_frz = table.remove(1, 0x30).unwrap();
+        assert!(table.find(1, 0x10).is_none());
+        assert!(table.find(1, 0x20).is_none());
+        assert!(table.find(1, 0x30).is_none());
+        assert!(table.has_backing_ref(r_sys.gpu, r_sys.backing));
+        assert!(table.has_backing_ref(r_vid.gpu, r_vid.backing));
+        assert!(table.has_backing_ref(r_frz.gpu, r_frz.backing));
+        assert!(table.has_quarantined_dma_for_gpu(gpu_id));
+        assert!(!table.has_system_orphan(0xbeef_1000));
+        assert!(table.take_system_orphan(0xbeef_1000).is_none());
+        table.drop_video_orphan(gpu_id, 0x20_0000);
+        assert!(table.has_backing_ref(r_vid.gpu, r_vid.backing));
+        assert_eq!(table.video_allocated_bytes(gpu_id).unwrap(), 0x10_0000);
+
+        // Quiescence for a different incarnation must NOT drop incarnation 7's inline pins.
+        let mut os = TrackOs {
+            freed_tokens: std::vec::Vec::new(),
+        };
+        table.release_dma_quarantine_for_gpu_matching(gpu_id, &mut os, |inc| inc == 8);
+        assert!(table.has_backing_ref(r_sys.gpu, r_sys.backing));
+        assert!(table.has_backing_ref(r_vid.gpu, r_vid.backing));
+        assert!(os.freed_tokens.is_empty());
+
+        // Quiescence for incarnation 7 releases unfrozen inline pins (and frees sysmem pages +
+        // VRAM cache entry) while keeping the permanently frozen pin intact.
+        table.release_dma_quarantine_for_gpu_matching(gpu_id, &mut os, |inc| inc == 7);
+        assert!(!table.has_backing_ref(r_sys.gpu, r_sys.backing));
+        assert!(!table.has_backing_ref(r_vid.gpu, r_vid.backing));
+        assert!(table.has_backing_ref(r_frz.gpu, r_frz.backing));
+        assert!(!table.has_quarantined_dma_for_gpu(gpu_id));
+        assert_eq!(os.freed_tokens, std::vec![0xbeef_1000]);
+        assert_eq!(table.video_allocated_bytes(gpu_id).unwrap(), 0);
+        OOM_ACTIVE.with(|f| f.set(false));
     }
 }

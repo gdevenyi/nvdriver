@@ -12,6 +12,7 @@ void nv_rs_open_trace(const char *where);
 bool nv_rs_gpu_module_get(void);
 void nv_rs_gpu_module_put(void);
 bool nv_rs_is_runtime_kthread(void);
+bool nv_rs_rm_api_held_by_current(void);
 int nv_rs_gpu_owner_queue_init(void);
 /* Stop new owner creation first. Waits retained cleanup owners/timers, then
  * joins workers. Persistent cleanup errors deliberately prevent teardown. */

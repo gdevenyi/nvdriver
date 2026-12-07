@@ -65,6 +65,7 @@ struct nv_rs_gpu_owner {
 };
 static DEFINE_SPINLOCK(registry_lock);
 static DEFINE_MUTEX(rm_api);
+static struct task_struct *rm_api_owner;
 
 static bool hardware_inventory;
 module_param(hardware_inventory, bool, 0400);
@@ -1170,7 +1171,17 @@ int nv_rs_gpu_owner_recover_runtime_pm(struct nv_rs_gpu_owner *owner)
     }
     nv_rs_pci_put(pci);
 
-    mutex_lock(&owner->rpm_recover_lock);
+    /* If current already holds rm_api, do not block on rpm_recover_lock:
+     * rpm_recover_worker acquires rpm_recover_lock -> rm_api, so blocking here
+     * would AB-BA deadlock. Return -EAGAIN on contention instead; when acquired,
+     * nv_rs_rmapi_retry_pending_teardown() observes nv_rs_rm_api_held_by_current()
+     * and avoids recursively re-locking rm_api. */
+    if (nv_rs_rm_api_held_by_current()) {
+        if (!mutex_trylock(&owner->rpm_recover_lock))
+            return -EAGAIN;
+    } else {
+        mutex_lock(&owner->rpm_recover_lock);
+    }
     if (atomic_read(&owner->rpm_recover_stopping)) {
         mutex_unlock(&owner->rpm_recover_lock);
         return -ENODEV;
@@ -1234,8 +1245,20 @@ void nv_rs_firmware_release(void *handle)
 {
     release_firmware(handle);
 }
-void nv_rs_rm_api_lock(void) { mutex_lock(&rm_api); }
-void nv_rs_rm_api_unlock(void) { mutex_unlock(&rm_api); }
+void nv_rs_rm_api_lock(void)
+{
+    mutex_lock(&rm_api);
+    WRITE_ONCE(rm_api_owner, current);
+}
+void nv_rs_rm_api_unlock(void)
+{
+    WRITE_ONCE(rm_api_owner, NULL);
+    mutex_unlock(&rm_api);
+}
+bool nv_rs_rm_api_held_by_current(void)
+{
+    return READ_ONCE(rm_api_owner) == current;
+}
 unsigned long nv_rs_gpu_registry_lock(void)
 { unsigned long flags;spin_lock_irqsave(&registry_lock,flags);return flags; }
 void nv_rs_gpu_registry_unlock(unsigned long flags)

@@ -1785,7 +1785,19 @@ impl<A: RmAlloc> Table<A> {
                 && ch.pending_preempt_group == Some(group.id)
         });
         if has_channel_preempt {
-            self.groups[slot_idx] = None;
+            // Keep the group record reserved in-place (same as the `pending_preempt` branch
+            // below) so any sibling bound channel of the same generation still sees
+            // `has_pending_preempt_group_for` and retries preemption before unbinding.
+            if let Some(g) = self.groups[slot_idx].as_mut() {
+                g.retire_pending = true;
+                g.pending_preempt = true;
+                g.client = 0;
+                g.handle = 0;
+                g.space = None;
+                g.context = 0;
+                g.graphics_context = 0;
+                g.legacy_shares = [0; 2];
+            }
             return;
         }
         let mut preempt_confirmed = true;
@@ -3555,9 +3567,20 @@ impl<A: RmAlloc> Table<A> {
         {
             return status::INVALID_STATE;
         }
-        let any_reenable_pending = self.members(client, handle).any(|ch| ch.reenable_on_bind);
+        // Do not short-circuit an `in_use` group while any live member still needs binding,
+        // runlist membership, or enable staging requested by this call (e.g. a `flag_3b0`
+        // replacement that joined while retirement was pending, a prior `bSkipEnable` member,
+        // or a channel stopped externally with `reenable_on_bind`). Already-staged members
+        // (`bound && on_runlist && enable_staged && !reenable_on_bind`, including those with
+        // remaining `disables`) stay untouched and preserve staged disable references;
+        // `bSkipEnable` remains submit-only for already-bound members without enabling.
+        let any_member_needs_stage = self.members(client, handle).any(|ch| {
+            !ch.bound
+                || !ch.on_runlist
+                || (!skip_enable && (!ch.enable_staged || ch.reenable_on_bind))
+        });
         if self.member_count(client, handle) == 0
-            || (group.in_use && !group.schedule_pending && (!any_reenable_pending || skip_enable))
+            || (group.in_use && !group.schedule_pending && !any_member_needs_stage)
         {
             return status::OK;
         }
@@ -3590,12 +3613,9 @@ impl<A: RmAlloc> Table<A> {
         };
         let mut touched = 0usize;
         let mut bind_err: Option<NvStatus> = None;
-        for channel in self
-            .channels
-            .iter_mut()
-            .flatten()
-            .filter(|channel| channel.client == client && channel.group == handle)
-        {
+        for channel in self.channels.iter_mut().flatten().filter(|channel| {
+            !channel.retire_pending && channel.client == client && channel.group == handle
+        }) {
             if channel.bound {
                 set_bit(&mut was_bound, touched);
             }
@@ -3717,7 +3737,9 @@ impl<A: RmAlloc> Table<A> {
             .channels
             .iter_mut()
             .flatten()
-            .filter(|channel| channel.client == client && channel.group == handle)
+            .filter(|channel| {
+                !channel.retire_pending && channel.client == client && channel.group == handle
+            })
             .enumerate()
             .take(touched)
         {

@@ -733,9 +733,49 @@ pub(crate) unsafe fn release_uvm_quarantine_pin(
     }
 }
 
+#[cfg(not(nv_rs_edu_guest))]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum UvmQuarantinePinPolicy {
+    /// `(quarantine_gpu, incarnation)` (or its verified adopted successor) already confirmed
+    /// full hardware quiescence, so its hardware can no longer access the backing and
+    /// committing an unfrozen pin would leave an unreachable leak after client close.
+    SkipQuiesced,
+    /// Commit the quarantine pin; `frozen == true` when `incarnation` is already frozen OR
+    /// has been superseded without confirmed quiescence and without an adoption edge to the
+    /// currently bound incarnation.
+    Commit { frozen: bool },
+}
+
+/// Classifies UVM quarantine-pin handling for `(quarantine_gpu, incarnation)` atomically
+/// under `nv_rs_rmapi_node_lock`.
+#[cfg(not(nv_rs_edu_guest))]
+unsafe fn classify_uvm_quarantine_pin(
+    quarantine_gpu: u32,
+    incarnation: u64,
+) -> UvmQuarantinePinPolicy {
+    if incarnation == 0 {
+        return UvmQuarantinePinPolicy::Commit { frozen: false };
+    }
+    let engines = unsafe { &*ptr::addr_of!(LIVE_ENGINES) };
+    if engines.is_incarnation_frozen(quarantine_gpu, incarnation) {
+        return UvmQuarantinePinPolicy::Commit { frozen: true };
+    }
+    let cur = engines.current_incarnation_pub(quarantine_gpu);
+    let same_active_gsp = cur != 0
+        && engines.incarnation_matches_or_adopted(quarantine_gpu, incarnation, cur)
+        && crate::gsp_bringup::has_active_session(quarantine_gpu);
+    if !same_active_gsp && engines.is_gpu_confirmed_quiesced(quarantine_gpu, incarnation) {
+        return UvmQuarantinePinPolicy::SkipQuiesced;
+    }
+    if cur == 0 || !engines.incarnation_matches_or_adopted(quarantine_gpu, incarnation, cur) {
+        return UvmQuarantinePinPolicy::Commit { frozen: true };
+    }
+    UvmQuarantinePinPolicy::Commit { frozen: false }
+}
+
 /// Commits a pre-reserved UVM quarantine pin for `(client, handle)` against `(quarantine_gpu,
 /// incarnation)` so the backing cannot be freed while GPU TLB translations may remain cached.
-/// Applies the incarnation freeze check atomically under `nv_rs_rmapi_node_lock`.
+/// Applies the incarnation quiescence/freeze check atomically under `nv_rs_rmapi_node_lock`.
 /// Caller holds `nv_rs_rmapi_node_lock`.
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) unsafe fn commit_uvm_quarantine_pin(
@@ -751,8 +791,13 @@ pub(crate) unsafe fn commit_uvm_quarantine_pin(
             return;
         }
         let node = &mut *ptr;
-        let frozen = incarnation != 0
-            && (&*ptr::addr_of!(LIVE_ENGINES)).is_incarnation_frozen(quarantine_gpu, incarnation);
+        let frozen = match classify_uvm_quarantine_pin(quarantine_gpu, incarnation) {
+            UvmQuarantinePinPolicy::SkipQuiesced => {
+                node.classes.memory.release_dma_pin_reservation(res);
+                return;
+            }
+            UvmQuarantinePinPolicy::Commit { frozen } => frozen,
+        };
         let (mem_h, _) = node.classes.resolve_memory_with_offset(client, handle);
         if let Some(obj) = node.classes.memory.find(client, mem_h) {
             node.classes
@@ -772,7 +817,8 @@ pub(crate) unsafe fn commit_uvm_quarantine_pin(
 
 /// Commits a pre-reserved UVM quarantine pin owned by the specific UVM external mapping range
 /// `(gpu_va_space, base, length)` against `(quarantine_gpu, incarnation)`, applying the
-/// incarnation freeze check atomically under `nv_rs_rmapi_node_lock` so a late unmap from a
+/// incarnation quiescence/freeze check atomically under `nv_rs_rmapi_node_lock` so a late
+/// failed unmap for a stopped incarnation never leaves an unreachable unfrozen pin and a
 /// surviving pre-removal tree cannot be dropped by a replacement attachment at the same BDF.
 /// Caller holds `nv_rs_rmapi_node_lock`.
 #[cfg(not(nv_rs_edu_guest))]
@@ -793,8 +839,13 @@ pub(crate) unsafe fn commit_uvm_quarantine_pin_for_range(
             return;
         }
         let node = &mut *ptr;
-        let frozen = incarnation != 0
-            && (&*ptr::addr_of!(LIVE_ENGINES)).is_incarnation_frozen(quarantine_gpu, incarnation);
+        let frozen = match classify_uvm_quarantine_pin(quarantine_gpu, incarnation) {
+            UvmQuarantinePinPolicy::SkipQuiesced => {
+                node.classes.memory.release_dma_pin_reservation(res);
+                return;
+            }
+            UvmQuarantinePinPolicy::Commit { frozen } => frozen,
+        };
         let (mem_h, _) = node.classes.resolve_memory_with_offset(client, handle);
         if let Some(obj) = node.classes.memory.find(client, mem_h) {
             node.classes
@@ -814,6 +865,41 @@ pub(crate) unsafe fn commit_uvm_quarantine_pin_for_range(
         } else {
             node.classes.memory.release_dma_pin_reservation(res);
         }
+    }
+}
+
+/// Infallibly pins `(client, handle)`'s backing against `(quarantine_gpu, incarnation)`
+/// when a UVM page tree is kept whole (unstopped channel or unconfirmed teardown during
+/// `remove_gpu_va_space` / file close), falling back to an in-place inline quarantine pin on
+/// the live `memory::Object` under OOM so a kept page tree never retains live PTEs to an
+/// unreferenced RM memory object. Caller holds `nv_rs_rmapi_node_lock`.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn commit_uvm_quarantine_pin_infallible(
+    quarantine_gpu: u32,
+    incarnation: u64,
+    client: u32,
+    handle: u32,
+) {
+    unsafe {
+        let ptr = RMAPI_NODE_PTR;
+        if ptr.is_null() {
+            return;
+        }
+        let frozen = match classify_uvm_quarantine_pin(quarantine_gpu, incarnation) {
+            UvmQuarantinePinPolicy::SkipQuiesced => return,
+            UvmQuarantinePinPolicy::Commit { frozen } => frozen,
+        };
+        let node = &mut *ptr;
+        let (mem_h, _) = node.classes.resolve_memory_with_offset(client, handle);
+        node.classes
+            .memory
+            .pin_object_for_gpu_quarantine_infallible(
+                client,
+                mem_h,
+                quarantine_gpu,
+                incarnation,
+                frozen,
+            );
     }
 }
 
@@ -2727,6 +2813,12 @@ pub(crate) unsafe fn deactivate_runtime(pci: *mut core::ffi::c_void) -> bool {
                 nv_rs_uvm_release_retained_backing_uuid(uuid.as_ptr(), incarnation);
             }
             nv_rs_pci_release_adopted_quiesced_uuids(gpu_id);
+            if crate::uvm_node::has_kept_trees() {
+                unsafe extern "C" {
+                    fn nv_rs_uvm_schedule_deferred_drain();
+                }
+                nv_rs_uvm_schedule_deferred_drain();
+            }
         }
         nv_rs_rm_api_lock();
         if quiesced {
@@ -2738,8 +2830,9 @@ pub(crate) unsafe fn deactivate_runtime(pci: *mut core::ffi::c_void) -> bool {
 
 /// Issues an exact GPU MMU TLB invalidate (`0x100cb8/0x100cec/0x100cbc`) + FB flush
 /// targeting `gpu_id` ONLY (including `gpu_id == 0`; never broadcasts). Returns `true`
-/// only when the targeted GPU confirms TLB invalidation and `incarnation` (when non-zero)
-/// has not been permanently frozen. Caller must hold `nv_rs_rmapi_lock`.
+/// when `incarnation` (if non-zero) has already confirmed quiescence or when the targeted
+/// matching/adopted GPU confirms TLB invalidation, and `false` if `incarnation` is frozen
+/// or superseded without quiescence proof. Caller must hold `nv_rs_rmapi_lock`.
 #[cfg(not(nv_rs_edu_guest))]
 #[must_use]
 pub(crate) unsafe fn flush_gpu_tlb_for_incarnation(
@@ -2748,10 +2841,21 @@ pub(crate) unsafe fn flush_gpu_tlb_for_incarnation(
     pdb_phys: u64,
 ) -> bool {
     unsafe {
-        if incarnation != 0
-            && (&*ptr::addr_of!(LIVE_ENGINES)).is_incarnation_frozen(gpu_id, incarnation)
-        {
-            return false;
+        if incarnation != 0 {
+            let engines = &*ptr::addr_of!(LIVE_ENGINES);
+            if engines.is_incarnation_frozen(gpu_id, incarnation) {
+                return false;
+            }
+            let cur = engines.current_incarnation_pub(gpu_id);
+            let same_active_gsp = cur != 0
+                && engines.incarnation_matches_or_adopted(gpu_id, incarnation, cur)
+                && crate::gsp_bringup::has_active_session(gpu_id);
+            if !same_active_gsp && engines.is_gpu_confirmed_quiesced(gpu_id, incarnation) {
+                return true;
+            }
+            if cur == 0 || !engines.incarnation_matches_or_adopted(gpu_id, incarnation, cur) {
+                return false;
+            }
         }
         if let Some(ok) = crate::gsp_route::ga10x_flush(gpu_id) {
             return ok;
@@ -3118,8 +3222,33 @@ pub(crate) unsafe fn is_gpu_confirmed_quiesced(gpu_id: u32, incarnation: u64) ->
     }
 }
 
+/// Caller already holds `nv_rs_rmapi_node_lock`.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn is_gpu_confirmed_quiesced_locked(gpu_id: u32, incarnation: u64) -> bool {
+    unsafe {
+        let engines = &*ptr::addr_of!(LIVE_ENGINES);
+        if incarnation != 0 {
+            let cur = engines.current_incarnation_pub(gpu_id);
+            if cur != 0
+                && engines.incarnation_matches_or_adopted(gpu_id, incarnation, cur)
+                && crate::gsp_bringup::has_active_session(gpu_id)
+            {
+                return false;
+            }
+        } else if crate::gsp_bringup::has_active_session(gpu_id) {
+            return false;
+        }
+        engines.is_gpu_confirmed_quiesced(gpu_id, incarnation)
+    }
+}
+
 #[cfg(nv_rs_edu_guest)]
 pub(crate) unsafe fn is_gpu_confirmed_quiesced(_gpu_id: u32, _incarnation: u64) -> bool {
+    false
+}
+
+#[cfg(nv_rs_edu_guest)]
+pub(crate) unsafe fn is_gpu_confirmed_quiesced_locked(_gpu_id: u32, _incarnation: u64) -> bool {
     false
 }
 
@@ -3239,7 +3368,14 @@ pub unsafe extern "C" fn nv_rs_rmapi_retry_pending_teardown(pci: *mut core::ffi:
         if pci.is_null() {
             return -22;
         }
-        let _api = crate::adapter_start::ApiGuard::acquire();
+        unsafe extern "C" {
+            fn nv_rs_rm_api_held_by_current() -> bool;
+        }
+        let _api = if nv_rs_rm_api_held_by_current() {
+            None
+        } else {
+            Some(crate::adapter_start::ApiGuard::acquire())
+        };
         match retry_pending_teardown_before_bus_master(pci) {
             Ok(()) => 0,
             Err(err) => err,
@@ -3336,6 +3472,12 @@ pub unsafe extern "C" fn nv_rs_rmapi_mark_gpu_quiesced(
             }
         }
         nv_rs_rmapi_node_unlock();
+        if rc > 0 && crate::uvm_node::has_kept_trees() {
+            unsafe extern "C" {
+                fn nv_rs_uvm_schedule_deferred_drain();
+            }
+            nv_rs_uvm_schedule_deferred_drain();
+        }
         rc
     }
 }
