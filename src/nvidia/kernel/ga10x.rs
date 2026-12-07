@@ -320,9 +320,16 @@ impl Ga10xGpu {
         let st = if res != 0 {
             res
         } else if n >= h {
-            fw::rd32(b, 12).unwrap_or(0x40)
+            match fw::rd32(b, 12) {
+                Ok(st) => st,
+                Err(_) => return Err((EIO, true)),
+            }
         } else {
-            0x40
+            // The request was already published to GSP-RM and firmware did not report a
+            // rejection (`res == 0`), but the reply is too short to carry the RM status header.
+            // Treat as a post-publication transport error (`published = true`) so callers such as
+            // `ga10x_bind` (`PROMOTE_CTX`) confirm channel stop before rolling back mappings.
+            return Err((EIO, true));
         };
         let copied_back = st == 0 && len > 0 && n >= h + len;
         if copied_back {

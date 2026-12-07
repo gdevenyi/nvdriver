@@ -59,6 +59,10 @@ struct Mock {
     fail_map_resource_unconfirmed: Option<(u32, NvStatus)>,
     /// Optional token on which `unmap_external` returns `Err(Unavailable("quarantine-pin-nomem"))`.
     fail_unmap_external_on_token: Option<u64>,
+    /// Optional `(token, status)` fault injection for `semaphore_pool_map_user`.
+    fail_pool_map_user_on_token: Option<(u64, NvStatus)>,
+    /// Optional token on which `semaphore_pool_unmap_user` fails TLB invalidation.
+    fail_pool_unmap_user_on_token: Option<u64>,
     /// Records `(gpu_va_space, channel)` pairs received by `bind_channel`.
     bound_va_spaces: Vec<(u64, u64)>,
 }
@@ -371,13 +375,20 @@ impl Backend for Mock {
         protection: Protection,
         cacheable: bool,
     ) -> Result<NvStatus, Unavailable> {
-        Ok(self.step(
-            "pool_map_user",
-            format!("pool_map_user {base:x} {token:x} {protection:?} {cacheable}"),
-        ))
+        let entry = format!("pool_map_user {base:x} {token:x} {protection:?} {cacheable}");
+        if let Some((fail_token, st)) = self.fail_pool_map_user_on_token {
+            if fail_token == token {
+                self.log.push(entry);
+                return Ok(st);
+            }
+        }
+        Ok(self.step("pool_map_user", entry))
     }
     fn semaphore_pool_unmap_user(&mut self, base: u64, token: u64) -> Result<(), Unavailable> {
         self.log.push(format!("pool_unmap_user {base:x} {token:x}"));
+        if self.fail_pool_unmap_user_on_token == Some(token) {
+            return Err(Unavailable("tlb-invalidate-failed"));
+        }
         Ok(())
     }
     fn semaphore_pool_map_cpu(&mut self, base: u64) -> Result<NvStatus, Unavailable> {
@@ -391,6 +402,10 @@ impl Backend for Mock {
         } else {
             self.log.push(format!("pool_free {base:x}"));
         }
+        Ok(())
+    }
+    fn semaphore_pool_retain(&mut self, base: u64) -> Result<(), Unavailable> {
+        self.log.push(format!("pool_retain {base:x}"));
         Ok(())
     }
     /// The eager path of `KernelUvmBackend::managed_map_cpu_gpu` (no replayable fault
@@ -6055,6 +6070,19 @@ fn uncertain_cleanup_remove_gpu_va_space_still_unmaps_unrelated_external_mapping
         vec![(0, 0x2000_0000, 0x2000_ffff, 0)],
         "failing external unmap during uncertain_cleanup teardown must preserve software ledger entry"
     );
+    // Retained channel VA (res2 at 0x1000_1000) MUST remain occupied while
+    // VA-space teardown failed and the old token is still registered.
+    assert_eq!(
+        range(
+            &mut file,
+            &mut mock,
+            ioctl::UVM_CREATE_EXTERNAL_RANGE,
+            0x1000_1000,
+            0x1000
+        ),
+        IN_USE,
+        "retained channel VA must stay occupied after a failed VA-space removal attempt"
+    );
 
     // Case 2: once external unmap succeeds, remove_gpu_va_space MUST unmap the unrelated
     // external mapping cleanly while still calling `keep_gpu_va_space` for the retained tree!
@@ -6082,5 +6110,67 @@ fn uncertain_cleanup_remove_gpu_va_space_still_unmaps_unrelated_external_mapping
     assert!(
         log.iter().any(|e| e == "keep_gpu_va_space 101"),
         "VA space tree must still be kept whole for the earlier uncertain channel cleanup: {log:?}"
+    );
+    // Once detachment succeeds and the old token is gone, the retained channel VA becomes available.
+    assert_eq!(
+        range(
+            &mut file,
+            &mut mock,
+            ioctl::UVM_CREATE_EXTERNAL_RANGE,
+            0x1000_1000,
+            0x1000
+        ),
+        0,
+        "retained channel VA must become available after successful VA-space detachment"
+    );
+}
+
+#[test]
+fn alloc_semaphore_pool_rolls_back_earlier_gpus_and_retains_on_unconfirmed_unmap() {
+    let (mut file, mut mock) = ready();
+    assert_eq!(register_gpu(&mut file, &mut mock, &UUID_B).0, 0);
+    assert_eq!(register_va_space(&mut file, &mut mock, &UUID_B), 0);
+    mock.taken();
+
+    // Case 1: GPU A (0x101) maps the pool, GPU B (0x102) fails with 0x65 (confirmed rollback on B).
+    // Earlier GPU A MUST be unmapped before `pool_free` releases the backing.
+    mock.fail_pool_map_user_on_token = Some((0x102, NvStatus(0x65)));
+    assert_eq!(
+        pool(&mut file, &mut mock, 0x3000_0000, 0x1000, &[], 0),
+        0x65
+    );
+    let log1 = mock.taken();
+    let unmap_pos = log1
+        .iter()
+        .position(|e| e == "pool_unmap_user 30000000 101")
+        .expect("GPU A must be unmapped on GPU B semaphore pool failure");
+    let free_pos = log1
+        .iter()
+        .position(|e| e == "pool_free 30000000")
+        .expect("confirmed rollback must free semaphore pool backing");
+    assert!(
+        unmap_pos < free_pos,
+        "GPU A unmap must complete before freeing pool backing: {log1:?}"
+    );
+
+    // Case 2: GPU A (0x101) maps the pool, GPU B (0x102) fails with 0x65, and GPU A's rollback
+    // unmap/invalidation cannot be confirmed. The pool backing MUST be retained, NOT freed!
+    mock.fail_pool_unmap_user_on_token = Some(0x101);
+    assert_eq!(
+        pool(&mut file, &mut mock, 0x3100_0000, 0x1000, &[], 0),
+        0x65
+    );
+    let log2 = mock.taken();
+    assert!(
+        log2.iter().any(|e| e == "pool_unmap_user 31000000 101"),
+        "expected rollback unmap attempt on GPU A: {log2:?}"
+    );
+    assert!(
+        log2.iter().any(|e| e == "pool_retain 31000000"),
+        "unconfirmed rollback must retain semaphore pool backing: {log2:?}"
+    );
+    assert!(
+        !log2.iter().any(|e| e == "pool_free 31000000"),
+        "unconfirmed rollback must NEVER free semaphore pool backing: {log2:?}"
     );
 }

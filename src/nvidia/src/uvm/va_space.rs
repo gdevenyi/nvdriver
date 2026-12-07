@@ -437,6 +437,12 @@ pub trait Backend {
     /// `uvm_mem_free`. While a GPU VA space of the file is held or kept
     /// (`hold_gpu_va_space`, `keep_gpu_va_space`), the pool stays allocated instead.
     fn semaphore_pool_free(&mut self, base: u64) -> Result<(), Unavailable>;
+    /// Retains a semaphore pool's backing pages (disowning them from the calling UVM file
+    /// without returning them to the OS) when rollback unmap/invalidation on one or more GPUs
+    /// could not be confirmed.
+    fn semaphore_pool_retain(&mut self, _base: u64) -> Result<(), Unavailable> {
+        Ok(())
+    }
     /// The page-table range and the single "SKED reflected" PTE of
     /// `uvm_map_sked_reflected_range`.
     fn map_sked_reflected(
@@ -1454,7 +1460,6 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
                 unstopped = (self.unstopped_gpus >> gpu) & 1 != 0;
             }
         }
-        self.release_retained_unstopped_channel_ranges(gpu);
         // Only suppress unrelated external unmaps when an unstopped channel may still be
         // using the VA space (`unstopped`). When only `uncertain_cleanup_gpus` is set
         // (e.g. an unconfirmed channel-resource rollback with no live unstopped channel),
@@ -1478,15 +1483,18 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
             }
         }
         if keep {
+            backend.keep_gpu_va_space(token)?;
             self.unstopped_gpus &= !(1 << gpu);
             self.uncertain_cleanup_gpus &= !(1 << gpu);
-            backend.keep_gpu_va_space(token)?;
         } else {
             backend.destroy_gpu_va_space(token)?;
         }
         if let Some(entry) = &mut self.gpus[usize::from(gpu)] {
             entry.va_space = None;
         }
+        // Release retained channel VA reservations ONLY after teardown (`keep_gpu_va_space` or
+        // `destroy_gpu_va_space`) has succeeded and the old VA-space token is no longer usable.
+        self.release_retained_unstopped_channel_ranges(gpu);
         Ok(())
     }
 
@@ -1919,23 +1927,69 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
             return Ok(result);
         }
         // for_each_va_space_gpu: kernel mapping, then the user mapping where a GPU VA
-        // space is registered.
+        // space is registered. Track every GPU VA space that successfully mapped the pool so
+        // failure on a later GPU unmaps and confirms TLB invalidation on every earlier GPU
+        // BEFORE freeing the pool backing (retaining the backing if any rollback unmap cannot
+        // be confirmed).
+        let mut mapped_user_gpus = 0u32;
+        let mut err_unavail: Option<Unavailable> = None;
         for slot in 0..MAX_GPUS {
             let Some(gpu) = self.gpus[slot] else { continue };
-            result = backend.semaphore_pool_map_kernel(base, gpu.properties.id)?;
+            match backend.semaphore_pool_map_kernel(base, gpu.properties.id) {
+                Ok(st) => result = st,
+                Err(u) => {
+                    err_unavail = Some(u);
+                    break;
+                }
+            }
             if result == status::OK {
                 if let Some(token) = gpu.va_space {
-                    result =
-                        self.map_pool_user(environment, backend, &range, &gpu.properties, token)?;
+                    match self.map_pool_user(environment, backend, &range, &gpu.properties, token) {
+                        Ok(status::OK) => {
+                            mapped_user_gpus |= 1u32 << slot;
+                        }
+                        Ok(st) => {
+                            result = st;
+                        }
+                        Err(u) => {
+                            err_unavail = Some(u);
+                            break;
+                        }
+                    }
                 }
             }
             if result != status::OK {
                 break;
             }
         }
-        if result != status::OK {
-            backend.semaphore_pool_free(base)?;
+        if err_unavail.is_some() || result != status::OK {
+            let mut cleanup_confirmed = true;
+            for slot in 0..MAX_GPUS {
+                if (mapped_user_gpus >> slot) & 1 == 0 {
+                    continue;
+                }
+                let Some(gpu) = self.gpus[slot] else {
+                    cleanup_confirmed = false;
+                    continue;
+                };
+                let Some(token) = gpu.va_space else {
+                    cleanup_confirmed = false;
+                    continue;
+                };
+                if backend.semaphore_pool_unmap_user(base, token).is_err() {
+                    cleanup_confirmed = false;
+                    let _ = self.hold_uncertain_cleanup(backend, gpu.properties.id);
+                }
+            }
+            if cleanup_confirmed {
+                backend.semaphore_pool_free(base)?;
+            } else {
+                backend.semaphore_pool_retain(base)?;
+            }
             self.remove_range(index);
+            if let Some(u) = err_unavail {
+                return Err(u);
+            }
         }
         Ok(result)
     }

@@ -53,6 +53,15 @@ struct nv_rs_gpu_owner {
     int runtime_hshub_rc;
     int runtime_error;
     void *uvm_freeze_slot;
+#ifdef CONFIG_PM
+    struct mutex rpm_recover_lock;
+    struct delayed_work rpm_recover_work;
+    nv_rs_rpm_recover_cb_t rpm_recover_cb;
+    atomic_t rpm_recover_needed;
+    atomic_t rpm_recover_stopping;
+    atomic_t pm_resume_depth;
+    unsigned int rpm_recover_attempts;
+#endif
 };
 static DEFINE_SPINLOCK(registry_lock);
 static DEFINE_MUTEX(rm_api);
@@ -810,7 +819,12 @@ int nv_rs_gpu_owner_runtime_start(struct nv_rs_gpu_owner *owner)
      * concurrent runtime suspend finishes first and no new runtime suspend can
      * start while startup waits on runtime_ready (breaks the AB-BA deadlock
      * between Linux PM runtime and runtime_lock). Inside a PM resume callback
-     * (pm_resuming > 0), nv_rs_pci_power_get takes a non-blocking reference. */
+     * (pm_resuming > 0), nv_rs_pci_power_get takes a non-blocking reference.
+     * If a prior runtime-resume teardown retry latched dev->power.runtime_error,
+     * run the direct recovery path before invoking pm_runtime_resume_and_get(). */
+    err = nv_rs_gpu_owner_recover_runtime_pm(owner);
+    if (err)
+        return err;
     pci = nv_rs_gpu_owner_pci_get(owner);
     if (!pci)
         return -ENODEV;
@@ -1000,6 +1014,177 @@ void nv_rs_gpu_owner_set_aer_recovering(struct nv_rs_gpu_owner *owner, bool reco
         return;
     smp_store_release(&owner->aer_recovering, recovering);
 }
+
+#ifdef CONFIG_PM
+#define NV_RS_RPM_RECOVER_MAX_BG_ATTEMPTS 8u
+
+static void rpm_recover_worker(struct work_struct *work)
+{
+    struct nv_rs_gpu_owner *owner =
+        container_of(to_delayed_work(work), struct nv_rs_gpu_owner, rpm_recover_work);
+    int rc;
+
+    if (atomic_read(&owner->rpm_recover_stopping))
+        return;
+    rc = nv_rs_gpu_owner_recover_runtime_pm(owner);
+    if (rc != 0 && rc != -ENODEV &&
+        !atomic_read(&owner->rpm_recover_stopping) &&
+        atomic_read(&owner->rpm_recover_needed)) {
+        unsigned int attempt;
+        unsigned int delay_ms;
+
+        mutex_lock(&owner->rpm_recover_lock);
+        attempt = owner->rpm_recover_attempts;
+        if (attempt < NV_RS_RPM_RECOVER_MAX_BG_ATTEMPTS)
+            owner->rpm_recover_attempts = attempt + 1;
+        mutex_unlock(&owner->rpm_recover_lock);
+        if (attempt < NV_RS_RPM_RECOVER_MAX_BG_ATTEMPTS) {
+            delay_ms = (attempt < 3u) ? (500u << attempt) : 4000u;
+            queue_delayed_work(system_wq, &owner->rpm_recover_work,
+                               msecs_to_jiffies(delay_ms));
+        }
+    }
+}
+#endif
+
+void nv_rs_gpu_owner_set_rpm_recover_cb(struct nv_rs_gpu_owner *owner,
+                                        nv_rs_rpm_recover_cb_t cb)
+{
+#ifdef CONFIG_PM
+    if (owner)
+        WRITE_ONCE(owner->rpm_recover_cb, cb);
+#else
+    (void)owner;
+    (void)cb;
+#endif
+}
+
+void nv_rs_gpu_owner_pm_resume_enter(struct nv_rs_gpu_owner *owner)
+{
+#ifdef CONFIG_PM
+    if (owner)
+        atomic_inc(&owner->pm_resume_depth);
+#else
+    (void)owner;
+#endif
+}
+
+void nv_rs_gpu_owner_pm_resume_leave(struct nv_rs_gpu_owner *owner)
+{
+#ifdef CONFIG_PM
+    if (owner)
+        atomic_dec(&owner->pm_resume_depth);
+#else
+    (void)owner;
+#endif
+}
+
+void nv_rs_gpu_owner_schedule_rpm_recovery(struct nv_rs_gpu_owner *owner)
+{
+#ifdef CONFIG_PM
+    if (!owner || atomic_read(&owner->rpm_recover_stopping))
+        return;
+    atomic_set(&owner->rpm_recover_needed, 1);
+    WRITE_ONCE(owner->rpm_recover_attempts, 0);
+    queue_delayed_work(system_wq, &owner->rpm_recover_work, msecs_to_jiffies(500));
+#else
+    (void)owner;
+#endif
+}
+
+void nv_rs_gpu_owner_pause_rpm_recovery(struct nv_rs_gpu_owner *owner)
+{
+#ifdef CONFIG_PM
+    if (!owner)
+        return;
+    cancel_delayed_work_sync(&owner->rpm_recover_work);
+#else
+    (void)owner;
+#endif
+}
+
+void nv_rs_gpu_owner_cancel_rpm_recovery(struct nv_rs_gpu_owner *owner)
+{
+#ifdef CONFIG_PM
+    if (!owner)
+        return;
+    atomic_set(&owner->rpm_recover_stopping, 1);
+    cancel_delayed_work_sync(&owner->rpm_recover_work);
+#else
+    (void)owner;
+#endif
+}
+
+void nv_rs_gpu_owner_clear_rpm_recovery(struct nv_rs_gpu_owner *owner)
+{
+#ifdef CONFIG_PM
+    if (!owner)
+        return;
+    atomic_set(&owner->rpm_recover_needed, 0);
+    WRITE_ONCE(owner->rpm_recover_attempts, 0);
+#else
+    (void)owner;
+#endif
+}
+
+bool nv_rs_gpu_owner_rpm_recovery_needed(struct nv_rs_gpu_owner *owner)
+{
+#ifdef CONFIG_PM
+    return owner && atomic_read(&owner->rpm_recover_needed) != 0;
+#else
+    (void)owner;
+    return false;
+#endif
+}
+
+bool nv_rs_gpu_owner_rpm_recovery_stopping(struct nv_rs_gpu_owner *owner)
+{
+#ifdef CONFIG_PM
+    return !owner || atomic_read(&owner->rpm_recover_stopping) != 0;
+#else
+    (void)owner;
+    return false;
+#endif
+}
+
+int nv_rs_gpu_owner_recover_runtime_pm(struct nv_rs_gpu_owner *owner)
+{
+#ifdef CONFIG_PM
+    struct nv_rs_pci *pci;
+    struct device *dev;
+    nv_rs_rpm_recover_cb_t cb;
+    int rc = 0;
+
+    if (!owner || atomic_read(&owner->pm_resume_depth) > 0)
+        return 0;
+    if (atomic_read(&owner->rpm_recover_stopping))
+        return -ENODEV;
+    pci = nv_rs_gpu_owner_pci_get(owner);
+    if (!pci)
+        return -ENODEV;
+    dev = nv_rs_pci_device(pci);
+    if (!dev || (!atomic_read(&owner->rpm_recover_needed) &&
+                 READ_ONCE(dev->power.runtime_error) == 0)) {
+        nv_rs_pci_put(pci);
+        return 0;
+    }
+    nv_rs_pci_put(pci);
+
+    mutex_lock(&owner->rpm_recover_lock);
+    if (atomic_read(&owner->rpm_recover_stopping)) {
+        mutex_unlock(&owner->rpm_recover_lock);
+        return -ENODEV;
+    }
+    cb = READ_ONCE(owner->rpm_recover_cb);
+    if (cb)
+        rc = cb(owner);
+    mutex_unlock(&owner->rpm_recover_lock);
+    return rc;
+#else
+    (void)owner;
+    return 0;
+#endif
+}
 void nv_rs_bringup_note(struct nv_rs_pci *pci, u32 code, u32 value)
 {
     if (!pci)
@@ -1145,6 +1330,13 @@ int nv_rs_gpu_owner_create(struct nv_rs_pci *pci, const struct nv_rs_probe_info 
     mutex_init(&owner->runtime_lock);
     atomic_set(&owner->operation_waiters,0);
     INIT_DELAYED_WORK(&owner->retry, retry_worker);
+#ifdef CONFIG_PM
+    mutex_init(&owner->rpm_recover_lock);
+    INIT_DELAYED_WORK(&owner->rpm_recover_work, rpm_recover_worker);
+    atomic_set(&owner->rpm_recover_needed, 0);
+    atomic_set(&owner->rpm_recover_stopping, 0);
+    atomic_set(&owner->pm_resume_depth, 0);
+#endif
     owner->gpu = kzalloc(nv_rs_gpu_state_size(), GFP_KERNEL);
     if (!owner->gpu) { kfree(owner); return -ENOMEM; }
     error = nv_rs_gpu_prepare_owned(pci, info, owner->gpu, owner, destroy_owner, schedule_retry, lock_operation, unlock_operation);
@@ -1221,6 +1413,12 @@ static int open_gpu(struct inode *inode, struct file *file)
         smp_load_acquire(&owner->aer_recovering))
         return -EBUSY;
 
+    {
+        int rpm_err = nv_rs_gpu_owner_recover_runtime_pm(owner);
+        if (rpm_err)
+            return rpm_err;
+    }
+
     /* misc_open holds its registration lock through this callback.
      * Remove joins the callback before retiring and freeing the owner. */
     nv_rs_open_trace("glue-enter");
@@ -1273,6 +1471,7 @@ int nv_rs_gpu_owner_remove_quiesce(struct nv_rs_gpu_owner *owner, bool check_pci
         misc_deregister(&owner->open_device);
         owner->open_registered = false;
     }
+    nv_rs_gpu_owner_cancel_rpm_recovery(owner);
     if (owner->registered) {
         int error=nv_rs_gpu_registry_retire(owner->gpu,&owner->key);
         if (error) {

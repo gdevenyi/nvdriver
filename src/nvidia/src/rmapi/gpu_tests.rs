@@ -13248,7 +13248,7 @@ fn empty_hardware_dma_replacement_rejected_before_removing_old_mapping() {
                 Some(memory::DmaBackingRef {
                     gpu: hw_gpu,
                     size: 0x2000,
-                    backing: memory::Backing::System {
+                    backing: memory::PhysBacking::System {
                         pages: 99,
                         contiguous: false,
                         cache: 0,
@@ -13702,7 +13702,7 @@ fn frozen_dma_quarantine_survives_replacement_quiescence_while_new_quarantine_re
             size: 0x2000,
             phys_gpu: gpu,
             phys_size: 0x2000,
-            phys_backing: Some(obj_old.backing),
+            phys_backing: memory::PhysBacking::from_backing(obj_old.backing),
             pending_cleanup: true,
             permanently_frozen: false,
             hw_mapped: true,
@@ -13728,7 +13728,7 @@ fn frozen_dma_quarantine_survives_replacement_quiescence_while_new_quarantine_re
             size: 0x2000,
             phys_gpu: gpu,
             phys_size: 0x2000,
-            phys_backing: Some(obj_new.backing),
+            phys_backing: memory::PhysBacking::from_backing(obj_new.backing),
             pending_cleanup: true,
             permanently_frozen: false,
             hw_mapped: true,
@@ -20956,7 +20956,7 @@ mod pr10_tests {
                 size: 0x1000,
                 phys_gpu: gpu_id,
                 phys_size: 0x1000,
-                phys_backing: Some(new_backing),
+                phys_backing: memory::PhysBacking::from_backing(new_backing),
                 pending_cleanup: true,
                 permanently_frozen: false,
                 hw_mapped: true,
@@ -21572,6 +21572,8 @@ mod pr10_tests {
         assert!(node.classes.freeze_pending_dma_for_gpu(gpu_id));
         assert!(node.classes.memory.freeze_quarantined_dma_for_gpu(gpu_id));
 
+        let pins_before = node.classes.memory.export_pin_count();
+        assert!(pins_before > 0);
         eng.unmaps.clear();
         let mut unmap_req = [0u8; 0x30];
         unmap_req[0..4].copy_from_slice(&cl.to_le_bytes());
@@ -21602,6 +21604,11 @@ mod pr10_tests {
             .find_dma_map(cl, 0x7101, 0x7102, mapped_va)
             .is_some());
         assert!(node.classes.memory.has_backing_ref(gpu_id, backing));
+        assert_eq!(
+            node.classes.memory.export_pin_count(),
+            pins_before,
+            "rejected IN_USE unmap must preserve the DMA backing export pin"
+        );
     }
 
     #[test]
@@ -21718,6 +21725,840 @@ mod pr10_tests {
             node.classes
                 .has_pending_dma_map_at(gpu_id, sparse_range.base, sparse_len),
             "frozen FLAG_SPARSE VA reservation must remain held after orphan drain"
+        );
+    }
+
+    #[test]
+    fn frozen_dma_remap_is_refused_while_post_freeze_maps_clean_up_normally() {
+        let mut node = Box::new(Node::new());
+        let g = v100(0);
+        let gpu_id = g.card.gpu_id;
+        node.gpus.add(g).unwrap();
+        node.gpu_open(0).unwrap();
+        let who = caller(104, false, 1);
+        let mut os = TestOs::default();
+        let mut eng = TestEngine::active();
+
+        let cl = root(&mut node, &who);
+        let mut dev_p = device_block(cl);
+        dev_p[48] = 0;
+        let (st, dev) = alloc(&mut node, &who, cl, CLASS_DEVICE, &dev_p);
+        assert_eq!(st, 0);
+        let mut v_params = [0u8; 24];
+        v_params[8..16].copy_from_slice(&0x1_0000_0000u64.to_le_bytes());
+        assert_eq!(
+            alloc_with(
+                &mut node,
+                &mut os,
+                &mut eng,
+                who,
+                cl,
+                dev,
+                0x7301,
+                0x70,
+                &mut v_params
+            ),
+            0
+        );
+        let mut sys_p = [0u8; memory::PARAMS];
+        sys_p[0..4].copy_from_slice(&1u32.to_le_bytes());
+        sys_p[24..28].copy_from_slice(&(2u32 << 25).to_le_bytes());
+        sys_p[64..72].copy_from_slice(&0x2000u64.to_le_bytes());
+        assert_eq!(
+            alloc_with(&mut node, &mut os, &mut eng, who, cl, dev, 0x7302, 0x3e, &mut sys_p),
+            0
+        );
+        assert_eq!(
+            alloc_with(&mut node, &mut os, &mut eng, who, cl, dev, 0x7303, 0x3e, &mut sys_p),
+            0
+        );
+
+        let mut map_req = [0u8; 0x40];
+        map_req[0..4].copy_from_slice(&cl.to_le_bytes());
+        map_req[4..8].copy_from_slice(&dev.to_le_bytes());
+        map_req[8..12].copy_from_slice(&0x7301u32.to_le_bytes());
+        map_req[12..16].copy_from_slice(&0x7302u32.to_le_bytes());
+        map_req[0x18..0x20].copy_from_slice(&0x2000u64.to_le_bytes());
+        assert_eq!(
+            run_escape(
+                &mut node,
+                &mut os,
+                &mut eng,
+                who,
+                0x57,
+                &mut map_req,
+                &mut []
+            ),
+            0
+        );
+        let va1 = u64::from_le_bytes(map_req[0x30..0x38].try_into().unwrap());
+
+        assert!(node.classes.freeze_pending_dma_for_gpu(gpu_id));
+        assert!(node.classes.memory.freeze_quarantined_dma_for_gpu(gpu_id));
+
+        // 1. Fixed-VA remap matching the frozen record must be refused with IN_USE without
+        //    touching the replacement engine or disturbing the frozen pin.
+        let pins_before = node.classes.memory.export_pin_count();
+        eng.sysmem_maps.clear();
+        let mut remap_req = [0u8; 0x40];
+        remap_req[0..4].copy_from_slice(&cl.to_le_bytes());
+        remap_req[4..8].copy_from_slice(&dev.to_le_bytes());
+        remap_req[8..12].copy_from_slice(&0x7301u32.to_le_bytes());
+        remap_req[12..16].copy_from_slice(&0x7302u32.to_le_bytes());
+        remap_req[0x18..0x20].copy_from_slice(&0x2000u64.to_le_bytes());
+        remap_req[0x20..0x24].copy_from_slice(&0x0000_8000u32.to_le_bytes()); // DMA_OFFSET_FIXED
+        remap_req[0x30..0x38].copy_from_slice(&va1.to_le_bytes());
+        assert_eq!(
+            run_escape(
+                &mut node,
+                &mut os,
+                &mut eng,
+                who,
+                0x57,
+                &mut remap_req,
+                &mut []
+            ),
+            status::IN_USE.0
+        );
+        assert!(eng.sysmem_maps.is_empty());
+        assert_eq!(node.classes.memory.export_pin_count(), pins_before);
+        assert!(node
+            .classes
+            .find_dma_map(cl, 0x7301, 0x7302, va1)
+            .is_some_and(|r| r.permanently_frozen));
+
+        // 2. A fresh mapping at another key/VA created AFTER the freeze is unfrozen and
+        //    cleans up normally on explicit unmap and `release_pending_dma_for_gpu`.
+        let mut map2 = [0u8; 0x40];
+        map2[0..4].copy_from_slice(&cl.to_le_bytes());
+        map2[4..8].copy_from_slice(&dev.to_le_bytes());
+        map2[8..12].copy_from_slice(&0x7301u32.to_le_bytes());
+        map2[12..16].copy_from_slice(&0x7303u32.to_le_bytes());
+        map2[0x18..0x20].copy_from_slice(&0x2000u64.to_le_bytes());
+        assert_eq!(
+            run_escape(&mut node, &mut os, &mut eng, who, 0x57, &mut map2, &mut []),
+            0
+        );
+        let va2 = u64::from_le_bytes(map2[0x30..0x38].try_into().unwrap());
+        assert_ne!(va2, va1);
+        assert!(node
+            .classes
+            .find_dma_map(cl, 0x7301, 0x7303, va2)
+            .is_some_and(|r| !r.permanently_frozen));
+
+        let mut unmap2 = [0u8; 0x30];
+        unmap2[0..4].copy_from_slice(&cl.to_le_bytes());
+        unmap2[4..8].copy_from_slice(&dev.to_le_bytes());
+        unmap2[8..12].copy_from_slice(&0x7301u32.to_le_bytes());
+        unmap2[12..16].copy_from_slice(&0x7303u32.to_le_bytes());
+        unmap2[0x18..0x20].copy_from_slice(&va2.to_le_bytes());
+        unmap2[0x20..0x28].copy_from_slice(&0x2000u64.to_le_bytes());
+        assert_eq!(
+            run_escape(
+                &mut node,
+                &mut os,
+                &mut eng,
+                who,
+                0x58,
+                &mut unmap2,
+                &mut []
+            ),
+            0
+        );
+        assert!(node.classes.find_dma_map(cl, 0x7301, 0x7303, va2).is_none());
+        assert_eq!(node.classes.memory.export_pin_count(), pins_before);
+
+        // Post-freeze pending record releases cleanly on `release_pending_dma_for_gpu` while
+        // the frozen record stays untouched.
+        let mut map3 = [0u8; 0x40];
+        map3[0..4].copy_from_slice(&cl.to_le_bytes());
+        map3[4..8].copy_from_slice(&dev.to_le_bytes());
+        map3[8..12].copy_from_slice(&0x7301u32.to_le_bytes());
+        map3[12..16].copy_from_slice(&0x7303u32.to_le_bytes());
+        map3[0x18..0x20].copy_from_slice(&0x2000u64.to_le_bytes());
+        assert_eq!(
+            run_escape(&mut node, &mut os, &mut eng, who, 0x57, &mut map3, &mut []),
+            0
+        );
+        let va3 = u64::from_le_bytes(map3[0x30..0x38].try_into().unwrap());
+        eng.fail_unmap = true;
+        let mut free3 = [0u8; 16];
+        free3[0..4].copy_from_slice(&cl.to_le_bytes());
+        free3[4..8].copy_from_slice(&dev.to_le_bytes());
+        free3[8..12].copy_from_slice(&0x7303u32.to_le_bytes());
+        assert_eq!(
+            run_escape(&mut node, &mut os, &mut eng, who, 0x29, &mut free3, &mut []),
+            0
+        );
+        assert!(node.classes.has_pending_dma_map_at(gpu_id, va3, 0x2000));
+        node.classes.release_pending_dma_for_gpu(gpu_id, &mut os);
+        assert!(!node.classes.has_pending_dma_map_at(gpu_id, va3, 0x2000));
+        assert!(node
+            .classes
+            .find_dma_map(cl, 0x7301, 0x7302, va1)
+            .is_some_and(|r| r.permanently_frozen));
+    }
+
+    #[test]
+    fn frozen_sparse_virtual_free_after_va_space_destroy_keeps_range_reserved() {
+        let mut node = Box::new(Node::new());
+        let g = v100(0);
+        let gpu_id = g.card.gpu_id;
+        node.gpus.add(g).unwrap();
+        node.gpu_open(0).unwrap();
+        let who = caller(105, false, 1);
+        let mut os = TestOs::default();
+        let mut eng = TestEngine::active();
+
+        let cl = root(&mut node, &who);
+        let mut dev_p = device_block(cl);
+        dev_p[48] = 0;
+        let (st, dev) = alloc(&mut node, &who, cl, CLASS_DEVICE, &dev_p);
+        assert_eq!(st, 0);
+
+        let mut vas_p = [0u8; crate::rmapi::vaspace::PARAMS_BYTES];
+        let vas = 0x9201u32;
+        assert_eq!(
+            alloc_with(
+                &mut node,
+                &mut os,
+                &mut eng,
+                who,
+                cl,
+                dev,
+                vas,
+                crate::rmapi::vaspace::CLASS_VASPACE,
+                &mut vas_p
+            ),
+            0
+        );
+        let pdb_addr = 0x6100_0000u64;
+        assert_eq!(
+            node.classes.set_split_vas_directory(
+                cl,
+                vas,
+                Some(crate::rmapi::channel::PageDir {
+                    address: pdb_addr,
+                    entries: 512,
+                    sysmem: false,
+                }),
+            ),
+            status::OK
+        );
+        let sid = node.classes.space_id_of(cl, vas);
+        assert_ne!(sid, 0);
+
+        // Allocate two FLAG_SPARSE virtual handles in `vas` (one for dma_maps path, one for
+        // `QuarantinedVirtual` OOM fallback path).
+        let mut sp1 = [0u8; memory::PARAMS];
+        sp1[0..4].copy_from_slice(&1u32.to_le_bytes());
+        sp1[8..12].copy_from_slice(&(memory::FLAG_VIRTUAL | memory::FLAG_SPARSE).to_le_bytes());
+        sp1[64..72].copy_from_slice(&0x2_0000u64.to_le_bytes());
+        sp1[108..112].copy_from_slice(&vas.to_le_bytes());
+        let mut sp2 = sp1;
+        assert_eq!(
+            alloc_with(
+                &mut node,
+                &mut os,
+                &mut eng,
+                who,
+                cl,
+                dev,
+                0x7401,
+                memory::CLASS_VIRTUAL,
+                &mut sp1
+            ),
+            0
+        );
+        assert_eq!(
+            alloc_with(
+                &mut node,
+                &mut os,
+                &mut eng,
+                who,
+                cl,
+                dev,
+                0x7402,
+                memory::CLASS_VIRTUAL,
+                &mut sp2
+            ),
+            0
+        );
+        let range1 = match node.classes.memory.find(cl, 0x7401).unwrap().backing {
+            Backing::Virtual {
+                range: Some(r),
+                sparse: true,
+                ..
+            } => r,
+            other => panic!("expected FLAG_SPARSE Backing::Virtual, got {other:?}"),
+        };
+        let range2 = match node.classes.memory.find(cl, 0x7402).unwrap().backing {
+            Backing::Virtual {
+                range: Some(r),
+                sparse: true,
+                ..
+            } => r,
+            other => panic!("expected FLAG_SPARSE Backing::Virtual, got {other:?}"),
+        };
+        let len1 = range1.last - range1.base + 1;
+
+        // Freeze GPU, then destroy `vas`'s entry from `spaces` BEFORE freeing `0x7401`/`0x7402`.
+        assert!(node.classes.freeze_pending_dma_for_gpu(gpu_id));
+        node.classes.drop_space_for_test(cl, vas);
+        assert!(node
+            .classes
+            .resolve_space_page_dir_checked_with_gpu(cl, vas, dev, 0x7401)
+            .is_err());
+
+        // Free `0x7401`: must still preserve `(gpu_id, pdb_addr, sid)` and keep `range1` reserved!
+        eng.unmaps.clear();
+        let mut free1 = [0u8; 16];
+        free1[0..4].copy_from_slice(&cl.to_le_bytes());
+        free1[4..8].copy_from_slice(&dev.to_le_bytes());
+        free1[8..12].copy_from_slice(&0x7401u32.to_le_bytes());
+        assert_eq!(
+            run_escape(&mut node, &mut os, &mut eng, who, 0x29, &mut free1, &mut []),
+            0
+        );
+        assert!(eng.unmaps.is_empty());
+        assert!(
+            node.classes
+                .has_frozen_pending_dma_for_root(gpu_id, pdb_addr, sid, range1.base, len1),
+            "freeing frozen sparse handle after VA space destroy must retain (gpu, space_pdb, space_id) record"
+        );
+        assert_eq!(
+            node.classes.reserve_dma_map(
+                cl,
+                0x7990,
+                0x7991,
+                gpu_id,
+                pdb_addr,
+                sid,
+                range1.base,
+                0x1000
+            ),
+            Err(status::INVALID_ARGUMENT),
+            "frozen sparse range must remain reserved against reuse in the same root"
+        );
+
+        // Free `0x7402` under `dma_maps` OOM: must create a frozen `QuarantinedVirtual` keyed by
+        // `(gpu_id, pdb_addr, sid)` that also blocks reuse in the same root.
+        node.classes.fail_dma_map_record = true;
+        let mut free2 = [0u8; 16];
+        free2[0..4].copy_from_slice(&cl.to_le_bytes());
+        free2[4..8].copy_from_slice(&dev.to_le_bytes());
+        free2[8..12].copy_from_slice(&0x7402u32.to_le_bytes());
+        assert_eq!(
+            run_escape(&mut node, &mut os, &mut eng, who, 0x29, &mut free2, &mut []),
+            0
+        );
+        node.classes.fail_dma_map_record = false;
+        assert_eq!(
+            node.classes.reserve_dma_map(
+                cl,
+                0x7992,
+                0x7993,
+                gpu_id,
+                pdb_addr,
+                sid,
+                range2.base,
+                0x1000
+            ),
+            Err(status::INVALID_ARGUMENT),
+            "frozen QuarantinedVirtual fallback after VA space destroy must block reuse in the same root"
+        );
+
+        // Replacement quiescence must NOT drop either frozen reservation.
+        node.classes.release_pending_dma_for_gpu(gpu_id, &mut os);
+        node.classes
+            .memory
+            .release_dma_quarantine_for_gpu(gpu_id, &mut os);
+        assert!(node.classes.has_frozen_pending_dma_for_root(
+            gpu_id,
+            pdb_addr,
+            sid,
+            range1.base,
+            len1
+        ));
+        assert_eq!(
+            node.classes.reserve_dma_map(
+                cl,
+                0x7994,
+                0x7995,
+                gpu_id,
+                pdb_addr,
+                sid,
+                range2.base,
+                0x1000
+            ),
+            Err(status::INVALID_ARGUMENT),
+            "frozen QuarantinedVirtual fallback must survive replacement quiescence"
+        );
+    }
+
+    #[test]
+    fn uvm_quarantine_pin_incarnation_binding_protects_prior_attachments() {
+        use crate::rmapi::memory::{Object, Table, UvmPinRange};
+
+        let gpu_id = 7u32;
+        let vas = 0x3000_0001u64;
+        let make_obj = |pages: u64| Object {
+            client: 1,
+            handle: 10,
+            gpu: gpu_id,
+            size: 0x2000,
+            backing: Backing::System {
+                pages,
+                contiguous: false,
+                cache: 0,
+                gpu_cacheable: false,
+                shared: false,
+                kernel_mapped: false,
+            },
+            p2p: 0,
+            duped: false,
+        };
+        let mut tbl: Table = Table::new();
+        let mut os = TestOs::default();
+        let obj1 = make_obj(0xDEAD_0001); // late pin from frozen incarnation 1
+        let obj2 = make_obj(0xDEAD_0002); // non-frozen pin from non-adopted incarnation 2
+        let obj3 = make_obj(0xDEAD_0003); // non-frozen pin from incarnation 3 (adopted by 4)
+        let obj4 = make_obj(0xDEAD_0004); // non-frozen pin from incarnation 4 itself
+
+        let r1 = UvmPinRange {
+            gpu_va_space: vas,
+            base: 0x1000_0000,
+            length: 0x1000,
+        };
+        let r2 = UvmPinRange {
+            gpu_va_space: vas,
+            base: 0x2000_0000,
+            length: 0x1000,
+        };
+        let r3 = UvmPinRange {
+            gpu_va_space: vas,
+            base: 0x3000_0000,
+            length: 0x1000,
+        };
+        let r4 = UvmPinRange {
+            gpu_va_space: vas,
+            base: 0x4000_0000,
+            length: 0x1000,
+        };
+
+        let res1 = tbl.reserve_dma_quarantine_pins(1).unwrap();
+        tbl.pin_object_for_uvm_range_quarantine_incarnation(gpu_id, 1, true, r1, obj1, res1);
+        let res2 = tbl.reserve_dma_quarantine_pins(1).unwrap();
+        tbl.pin_object_for_uvm_range_quarantine_incarnation(gpu_id, 2, false, r2, obj2, res2);
+        let res3 = tbl.reserve_dma_quarantine_pins(1).unwrap();
+        tbl.pin_object_for_uvm_range_quarantine_incarnation(gpu_id, 3, false, r3, obj3, res3);
+        let res4 = tbl.reserve_dma_quarantine_pins(1).unwrap();
+        tbl.pin_object_for_uvm_range_quarantine_incarnation(gpu_id, 4, false, r4, obj4, res4);
+
+        // Confirmed unmap of incarnation 4's non-frozen range releases `obj4` only.
+        tbl.release_uvm_quarantine_pins_for_range_incarnation(
+            gpu_id, 4, vas, r4.base, r4.length, &mut os,
+        );
+        assert_eq!(os.freed_pages, vec![0xDEAD_0004]);
+        assert!(!tbl.has_backing_ref(gpu_id, obj4.backing));
+        assert!(tbl.has_backing_ref(gpu_id, obj1.backing));
+        assert!(tbl.has_backing_ref(gpu_id, obj2.backing));
+        assert!(tbl.has_backing_ref(gpu_id, obj3.backing));
+
+        // Confirmed unmap attempt cannot release frozen `obj1`.
+        os.freed_pages.clear();
+        tbl.release_uvm_quarantine_pins_for_range_incarnation(
+            gpu_id, 1, vas, r1.base, r1.length, &mut os,
+        );
+        assert!(os.freed_pages.is_empty());
+        assert!(tbl.has_backing_ref(gpu_id, obj1.backing));
+
+        // Replacement incarnation 4 stops (verified adoption of 3, NOT 1 or 2): releases `obj3`
+        // while keeping both frozen `obj1` and non-adopted `obj2` pinned!
+        tbl.release_dma_quarantine_for_gpu_matching(gpu_id, &mut os, |pin_inc| {
+            pin_inc == 4 || pin_inc == 3
+        });
+        assert_eq!(os.freed_pages, vec![0xDEAD_0003]);
+        assert!(!tbl.has_backing_ref(gpu_id, obj3.backing));
+        assert!(tbl.has_backing_ref(gpu_id, obj1.backing));
+        assert!(tbl.has_backing_ref(gpu_id, obj2.backing));
+    }
+
+    #[test]
+    fn reclaiming_sparse_orphans_unlinks_obj_index_without_corrupting_lookups() {
+        use crate::rmapi::memory::{Extent, Object, Table};
+
+        let gpu_id = 5u32;
+        let bucket_zero = |client: u32, handle: u32| -> bool {
+            let h = client
+                .wrapping_mul(0x9e37_79b1)
+                .wrapping_add(handle.wrapping_mul(0x85eb_ca77));
+            (((h ^ (h >> 16)) as usize) & (4096 - 1)) == 0
+        };
+        let mut bucket0_handles = Vec::new();
+        for h in 1u32..50_000 {
+            if bucket_zero(1, h) {
+                bucket0_handles.push(h);
+                if bucket0_handles.len() == 2 {
+                    break;
+                }
+            }
+        }
+        assert_eq!(bucket0_handles.len(), 2);
+        let (h_live1, h_live2) = (bucket0_handles[0], bucket0_handles[1]);
+
+        let mut tbl: Table = Table::new();
+        let make_sys = |client: u32, handle: u32, pages: u64| Object {
+            client,
+            handle,
+            gpu: gpu_id,
+            size: 0x1000,
+            backing: Backing::System {
+                pages,
+                contiguous: false,
+                cache: 0,
+                gpu_cacheable: false,
+                shared: false,
+                kernel_mapped: false,
+            },
+            p2p: 0,
+            duped: false,
+        };
+        let make_orphan = |base: u64| Object {
+            client: 0,
+            handle: 0,
+            gpu: gpu_id,
+            size: 0x1000,
+            backing: Backing::QuarantinedVirtual {
+                space_pdb: 0,
+                space_id: 0,
+                range: Extent {
+                    base,
+                    last: base + 0xfff,
+                },
+                permanently_frozen: false,
+            },
+            p2p: 0,
+            duped: false,
+        };
+
+        tbl.insert(make_sys(1, h_live1, 0xAA01)).unwrap();
+        tbl.insert(make_orphan(0x1000_0000)).unwrap();
+        tbl.insert(make_orphan(0x2000_0000)).unwrap();
+
+        let mut os = TestOs::default();
+        tbl.release_dma_quarantine_for_gpu(gpu_id, &mut os);
+
+        // Reuse one of the reclaimed sparse-orphan slab slots in the same bucket (bucket 0).
+        tbl.insert(make_sys(1, h_live2, 0xAA02)).unwrap();
+        assert_eq!(
+            tbl.find(1, h_live1).map(|o| o.handle),
+            Some(h_live1),
+            "reclaiming sparse orphans must unlink obj_index by exact slot so earlier bucket entries stay reachable"
+        );
+        assert_eq!(tbl.find(1, h_live2).map(|o| o.handle), Some(h_live2));
+    }
+
+    #[test]
+    fn uvm_quarantine_pin_interior_split_preserves_video_extent_cache_ref() {
+        use crate::rmapi::memory::{Object, Table, UvmPinRange};
+
+        let gpu_id = 6u32;
+        let vas = 0x4000_0001u64;
+        let region = VideoRegion {
+            base: 0x1000_0000,
+            last: 0x1000_ffff,
+        };
+        let mut tbl: Table = Table::new();
+        let mut os = TestOs::default();
+
+        let make_vid_params = || {
+            let mut p = [0u8; memory::PARAMS];
+            p[0..4].copy_from_slice(&1u32.to_le_bytes());
+            p[64..72].copy_from_slice(&0x1_0000u64.to_le_bytes());
+            p
+        };
+        let mut alloc_p = make_vid_params();
+        let vid = tbl.video_alloc(gpu_id, &mut alloc_p, &region).unwrap();
+        let obj = Object {
+            client: 1,
+            handle: 10,
+            gpu: gpu_id,
+            size: vid.size,
+            backing: Backing::Video {
+                offset: vid.offset,
+                bytes: vid.size,
+                page: vid.page,
+                pte_kind: vid.pte_kind,
+                scatter_id: vid.scatter_id,
+            },
+            p2p: 0,
+            duped: false,
+        };
+        tbl.insert(obj).unwrap();
+
+        let res = tbl.reserve_dma_quarantine_pins(1).unwrap();
+        tbl.pin_object_for_uvm_range_quarantine(
+            gpu_id,
+            UvmPinRange {
+                gpu_va_space: vas,
+                base: 0x3000_0000,
+                length: 0x3000,
+            },
+            obj,
+            res,
+        );
+        // Remove the live RM object, then probe `video_alloc` so `video_cache` rebuilds cleanly
+        // with a single quarantine-pin reference (and empty alias list).
+        assert!(tbl.remove(1, 10).is_some());
+        let mut probe_p = make_vid_params();
+        assert_eq!(
+            tbl.video_alloc(gpu_id, &mut probe_p, &region).err(),
+            Some(status::NO_MEMORY)
+        );
+
+        // Interior split via middle page, then release left half: right half still pins VRAM!
+        tbl.release_uvm_quarantine_pins_for_range(gpu_id, vas, 0x3000_1000, 0x1000, &mut os);
+        tbl.release_uvm_quarantine_pins_for_range(gpu_id, vas, 0x3000_0000, 0x1000, &mut os);
+        assert!(tbl.has_backing_ref(gpu_id, obj.backing));
+        let mut probe_after_half = make_vid_params();
+        assert_eq!(
+            tbl.video_alloc(gpu_id, &mut probe_after_half, &region).err(),
+            Some(status::NO_MEMORY),
+            "VRAM extent cache must stay occupied while sibling half of split quarantine pin remains"
+        );
+
+        // Once the right half is confirmed, VRAM extent becomes allocatable again.
+        tbl.release_uvm_quarantine_pins_for_range(gpu_id, vas, 0x3000_2000, 0x1000, &mut os);
+        assert!(!tbl.has_backing_ref(gpu_id, obj.backing));
+        let mut probe_free = make_vid_params();
+        assert!(tbl.video_alloc(gpu_id, &mut probe_free, &region).is_ok());
+    }
+
+    #[test]
+    fn find_dma_map_for_root_ignores_earlier_other_root_and_returns_frozen_row() {
+        let mut classes = GpuClasses::<8>::new();
+        let (client, dma, mem, va) = (0xc1d0_0001u32, 0x7501u32, 0x7502u32, 0x2000_0000u64);
+        // Slot 0: unfrozen row for another GPU/space with the same `(client, dma, mem, va)` key.
+        assert!(classes
+            .record_dma_map(DmaMapRecord {
+                client,
+                dma,
+                memory: mem,
+                resolved_mem: mem,
+                gpu: 0x1001,
+                space_pdb: 0x1100_0000,
+                space_id: 10,
+                va,
+                size: 0x2000,
+                phys_gpu: 0x1001,
+                phys_size: 0x2000,
+                phys_backing: None,
+                pending_cleanup: false,
+                permanently_frozen: false,
+                hw_mapped: true,
+                dma_sparse: false,
+            })
+            .is_ok());
+        // Slot 1: frozen row for the requested GPU/space (same key, later in slot order).
+        assert!(classes
+            .record_dma_map(DmaMapRecord {
+                client,
+                dma,
+                memory: mem,
+                resolved_mem: mem,
+                gpu: 0x1002,
+                space_pdb: 0x2200_0000,
+                space_id: 20,
+                va,
+                size: 0x2000,
+                phys_gpu: 0x1002,
+                phys_size: 0x2000,
+                phys_backing: None,
+                pending_cleanup: false,
+                permanently_frozen: true,
+                hw_mapped: true,
+                dma_sparse: false,
+            })
+            .is_ok());
+
+        // Plain `find_dma_map` hits slot 0 (wrong GPU), whereas `find_dma_map_for_root` filters
+        // inside the lookup and returns slot 1 (frozen) for `(0x1002, DeviceDefaultSpace(20))`.
+        assert_eq!(
+            classes.find_dma_map(client, dma, mem, va).unwrap().gpu,
+            0x1001
+        );
+        let found = classes
+            .find_dma_map_for_root(
+                client,
+                dma,
+                mem,
+                va,
+                0x1002,
+                memory::DmaRoot::DeviceDefaultSpace(20),
+            )
+            .expect("must find matching root's frozen record despite earlier other-GPU row");
+        assert_eq!(found.gpu, 0x1002);
+        assert_eq!(found.space_id, 20);
+        assert!(found.permanently_frozen);
+    }
+
+    #[test]
+    fn dynamic_map_via_other_device_subdevice_and_fixed_remap_keeps_single_ledger_record() {
+        let mut node = Box::new(Node::new());
+        let g = ga106(0, 0x1760);
+        node.gpus.add(g).unwrap();
+        node.gpu_open(0).unwrap();
+        let who = caller(106, false, 1);
+        let mut os = TestOs::default();
+        let mut eng = TestEngine::active();
+
+        let cl = root(&mut node, &who);
+        let mut dev_p = device_block(cl);
+        dev_p[48] = 0;
+        let (st_a, dev_a) = alloc(&mut node, &who, cl, CLASS_DEVICE, &dev_p);
+        assert_eq!(st_a, 0);
+        let (st_b, dev_b) = alloc(&mut node, &who, cl, CLASS_DEVICE, &dev_p);
+        assert_eq!(st_b, 0);
+        assert_ne!(
+            node.classes.device_default_space_id(cl, dev_a),
+            node.classes.device_default_space_id(cl, dev_b),
+            "Device A and Device B must have distinct default space IDs"
+        );
+        let (st_sa, sub_a) = alloc(&mut node, &who, dev_a, CLASS_SUBDEVICE, &[0; 4]);
+        assert_eq!(st_sa, 0);
+        let (st_sb, sub_b) = alloc(&mut node, &who, dev_b, CLASS_SUBDEVICE, &[0; 4]);
+        assert_eq!(st_sb, 0);
+
+        // Dynamic DMA object under Device A, and two sysmem objects under Device A.
+        let mut v_params = [0u8; 24];
+        v_params[8..16].copy_from_slice(&0x1_0000_0000u64.to_le_bytes());
+        let dma_a = 0x7601u32;
+        assert_eq!(
+            alloc_with(
+                &mut node,
+                &mut os,
+                &mut eng,
+                who,
+                cl,
+                dev_a,
+                dma_a,
+                0x70,
+                &mut v_params
+            ),
+            0
+        );
+        let mut sys_p = [0u8; memory::PARAMS];
+        sys_p[0..4].copy_from_slice(&1u32.to_le_bytes());
+        sys_p[24..28].copy_from_slice(&(2u32 << 25).to_le_bytes());
+        sys_p[64..72].copy_from_slice(&0x2000u64.to_le_bytes());
+        let (mem_ctrl, mem_cross) = (0x7602u32, 0x7603u32);
+        assert_eq!(
+            alloc_with(&mut node, &mut os, &mut eng, who, cl, dev_a, mem_ctrl, 0x3e, &mut sys_p),
+            0
+        );
+        assert_eq!(
+            alloc_with(&mut node, &mut os, &mut eng, who, cl, dev_a, mem_cross, 0x3e, &mut sys_p),
+            0
+        );
+
+        let count_mappings = |node: &Node, mem_h: u32, va: u64| -> usize {
+            node.classes
+                .memory
+                .dma_mappings
+                .iter()
+                .flatten()
+                .filter(|m| m.client == cl && m.dma == dma_a && m.memory == mem_h && m.base == va)
+                .count()
+        };
+
+        // Control: dynamic map through A's Subdevice, then fixed remap through Device A.
+        let mut ctrl_map = [0u8; 0x40];
+        ctrl_map[0..4].copy_from_slice(&cl.to_le_bytes());
+        ctrl_map[4..8].copy_from_slice(&sub_a.to_le_bytes());
+        ctrl_map[8..12].copy_from_slice(&dma_a.to_le_bytes());
+        ctrl_map[12..16].copy_from_slice(&mem_ctrl.to_le_bytes());
+        ctrl_map[0x18..0x20].copy_from_slice(&0x2000u64.to_le_bytes());
+        assert_eq!(
+            run_escape(
+                &mut node,
+                &mut os,
+                &mut eng,
+                who,
+                0x57,
+                &mut ctrl_map,
+                &mut []
+            ),
+            0
+        );
+        let ctrl_va = u64::from_le_bytes(ctrl_map[0x30..0x38].try_into().unwrap());
+        let mut ctrl_remap = [0u8; 0x40];
+        ctrl_remap[0..4].copy_from_slice(&cl.to_le_bytes());
+        ctrl_remap[4..8].copy_from_slice(&dev_a.to_le_bytes());
+        ctrl_remap[8..12].copy_from_slice(&dma_a.to_le_bytes());
+        ctrl_remap[12..16].copy_from_slice(&mem_ctrl.to_le_bytes());
+        ctrl_remap[0x18..0x20].copy_from_slice(&0x2000u64.to_le_bytes());
+        ctrl_remap[0x20..0x24].copy_from_slice(&0x0000_8000u32.to_le_bytes());
+        ctrl_remap[0x30..0x38].copy_from_slice(&ctrl_va.to_le_bytes());
+        assert_eq!(
+            run_escape(
+                &mut node,
+                &mut os,
+                &mut eng,
+                who,
+                0x57,
+                &mut ctrl_remap,
+                &mut []
+            ),
+            0
+        );
+        assert_eq!(count_mappings(&node, mem_ctrl, ctrl_va), 1);
+
+        // Regression case: dynamic map through B's Subdevice (DMA object under A), then fixed
+        // remap of the same handle and range through Device A must also keep ONE ledger record.
+        let mut cross_map = [0u8; 0x40];
+        cross_map[0..4].copy_from_slice(&cl.to_le_bytes());
+        cross_map[4..8].copy_from_slice(&sub_b.to_le_bytes());
+        cross_map[8..12].copy_from_slice(&dma_a.to_le_bytes());
+        cross_map[12..16].copy_from_slice(&mem_cross.to_le_bytes());
+        cross_map[0x18..0x20].copy_from_slice(&0x2000u64.to_le_bytes());
+        assert_eq!(
+            run_escape(
+                &mut node,
+                &mut os,
+                &mut eng,
+                who,
+                0x57,
+                &mut cross_map,
+                &mut []
+            ),
+            0
+        );
+        let cross_va = u64::from_le_bytes(cross_map[0x30..0x38].try_into().unwrap());
+        let mut cross_remap = [0u8; 0x40];
+        cross_remap[0..4].copy_from_slice(&cl.to_le_bytes());
+        cross_remap[4..8].copy_from_slice(&dev_a.to_le_bytes());
+        cross_remap[8..12].copy_from_slice(&dma_a.to_le_bytes());
+        cross_remap[12..16].copy_from_slice(&mem_cross.to_le_bytes());
+        cross_remap[0x18..0x20].copy_from_slice(&0x2000u64.to_le_bytes());
+        cross_remap[0x20..0x24].copy_from_slice(&0x0000_8000u32.to_le_bytes());
+        cross_remap[0x30..0x38].copy_from_slice(&cross_va.to_le_bytes());
+        assert_eq!(
+            run_escape(
+                &mut node,
+                &mut os,
+                &mut eng,
+                who,
+                0x57,
+                &mut cross_remap,
+                &mut []
+            ),
+            0
+        );
+        assert_eq!(
+            count_mappings(&node, mem_cross, cross_va),
+            1,
+            "mapping via B's Subdevice and remapping via Device A must keep a single dma_mappings record"
         );
     }
 }

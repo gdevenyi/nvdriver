@@ -1527,6 +1527,7 @@ impl Backend for KernelUvmBackend {
                     rmapi_node::commit_uvm_quarantine_pin(
                         pin_res,
                         tree.gpu_id,
+                        tree.gpu_incarnation,
                         memory.client,
                         memory.object,
                     );
@@ -1547,6 +1548,7 @@ impl Backend for KernelUvmBackend {
                         rmapi_node::commit_uvm_quarantine_pin(
                             pin_res,
                             tree.gpu_id,
+                            tree.gpu_incarnation,
                             memory.client,
                             memory.object,
                         );
@@ -1598,6 +1600,7 @@ impl Backend for KernelUvmBackend {
                         rmapi_node::commit_uvm_quarantine_pin(
                             pin_res,
                             tree.gpu_id,
+                            tree.gpu_incarnation,
                             memory.client,
                             memory.object,
                         );
@@ -1620,6 +1623,7 @@ impl Backend for KernelUvmBackend {
                     rmapi_node::commit_uvm_quarantine_pin(
                         pin_res,
                         tree.gpu_id,
+                        tree.gpu_incarnation,
                         memory.client,
                         memory.object,
                     );
@@ -1661,6 +1665,7 @@ impl Backend for KernelUvmBackend {
                         rmapi_node::commit_uvm_quarantine_pin_for_range(
                             res,
                             tree.gpu_id,
+                            tree.gpu_incarnation,
                             gpu_va_space,
                             base,
                             length,
@@ -1679,11 +1684,13 @@ impl Backend for KernelUvmBackend {
                 unsafe { rmapi_node::release_uvm_quarantine_pin(res) };
             }
             // Confirming this range's unmap + TLB invalidation releases ONLY quarantine pins
-            // previously committed for this exact `(gpu_id, gpu_va_space, base, length)` range,
-            // without disturbing pins held by sibling ranges sharing the same backing.
+            // previously committed for this exact `(gpu_id, gpu_incarnation, gpu_va_space, base,
+            // length)` range, without disturbing pins held by sibling ranges sharing the same
+            // backing.
             unsafe {
                 rmapi_node::release_uvm_quarantine_pins_for_range(
                     tree.gpu_id,
+                    tree.gpu_incarnation,
                     gpu_va_space,
                     base,
                     length,
@@ -2098,6 +2105,13 @@ impl Backend for KernelUvmBackend {
         } else {
             table.free(owner, base);
         }
+        Ok(())
+    }
+
+    fn semaphore_pool_retain(&mut self, base: u64) -> Result<(), Unavailable> {
+        let owner = unsafe { *ptr::addr_of!(CURRENT_UVM_FILE) };
+        let table = unsafe { &mut *ptr::addr_of_mut!(SEM_POOLS) };
+        table.disown(owner, base);
         Ok(())
     }
 

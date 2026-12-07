@@ -983,20 +983,38 @@ impl LiveEngine {
         self.rd32_checked(reg).is_some_and(|after| (after & 1) != 0)
     }
 
-    fn disable_channel_checked(&self, channel: u32) -> bool {
+    /// Disables `channel` in CCSR and returns `(confirmed_disabled, may_have_disabled_enabled)`:
+    /// - `confirmed_disabled`: `true` only when write and readback both succeeded and verified
+    ///   `ENABLE` (bit 0) is clear.
+    /// - `may_have_disabled_enabled`: `true` when the channel was enabled (`bit 0 != 0`) before
+    ///   the attempt, the disable write succeeded, and readback did not prove `bit 0` remained
+    ///   set (confirmed clear or readback failed), preserving resume intent across an
+    ///   unconfirmed stop. A channel already disabled before the attempt always returns `false`.
+    fn disable_channel_detailed(&self, channel: u32) -> (bool, bool) {
         let reg = CCSR_BASE + 4 + 8 * u64::from(channel);
         let Some(cur) = self.rd32_checked(reg) else {
-            return false;
+            return (false, false);
         };
+        let was_enabled = (cur & 1) != 0;
         if !self.wr32_checked(reg, cur | 0x800) {
-            return false;
+            return (false, false);
         }
-        self.rd32_checked(reg).is_some_and(|after| (after & 1) == 0)
+        match self.rd32_checked(reg) {
+            Some(after) if (after & 1) == 0 => (true, was_enabled),
+            Some(_) => (false, false),
+            None => (false, was_enabled),
+        }
+    }
+
+    fn disable_channel_checked(&self, channel: u32) -> bool {
+        self.disable_channel_detailed(channel).0
     }
 
     /// Disables `channel` in CCSR (with readback verification), preempts its TSG, and clears
     /// `NV_RAMIN_ENGINE_WFI_PTR` (`instance + 0x210/0x214`). Returns `(status, ccsr_disabled)`
-    /// so callers know when CCSR disable confirmed even if TSG preemption or PRAMIN clear failed.
+    /// so callers preserve resume intent if an enabled channel's disable write may have
+    /// succeeded (even when readback fails) or if CCSR disable confirmed before TSG preemption
+    /// or PRAMIN clear failed, while keeping status unconfirmed until stop verification succeeds.
     #[inline(never)]
     pub fn evict_ctx_checked(
         &mut self,
@@ -1005,8 +1023,9 @@ impl LiveEngine {
         channel: u32,
         instance: Instance,
     ) -> (NvStatus, bool) {
-        if !self.disable_channel_checked(channel) {
-            return (NvStatus(0x65), false);
+        let (disabled, resume_intent) = self.disable_channel_detailed(channel);
+        if !disabled {
+            return (NvStatus(0x65), resume_intent);
         }
         let preempt = self.preempt_group(gpu, group, true, None);
         if preempt != status::OK && preempt != status::NOT_SUPPORTED {
@@ -7470,6 +7489,27 @@ impl LiveEnginePool {
 
     pub fn current_incarnation_pub(&self, gpu_id: u32) -> u64 {
         self.current_incarnation(gpu_id).unwrap_or(0)
+    }
+
+    /// Returns `true` if `pin_incarnation` belongs to `stop_incarnation` or was explicitly
+    /// adopted into `stop_incarnation` on `gpu_id`.
+    pub fn incarnation_matches_or_adopted(
+        &self,
+        gpu_id: u32,
+        pin_incarnation: u64,
+        stop_incarnation: u64,
+    ) -> bool {
+        if stop_incarnation == 0 || pin_incarnation == 0 {
+            return true;
+        }
+        if pin_incarnation == stop_incarnation {
+            return true;
+        }
+        self.adopted_incarnations
+            .iter()
+            .any(|&(gid, old, cur)| {
+                gid == gpu_id && old == pin_incarnation && cur == stop_incarnation
+            })
     }
 
     fn clear_incarnation_if(&mut self, gpu_id: u32, incarnation: u64) {

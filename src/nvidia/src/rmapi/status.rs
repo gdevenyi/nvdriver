@@ -3,6 +3,7 @@ use nv_rs_abi::NvStatus;
 
 pub const OK: NvStatus = NvStatus(0);
 pub const BUFFER_TOO_SMALL: NvStatus = NvStatus(0x02);
+pub const BUSY_RETRY: NvStatus = NvStatus(0x03);
 pub const INSERT_DUPLICATE_NAME: NvStatus = NvStatus(0x19);
 pub const INSUFFICIENT_RESOURCES: NvStatus = NvStatus(0x1a);
 pub const INSUFFICIENT_PERMISSIONS: NvStatus = NvStatus(0x1b);

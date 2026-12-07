@@ -82,6 +82,18 @@ void nv_rs_gpu_owner_runtime_stop(struct nv_rs_gpu_owner *owner);
 bool nv_rs_gpu_owner_runtime_stop_bounded(struct nv_rs_gpu_owner *owner, unsigned int timeout_ms);
 bool nv_rs_gpu_owner_runtime_active(struct nv_rs_gpu_owner *owner);
 void nv_rs_gpu_owner_set_aer_recovering(struct nv_rs_gpu_owner *owner, bool recovering);
+typedef int (*nv_rs_rpm_recover_cb_t)(struct nv_rs_gpu_owner *owner);
+void nv_rs_gpu_owner_set_rpm_recover_cb(struct nv_rs_gpu_owner *owner,
+                                        nv_rs_rpm_recover_cb_t cb);
+void nv_rs_gpu_owner_pm_resume_enter(struct nv_rs_gpu_owner *owner);
+void nv_rs_gpu_owner_pm_resume_leave(struct nv_rs_gpu_owner *owner);
+void nv_rs_gpu_owner_schedule_rpm_recovery(struct nv_rs_gpu_owner *owner);
+void nv_rs_gpu_owner_pause_rpm_recovery(struct nv_rs_gpu_owner *owner);
+void nv_rs_gpu_owner_cancel_rpm_recovery(struct nv_rs_gpu_owner *owner);
+void nv_rs_gpu_owner_clear_rpm_recovery(struct nv_rs_gpu_owner *owner);
+bool nv_rs_gpu_owner_rpm_recovery_needed(struct nv_rs_gpu_owner *owner);
+bool nv_rs_gpu_owner_rpm_recovery_stopping(struct nv_rs_gpu_owner *owner);
+int nv_rs_gpu_owner_recover_runtime_pm(struct nv_rs_gpu_owner *owner);
 void nv_rs_runtime_park(struct nv_rs_pci *pci);
 int nv_rs_runtime_park_wait(struct nv_rs_pci *pci);
 void nv_rs_runtime_gr_reset_complete(struct nv_rs_pci *pci, int rc);

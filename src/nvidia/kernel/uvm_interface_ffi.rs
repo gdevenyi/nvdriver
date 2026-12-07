@@ -1432,13 +1432,32 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_channel_allocate(
     }
 }
 
+#[cfg(not(nv_rs_edu_guest))]
+unsafe fn active_gpu_incarnation_locked(gpu_id: u32) -> Option<u64> {
+    unsafe extern "C" {
+        fn nv_rs_rmapi_node_lock();
+        fn nv_rs_rmapi_node_unlock();
+    }
+    unsafe {
+        nv_rs_rmapi_node_lock();
+        let inc = crate::rmapi_node::current_gpu_incarnation(gpu_id);
+        nv_rs_rmapi_node_unlock();
+        Some(inc)
+    }
+}
+
+#[cfg(nv_rs_edu_guest)]
+unsafe fn active_gpu_incarnation_locked(_gpu_id: u32) -> Option<u64> {
+    None
+}
+
 #[inline(never)]
 unsafe fn destroy_channel_hw(iface: &mut KernelUvmRegistry, channel: u64) -> u32 {
     unsafe {
         let vas = iface.channel_va_space(channel);
+        let chan_identity = iface.channel_gpu_incarnation(channel);
         let frozen = iface.is_channel_frozen(channel)
-            || iface
-                .channel_gpu_incarnation(channel)
+            || chan_identity
                 .is_some_and(|(gid, inc)| crate::rmapi_node::is_gpu_incarnation_frozen(gid, inc));
         if frozen {
             // Channel belongs to a permanently-frozen prior PCI incarnation: skip all
@@ -1451,7 +1470,31 @@ unsafe fn destroy_channel_hw(iface: &mut KernelUvmRegistry, channel: u64) -> u32
             return NvStatus(0x65).0;
         }
         let gpfifo_info = iface.channel_hw_gpfifo_info(channel);
-        if let Some((gpu_id, runlist, hw_tsg_id, hw_chid)) = iface.channel_hw_info(channel) {
+        let hw_info = iface.channel_hw_info(channel);
+        if let Some((gid, chan_inc)) = chan_identity {
+            if chan_inc != 0 && (hw_info.is_some() || gpfifo_info.is_some()) {
+                if let Some(active_inc) = active_gpu_incarnation_locked(gid) {
+                    if active_inc != chan_inc {
+                        // Channel belongs to a removed/prior PCI attachment rather than the
+                        // active attachment currently bound to `gid`: never send hardware
+                        // teardown (disable/preempt/runlist/unbind/unmap) to replacement hardware.
+                        if crate::rmapi_node::is_gpu_confirmed_quiesced(gid, chan_inc) {
+                            if let Some((_, _, _, gpfifo_va, gpfifo_len)) = gpfifo_info {
+                                iface.release_internal_gpu_va(gpfifo_va, gpfifo_len);
+                                iface.channel_clear_hw_gpfifo(channel);
+                            }
+                            return iface.channel_destroy(channel).0;
+                        }
+                        iface.channel_mark_teardown_failed(channel);
+                        if let Some(v) = vas {
+                            iface.mark_vas_quarantine_overflow(v);
+                        }
+                        return NvStatus(0x65).0;
+                    }
+                }
+            }
+        }
+        if let Some((gpu_id, runlist, hw_tsg_id, hw_chid)) = hw_info {
             let st = crate::rmapi_node::uvm_hw_disable_preempt_ce_channel(
                 gpu_id,
                 u32::from(hw_tsg_id),

@@ -34,7 +34,7 @@ extern void nv_rs_uvm_freeze_check_lock(void);
 extern void nv_rs_uvm_freeze_check_unlock(void);
 extern bool nv_rs_uvm_backing_is_frozen_held(const u8 *uuid, u64 incarnation);
 extern bool nv_rs_uvm_backing_is_frozen(const u8 *uuid, u64 incarnation);
-extern void nv_rs_uvm_bridge_register_quiesce_cb(void (*cb)(const u8 *uuid, u64 incarnation));
+extern void nv_rs_uvm_bridge_register_quiesce_cb(bool (*cb)(const u8 *uuid, u64 incarnation));
 extern void nv_rs_uvm_bridge_register_remove_cb(void (*cb)(const u8 *uuid, u64 incarnation));
 extern void nv_rs_uvm_bridge_register_freeze_cb(void (*cb)(const u8 *uuid, u64 incarnation));
 extern u64 nv_rs_uvm_bridge_pop_reclaimed_vas(void);
@@ -348,12 +348,6 @@ static int bridge_handle_map_get_full(const struct nv_rs_bridge_handle_gpu *tbl,
 	return idx;
 }
 
-static int bridge_handle_map_get(const struct nv_rs_bridge_handle_gpu *tbl, int cap, u64 handle,
-				 u64 *gpu_gen_out)
-{
-	return bridge_handle_map_get_full(tbl, cap, handle, gpu_gen_out, NULL, NULL, NULL);
-}
-
 static bool bridge_handle_map_find_parent_locked(const struct nv_rs_bridge_handle_gpu *tbl, int cap,
 						 u64 handle, u64 *parent_out)
 {
@@ -476,17 +470,28 @@ static void bridge_handle_map_del_session_cascade(u64 session)
 	mutex_unlock(&g_bridge_lock);
 }
 
-static void bridge_gpu_set_bar0(int gpu_idx, u64 gpu_gen, u64 bar0_vaddr)
+static void bridge_gpu_set_bar0_locked(int gpu_idx, u64 gpu_gen, u64 gpu_inc, u64 bar0_vaddr)
 {
 	if (bar0_vaddr == 0 || gpu_idx < 0 || gpu_idx >= MAX_BRIDGE_GPUS || gpu_gen == 0)
 		return;
-	mutex_lock(&g_bridge_lock);
-	if (g_bridge_gpus[gpu_idx].registered && !g_bridge_gpus[gpu_idx].bar0_removed &&
-	    g_bridge_gpus[gpu_idx].gen == gpu_gen) {
+	if (g_bridge_gpus[gpu_idx].registered &&
+	    !g_bridge_gpus[gpu_idx].bar0_removed &&
+	    !g_bridge_gpus[gpu_idx].retired &&
+	    g_bridge_gpus[gpu_idx].gen == gpu_gen &&
+	    (g_bridge_gpus[gpu_idx].gpu_incarnation == 0 ||
+	     (gpu_inc != 0 && g_bridge_gpus[gpu_idx].gpu_incarnation == gpu_inc))) {
 		g_bridge_gpus[gpu_idx].bar0_vaddr = bar0_vaddr;
 		atomic_set(&g_pbdma_poll_active, 1);
 		schedule_delayed_work(&g_pbdma_work, 1);
 	}
+}
+
+static void bridge_gpu_set_bar0(int gpu_idx, u64 gpu_gen, u64 gpu_inc, u64 bar0_vaddr)
+{
+	if (bar0_vaddr == 0 || gpu_idx < 0 || gpu_idx >= MAX_BRIDGE_GPUS || gpu_gen == 0)
+		return;
+	mutex_lock(&g_bridge_lock);
+	bridge_gpu_set_bar0_locked(gpu_idx, gpu_gen, gpu_inc, bar0_vaddr);
 	mutex_unlock(&g_bridge_lock);
 }
 
@@ -701,6 +706,9 @@ static bool bridge_gpu_is_retired_locked(int gpu_idx, u64 gpu_gen, u64 gpu_inc)
 		return false;
 	if (!g_bridge_gpus[gpu_idx].registered || g_bridge_gpus[gpu_idx].gen != gpu_gen)
 		return false;
+	if (gpu_inc != 0 && g_bridge_gpus[gpu_idx].gpu_incarnation != 0 &&
+	    gpu_inc < g_bridge_gpus[gpu_idx].gpu_incarnation)
+		return true;
 	if (!g_bridge_gpus[gpu_idx].retired)
 		return false;
 	return gpu_inc == 0 || g_bridge_gpus[gpu_idx].gpu_incarnation == 0 ||
@@ -1649,19 +1657,92 @@ static void bridge_on_gpu_freeze(const u8 *uuid, u64 incarnation)
 	mutex_unlock(&g_bridge_lock);
 }
 
+static bool bridge_has_unfrozen_backing_locked(const NvProcessorUuid *uuid, u64 incarnation)
+{
+	struct nv_rs_bridge_quarantine *q;
+	bool found = false;
+	int i;
+
+	nv_rs_uvm_freeze_check_lock();
+	list_for_each_entry(q, &g_bridge_quarantine, node) {
+		if (q->permanently_frozen || !q->has_uuid ||
+		    memcmp(q->gpu_uuid.uuid, uuid->uuid, sizeof(uuid->uuid)) != 0)
+			continue;
+		if (bridge_entry_is_frozen_held(false, true, &q->gpu_uuid, q->gpu_incarnation)) {
+			q->permanently_frozen = true;
+			continue;
+		}
+		if (incarnation == 0 || q->gpu_incarnation == 0 ||
+		    q->gpu_incarnation == incarnation) {
+			found = true;
+			goto out_unlock;
+		}
+	}
+	for (i = 0; i < NV_RS_BRIDGE_MAX_MEM_ALLOCS; i++) {
+		if (!g_bridge_mems[i].used || !g_bridge_mems[i].quarantined ||
+		    g_bridge_mems[i].permanently_frozen || !g_bridge_mems[i].has_uuid ||
+		    memcmp(g_bridge_mems[i].gpu_uuid.uuid, uuid->uuid, sizeof(uuid->uuid)) != 0)
+			continue;
+		if (bridge_entry_is_frozen_held(false, true, &g_bridge_mems[i].gpu_uuid,
+						g_bridge_mems[i].gpu_incarnation)) {
+			g_bridge_mems[i].permanently_frozen = true;
+			continue;
+		}
+		if (incarnation == 0 || g_bridge_mems[i].gpu_incarnation == 0 ||
+		    g_bridge_mems[i].gpu_incarnation == incarnation) {
+			found = true;
+			goto out_unlock;
+		}
+	}
+	for (i = 0; i < NV_RS_BRIDGE_MAX_CHANNELS; i++) {
+		if (!g_bridge_chans[i].used || !g_bridge_chans[i].quarantined ||
+		    g_bridge_chans[i].permanently_frozen || !g_bridge_chans[i].has_uuid ||
+		    memcmp(g_bridge_chans[i].gpu_uuid.uuid, uuid->uuid, sizeof(uuid->uuid)) != 0)
+			continue;
+		if (bridge_entry_is_frozen_held(false, true, &g_bridge_chans[i].gpu_uuid,
+						g_bridge_chans[i].gpu_incarnation)) {
+			g_bridge_chans[i].permanently_frozen = true;
+			continue;
+		}
+		if (incarnation == 0 || g_bridge_chans[i].gpu_incarnation == 0 ||
+		    g_bridge_chans[i].gpu_incarnation == incarnation) {
+			found = true;
+			goto out_unlock;
+		}
+	}
+out_unlock:
+	nv_rs_uvm_freeze_check_unlock();
+	return found;
+}
+
 /* Callback registered into nvidia_rs.ko so a later confirmed deactivate_runtime()
- * releases GPU-scoped quarantine records owned by `(uuid, incarnation)` after unregister. */
-static void bridge_on_gpu_quiesced(const u8 *uuid, u64 incarnation)
+ * releases GPU-scoped quarantine records owned by `(uuid, incarnation)` after unregister.
+ * Returns true only when reclamation is confirmed (or UUID is absent from UVM with no
+ * retained bridge backing); returns false when UVM/bridge refused or still holds backing. */
+static bool bridge_on_gpu_quiesced(const u8 *uuid, u64 incarnation)
 {
 	NvProcessorUuid u;
+	bool ok = false;
 
 	if (!uuid)
-		return;
+		return true;
 	memcpy(u.uuid, uuid, sizeof(u.uuid));
 	mutex_lock(&g_bridge_lock);
-	if (nv_rs_uvm_bridge_purge_quiesced_channels(u.uuid, incarnation))
+	if (nv_rs_uvm_bridge_purge_quiesced_channels(u.uuid, incarnation)) {
 		bridge_quarantine_drain_locked(-1, g_bridge_gpu_gen, &u, incarnation);
+		ok = !bridge_has_unfrozen_backing_locked(&u, incarnation);
+	} else {
+		bool is_frozen;
+
+		nv_rs_uvm_freeze_check_lock();
+		is_frozen = nv_rs_uvm_backing_is_frozen_held(u.uuid, incarnation);
+		nv_rs_uvm_freeze_check_unlock();
+		ok = !is_frozen &&
+		     !bridge_has_unfrozen_backing_locked(&u, incarnation) &&
+		     nv_rs_uvm_bridge_gpu_incarnation(u.uuid) == 0;
+	}
 	mutex_unlock(&g_bridge_lock);
+	return ok;
 }
 
 static void bridge_on_gpu_remove(const u8 *uuid, u64 incarnation)
@@ -1806,7 +1887,7 @@ static struct nv_rs_bridge_chan *bridge_chan_commit(int slot, int gpu_idx, u64 g
 }
 
 static bool bridge_chan_finish_publish(struct nv_rs_bridge_chan *bc, u64 handle,
-				       bool *force_quarantine_out)
+				       u64 bar0_vaddr, bool *force_quarantine_out)
 {
 	bool aborted = false;
 
@@ -1814,6 +1895,13 @@ static bool bridge_chan_finish_publish(struct nv_rs_bridge_chan *bc, u64 handle,
 		*force_quarantine_out = false;
 	mutex_lock(&g_bridge_lock);
 	if (bc->used && !bc->reserved && bc->handle == handle) {
+		if (!bc->destroy_pending &&
+		    (bc->pci_retired ||
+		     bridge_gpu_is_retired_locked(bc->gpu_idx, bc->gpu_gen,
+						  bc->gpu_incarnation))) {
+			bc->destroy_pending = true;
+			bc->destroy_force_quarantine = true;
+		}
 		if (!bc->destroy_pending &&
 		    !nv_rs_uvm_bridge_channel_is_live(handle, bc->tsg_handle)) {
 			bc->destroy_pending = true;
@@ -1823,6 +1911,9 @@ static bool bridge_chan_finish_publish(struct nv_rs_bridge_chan *bc, u64 handle,
 		}
 		bc->publishing = false;
 		aborted = bc->destroy_pending;
+		if (!aborted && bar0_vaddr != 0)
+			bridge_gpu_set_bar0_locked(bc->gpu_idx, bc->gpu_gen,
+						   bc->gpu_incarnation, bar0_vaddr);
 		if (force_quarantine_out)
 			*force_quarantine_out = bc->destroy_force_quarantine ||
 						bc->permanently_frozen;
@@ -2082,15 +2173,24 @@ NV_STATUS nvUvmInterfaceRegisterGpu(const NvProcessorUuid *gpuUuid, UvmGpuPlatfo
 		mutex_lock(&g_bridge_lock);
 		idx = bridge_gpu_find_locked(gpuUuid);
 		if (idx >= 0) {
+			bool cleared_bar0 = false;
+
 			if (g_bridge_gpus[idx].refcount < U32_MAX)
 				g_bridge_gpus[idx].refcount++;
 			if (gpu_inc != 0) {
 				if (g_bridge_gpus[idx].gpu_incarnation != gpu_inc) {
 					g_bridge_gpus[idx].retired = false;
 					g_bridge_gpus[idx].bar0_removed = false;
+					if (g_bridge_gpus[idx].bar0_vaddr != 0) {
+						g_bridge_gpus[idx].bar0_vaddr = 0;
+						cleared_bar0 = true;
+					}
 				}
 				g_bridge_gpus[idx].gpu_incarnation = gpu_inc;
 			}
+			mutex_unlock(&g_bridge_lock);
+			if (cleared_bar0)
+				bridge_pbdma_drain_and_sync(false);
 		} else {
 			for (i = 0; i < MAX_BRIDGE_GPUS; i++) {
 				if (!g_bridge_gpus[i].registered) {
@@ -2103,8 +2203,8 @@ NV_STATUS nvUvmInterfaceRegisterGpu(const NvProcessorUuid *gpuUuid, UvmGpuPlatfo
 					break;
 				}
 			}
+			mutex_unlock(&g_bridge_lock);
 		}
-		mutex_unlock(&g_bridge_lock);
 	}
 	UVM_TRACE("RegisterGpu -> st=0x%x", st);
 	return st;
@@ -2839,12 +2939,10 @@ NV_STATUS nvUvmInterfaceChannelAllocate(const uvmGpuTsgHandle tsg,
 			: &bc->work_submit;
 		channelInfo->workSubmissionToken = hw_chid;
 	}
-	if (bar0_vaddr != 0)
-		bridge_gpu_set_bar0(gpu_idx, gpu_gen, bar0_vaddr);
 	{
 		bool force_quarantine = false;
 
-		if (!bridge_chan_finish_publish(bc, h, &force_quarantine)) {
+		if (!bridge_chan_finish_publish(bc, h, bar0_vaddr, &force_quarantine)) {
 			NV_STATUS dst = nv_rs_uvm_iface_channel_destroy(h);
 
 			*channel = NULL;
@@ -2997,14 +3095,14 @@ EXPORT_SYMBOL(nvUvmInterfaceOwnPageFaultIntr);
 NV_STATUS nvUvmInterfaceInitFaultInfo(uvmGpuDeviceHandle device, UvmGpuFaultInfo *pFaultInfo)
 {
 	u32 rep_sz = 0, non_rep_sz = 0, handle = 0;
-	u64 bar0_vaddr = 0, ring_cpu = 0, gpu_gen = 0;
+	u64 bar0_vaddr = 0, ring_cpu = 0, gpu_gen = 0, gpu_inc = 0;
 	int gpu_idx;
 	NV_STATUS st;
 
 	if (!pFaultInfo)
 		return NV_ERR_INVALID_ARGUMENT;
-	gpu_idx = bridge_handle_map_get(g_bridge_devs, NV_RS_BRIDGE_MAX_DEVS,
-					h2u(device), &gpu_gen);
+	gpu_idx = bridge_handle_map_get_full(g_bridge_devs, NV_RS_BRIDGE_MAX_DEVS,
+					     h2u(device), &gpu_gen, NULL, NULL, &gpu_inc);
 	st = nv_rs_uvm_iface_init_fault_info(h2u(device), &rep_sz, &non_rep_sz,
 					     &bar0_vaddr, &ring_cpu, &handle);
 	if (st == NV_OK) {
@@ -3012,7 +3110,7 @@ NV_STATUS nvUvmInterfaceInitFaultInfo(uvmGpuDeviceHandle device, UvmGpuFaultInfo
 		if (bar0_vaddr != 0) {
 			u8 *bar0 = (u8 *)(uintptr_t)bar0_vaddr;
 
-			bridge_gpu_set_bar0(gpu_idx, gpu_gen, bar0_vaddr);
+			bridge_gpu_set_bar0(gpu_idx, gpu_gen, gpu_inc, bar0_vaddr);
 			/* Exact GV100 register mappings verified via REA _nv040801rm
 			 * (kmmufaultbufferGetRegisterMappings_GV100). */
 			pFaultInfo->replayable.pFaultBufferGet = (volatile NvU32 *)(bar0 + 0x100e40);

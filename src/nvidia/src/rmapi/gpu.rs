@@ -4769,7 +4769,7 @@ pub struct DmaMapRecord {
     pub size: u64,
     pub phys_gpu: u32,
     pub phys_size: u64,
-    pub phys_backing: Option<Backing>,
+    pub phys_backing: Option<memory::PhysBacking>,
     pub pending_cleanup: bool,
     /// True when an unconfirmed prior PCI incarnation retired without DMA-drain or disconnect
     /// proof; this pending-cleanup record stays permanently pinned and reserved even after a
@@ -6226,9 +6226,34 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         else {
             return status::OBJECT_NOT_FOUND;
         };
-        for entry in self.spaces.iter_mut().flatten() {
+        let GpuClasses { spaces, memory, .. } = self;
+        for entry in spaces.iter_mut().flatten() {
             if entry.space_id == space_id {
                 entry.directory = directory;
+            }
+        }
+        for obj in memory.objects.iter_mut().flatten() {
+            if let Backing::Virtual {
+                space,
+                permanently_frozen,
+                root_pdb,
+                root_space_id,
+                ..
+            } = &mut obj.backing
+            {
+                let matches_space = (*root_space_id != 0 && *root_space_id == space_id)
+                    || (*space != 0
+                        && spaces.iter().flatten().any(|e| {
+                            e.client == obj.client && e.handle == *space && e.space_id == space_id
+                        }));
+                if matches_space {
+                    if let Some(dir) = directory {
+                        *root_pdb = (!dir.sysmem).then_some(dir.address);
+                    } else if !*permanently_frozen {
+                        *root_pdb = None;
+                    }
+                    *root_space_id = space_id;
+                }
             }
         }
         status::OK
@@ -6260,6 +6285,32 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
                         && entry.default_space_id == space_id))
             {
                 entry.default_pdb = directory;
+            }
+        }
+        for obj in self.memory.objects.iter_mut().flatten() {
+            if obj.gpu != gpu_id {
+                continue;
+            }
+            if let Backing::Virtual {
+                space: 0,
+                permanently_frozen,
+                root_pdb,
+                root_space_id,
+                ..
+            } = &mut obj.backing
+            {
+                let matches_dev = (space_id != 0 && *root_space_id == space_id)
+                    || (obj.client == client && *root_space_id == 0);
+                if matches_dev {
+                    if let Some(dir) = directory {
+                        *root_pdb = (!dir.sysmem).then_some(dir.address);
+                    } else if !*permanently_frozen {
+                        *root_pdb = Some(0);
+                    }
+                    if space_id != 0 {
+                        *root_space_id = space_id;
+                    }
+                }
             }
         }
         status::OK
@@ -6340,9 +6391,36 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         };
         match space {
             Constructed::New(space) if space.externally_owned => {
-                for entry in self.spaces.iter_mut().flatten() {
+                let GpuClasses { spaces, memory, .. } = self;
+                for entry in spaces.iter_mut().flatten() {
                     if entry.space_id == space_id {
                         entry.directory = directory;
+                    }
+                }
+                for obj in memory.objects.iter_mut().flatten() {
+                    if let Backing::Virtual {
+                        space,
+                        permanently_frozen,
+                        root_pdb,
+                        root_space_id,
+                        ..
+                    } = &mut obj.backing
+                    {
+                        let matches_space = (*root_space_id != 0 && *root_space_id == space_id)
+                            || (*space != 0
+                                && spaces.iter().flatten().any(|e| {
+                                    e.client == obj.client
+                                        && e.handle == *space
+                                        && e.space_id == space_id
+                                }));
+                        if matches_space {
+                            if let Some(dir) = directory {
+                                *root_pdb = (!dir.sysmem).then_some(dir.address);
+                            } else if !*permanently_frozen {
+                                *root_pdb = None;
+                            }
+                            *root_space_id = space_id;
+                        }
                     }
                 }
                 status::OK
@@ -6483,12 +6561,19 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
                     && slot.space_pdb == space_pdb
                     && slot.space_id == space_id
                 {
+                    if slot.permanently_frozen {
+                        return Err(status::IN_USE);
+                    }
                     exact_match = true;
                 }
                 continue;
             }
             let same_space = dma_record_matches_space(slot, gpu, space_pdb, space_id)
-                || (slot.client != 0 && slot.client == client && slot.dma == dma);
+                || (slot.client != 0
+                    && slot.client == client
+                    && slot.dma == dma
+                    && slot.gpu == gpu
+                    && (slot.space_id == 0 || space_id == 0 || slot.space_id == space_id));
             if !same_space {
                 continue;
             }
@@ -6504,6 +6589,9 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
                     && slot.space_pdb == space_pdb
                     && slot.space_id == space_id
                 {
+                    if slot.permanently_frozen {
+                        return Err(status::IN_USE);
+                    }
                     exact_match = true;
                 } else {
                     return Err(status::INVALID_ARGUMENT);
@@ -6572,7 +6660,11 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
                     dma_record_matches_space(existing, rec.gpu, rec.space_pdb, rec.space_id)
                         || (existing.client != 0
                             && existing.client == rec.client
-                            && existing.dma == rec.dma);
+                            && existing.dma == rec.dma
+                            && existing.gpu == rec.gpu
+                            && (existing.space_id == 0
+                                || rec.space_id == 0
+                                || existing.space_id == rec.space_id));
                 if !same_space {
                     continue;
                 }
@@ -6590,6 +6682,9 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
                     if !exact {
                         return Err(status::INVALID_ARGUMENT);
                     }
+                    if existing.permanently_frozen {
+                        return Err(status::IN_USE);
+                    }
                 }
             }
             for slot in self.dma_maps.iter_mut() {
@@ -6603,12 +6698,11 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
                         && existing.space_pdb == rec.space_pdb
                         && existing.space_id == rec.space_id
                     {
+                        if existing.permanently_frozen {
+                            return Err(status::IN_USE);
+                        }
                         let prev = *existing;
-                        *existing = DmaMapRecord {
-                            permanently_frozen: existing.permanently_frozen
-                                || rec.permanently_frozen,
-                            ..rec
-                        };
+                        *existing = rec;
                         return Ok(Some(prev));
                     }
                 }
@@ -6727,12 +6821,92 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
             .flatten()
             .any(|r| r.pending_cleanup && r.gpu == gpu && r.va == va && r.size >= min_size)
     }
+    #[cfg(test)]
+    pub fn drop_space_for_test(&mut self, client: u32, handle: u32) {
+        for slot in self.spaces.iter_mut() {
+            if slot.is_some_and(|e| e.client == client && e.handle == handle) {
+                *slot = None;
+            }
+        }
+    }
+    #[cfg(test)]
+    pub fn has_frozen_pending_dma_for_root(
+        &self,
+        gpu: u32,
+        space_pdb: u64,
+        space_id: u64,
+        va: u64,
+        min_size: u64,
+    ) -> bool {
+        self.dma_maps.iter().flatten().any(|r| {
+            r.pending_cleanup
+                && r.permanently_frozen
+                && r.gpu == gpu
+                && r.space_pdb == space_pdb
+                && r.space_id == space_id
+                && r.va == va
+                && r.size >= min_size
+        })
+    }
     /// Permanently freezes all existing DMA mapping records (both `pending_cleanup` AND still-live
     /// records that may be demoted to `pending_cleanup` during later client teardown) for `gpu` so
     /// a replacement PCI incarnation's quiesce notification cannot release backing still referenced
     /// by an unconfirmed prior incarnation, while leaving records created after the freeze free to
     /// clean up normally. Returns `true` iff any record for `gpu` is frozen.
     pub fn freeze_pending_dma_for_gpu(&mut self, gpu: u32) -> bool {
+        // Snapshot each live sparse virtual object's resolved `(space_pdb, space_id)` while its
+        // VA space / Device entries are still intact, so freeing a frozen sparse handle after its
+        // VA space is destroyed retains the exact `(gpu, space_pdb, space_id)` key.
+        let obj_len = self.memory.objects.len();
+        for idx in 0..obj_len {
+            let Some(obj) = self.memory.objects[idx] else {
+                continue;
+            };
+            if obj.gpu != gpu {
+                continue;
+            }
+            let Backing::Virtual {
+                space,
+                sparse: true,
+                root_pdb,
+                root_space_id,
+                ..
+            } = obj.backing
+            else {
+                continue;
+            };
+            let parent = self.find(obj.client, obj.handle).map_or(0, |e| e.parent);
+            let resolved_dir =
+                self.resolve_space_page_dir_checked_with_gpu(obj.client, space, parent, obj.handle);
+            let resolved_sid = self.resolve_space_id(obj.client, space, parent, obj.handle);
+            let next_pdb = match resolved_dir {
+                Ok(Some((_, dir))) if dir.sysmem => None,
+                Ok(Some((_, dir))) => Some(dir.address),
+                Ok(None) if resolved_sid == 0 && root_pdb.is_some() => root_pdb,
+                Ok(None) => Some(0),
+                Err(_) => root_pdb,
+            };
+            let next_sid = if resolved_sid != 0 {
+                resolved_sid
+            } else {
+                root_space_id
+            };
+            if let Some(slot_obj) = self.memory.objects[idx].as_mut() {
+                if let Backing::Virtual {
+                    root_pdb: dst_pdb,
+                    root_space_id: dst_sid,
+                    ..
+                } = &mut slot_obj.backing
+                {
+                    if next_pdb.is_some() {
+                        *dst_pdb = next_pdb;
+                    }
+                    if next_sid != 0 {
+                        *dst_sid = next_sid;
+                    }
+                }
+            }
+        }
         let mut any_frozen = self.memory.freeze_sparse_virtual_for_gpu(gpu);
         for slot in self.dma_maps.iter_mut() {
             if let Some(rec) = slot.as_mut() {
@@ -6754,7 +6928,8 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
                 .is_some_and(|r| r.pending_cleanup && !r.permanently_frozen && r.gpu == gpu)
             {
                 if let Some(rec) = self.dma_maps[idx].take() {
-                    if let Some(b) = rec.phys_backing {
+                    if let Some(pb) = rec.phys_backing {
+                        let b = pb.into_backing();
                         self.memory.unpin_export(rec.phys_gpu, b);
                         if !self.memory.has_backing_ref(rec.phys_gpu, b) {
                             self.memory.release_video_scatter(b);
@@ -6869,6 +7044,48 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
                 && (memory == 0 || rec.memory == memory)
         })
     }
+    /// Finds a live DMA map record matching `(client, dma, memory, va)` AND scoped to
+    /// `(gpu, req_root)` so a same-key row on another GPU or VA space earlier in slot order can
+    /// never shadow a matching (especially `permanently_frozen`) row for the requested root.
+    pub fn find_dma_map_for_root(
+        &self,
+        client: u32,
+        dma: u32,
+        memory: u32,
+        va: u64,
+        gpu: u32,
+        req_root: memory::DmaRoot,
+    ) -> Option<DmaMapRecord> {
+        let mut best: Option<DmaMapRecord> = None;
+        for rec in self.dma_maps.iter().flatten().copied() {
+            if rec.pending_cleanup
+                || rec.client != client
+                || rec.dma != dma
+                || rec.va != va
+                || rec.size == 0
+                || (memory != 0 && rec.memory != memory)
+                || rec.gpu != gpu
+            {
+                continue;
+            }
+            let space_ok = match req_root {
+                memory::DmaRoot::ExplicitSpace(sid) | memory::DmaRoot::DeviceDefaultSpace(sid) => {
+                    rec.space_id == 0 || rec.space_id == sid
+                }
+                _ => true,
+            };
+            if !space_ok {
+                continue;
+            }
+            if rec.permanently_frozen {
+                return Some(rec);
+            }
+            if best.is_none() {
+                best = Some(rec);
+            }
+        }
+        best
+    }
     pub fn consume_dma_map(
         &mut self,
         client: u32,
@@ -6965,6 +7182,92 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
     pub fn remove_gpu(&mut self, gpu_id: u32) {
         self.remove_gpu_except(gpu_id, |_| false);
     }
+    #[inline(never)]
+    fn snapshot_virtual_roots_before_remove(
+        &mut self,
+        client: u32,
+        handle: u32,
+        kind: Option<Kind>,
+    ) {
+        let space_info = self
+            .spaces
+            .iter()
+            .flatten()
+            .find(|e| e.client == client && e.handle == handle)
+            .copied();
+        let dev_info = if kind == Some(Kind::Device) {
+            self.entries
+                .iter()
+                .flatten()
+                .find(|e| e.client == client && e.handle == handle && e.kind == Kind::Device)
+                .copied()
+        } else {
+            None
+        };
+        if space_info.is_none() && dev_info.is_none() {
+            return;
+        }
+        let obj_len = self.memory.objects.len();
+        for idx in 0..obj_len {
+            let Some(obj) = self.memory.objects[idx] else {
+                continue;
+            };
+            let Backing::Virtual {
+                space,
+                root_pdb,
+                root_space_id,
+                ..
+            } = obj.backing
+            else {
+                continue;
+            };
+            let matches_space = space_info.is_some() && obj.client == client && space == handle;
+            let matches_dev = dev_info.is_some_and(|d| {
+                obj.client == client
+                    && obj.gpu == d.gpu_id
+                    && space == 0
+                    && (root_space_id == 0 || root_space_id == d.default_space_id)
+            });
+            if !matches_space && !matches_dev {
+                continue;
+            }
+            let parent = self.find(obj.client, obj.handle).map_or(0, |e| e.parent);
+            let resolved_dir =
+                self.resolve_space_page_dir_checked_with_gpu(obj.client, space, parent, obj.handle);
+            let resolved_sid = self.resolve_space_id(obj.client, space, parent, obj.handle);
+            let next_pdb = match resolved_dir {
+                Ok(Some((_, dir))) if dir.sysmem => None,
+                Ok(Some((_, dir))) => Some(dir.address),
+                Ok(None) if resolved_sid == 0 && root_pdb.is_some() => root_pdb,
+                Ok(None) => Some(0),
+                Err(_) => root_pdb,
+            };
+            let next_sid = if resolved_sid != 0 {
+                resolved_sid
+            } else if let Some(se) = space_info {
+                se.space_id
+            } else if let Some(de) = dev_info {
+                de.default_space_id
+            } else {
+                root_space_id
+            };
+            if let Some(slot_obj) = self.memory.objects[idx].as_mut() {
+                if let Backing::Virtual {
+                    root_pdb: dst_pdb,
+                    root_space_id: dst_sid,
+                    ..
+                } = &mut slot_obj.backing
+                {
+                    if next_pdb.is_some() {
+                        *dst_pdb = next_pdb;
+                    }
+                    if next_sid != 0 {
+                        *dst_sid = next_sid;
+                    }
+                }
+            }
+        }
+    }
     pub fn remove_gpu_except(
         &mut self,
         gpu_id: u32,
@@ -6976,9 +7279,12 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         for idx in 0..self.entries.len() {
             if let Some(entry) = self.entries[idx] {
                 if entry.gpu_id == gpu_id && !should_skip_client(entry.client) {
-                    let _ = self.entries.clear_slot(idx);
-                    self.entry_index.remove(entry.client, entry.handle, idx);
                     let (c, h) = (entry.client, entry.handle);
+                    if entry.kind != Kind::Memory {
+                        self.snapshot_virtual_roots_before_remove(c, h, Some(entry.kind));
+                    }
+                    let _ = self.entries.clear_slot(idx);
+                    self.entry_index.remove(c, h, idx);
                     for s in self.spaces.iter_mut() {
                         if s.is_some_and(|e| e.client == c && e.handle == h) {
                             *s = None;
@@ -6989,6 +7295,10 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         }
     }
     fn remove(&mut self, client: u32, handle: u32) -> Option<Entry> {
+        let entry_kind = self.find(client, handle).map(|e| e.kind);
+        if entry_kind != Some(Kind::Memory) {
+            self.snapshot_virtual_roots_before_remove(client, handle, entry_kind);
+        }
         let entry = self.entry_slot(client, handle).and_then(|slot| {
             let entry = self.entries.clear_slot(slot)?;
             self.entry_index.remove(client, handle, slot);
@@ -7774,9 +8084,22 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
         } else {
             None
         };
-        let target_space_pdb =
-            self.classes
-                .resolve_space_pdb(object.client, handle, device.handle, 0);
+        let resolved_root_dir = self.classes.resolve_space_page_dir_checked_with_gpu(
+            object.client,
+            handle,
+            device.handle,
+            0,
+        );
+        let cached_root_pdb = match resolved_root_dir {
+            Ok(Some((_, dir))) if dir.sysmem => None,
+            Ok(Some((_, dir))) => Some(dir.address),
+            Ok(None) => Some(0),
+            Err(_) => None,
+        };
+        let target_space_pdb = match resolved_root_dir {
+            Ok(Some((_, dir))) => dir.address,
+            _ => 0,
+        };
         let GpuClasses {
             memory,
             spaces,
@@ -7885,6 +8208,8 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
                         page_size: virt_page,
                         sparse: false,
                         permanently_frozen: false,
+                        root_pdb: cached_root_pdb,
+                        root_space_id: target_space_id,
                     },
                     p2p: 0,
                     duped: false,
@@ -7922,6 +8247,8 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
                     page_size: virt_page,
                     sparse,
                     permanently_frozen: false,
+                    root_pdb: cached_root_pdb,
+                    root_space_id: target_space_id,
                 },
                 p2p: 0,
                 duped: false,
@@ -8584,7 +8911,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
         if can_release {
             self.classes.dma_maps[idx] = None;
             if let Some(b) = rec.phys_backing {
-                self.unpin_and_release_backing(rec.phys_gpu, rec.phys_size, b);
+                self.unpin_and_release_backing(rec.phys_gpu, rec.phys_size, b.into_backing());
             }
         }
     }
@@ -8595,6 +8922,262 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
         for idx in 0..dtotal {
             self.drain_pending_unmap_cleanup_at(idx);
         }
+    }
+
+    #[inline(never)]
+    fn teardown_dma_and_sparse(&mut self, object: &ObjectRef) -> Option<(u64, u64, bool)> {
+        // Check upfront whether `object` is a `FLAG_SPARSE` virtual reservation and whether any
+        // other live memory handle (e.g. from `RM_DUP_OBJECT`) still shares that reservation.
+        let sparse_cleanup_target = self
+            .classes
+            .memory
+            .find(object.client, object.handle)
+            .and_then(|mem| {
+                let Backing::Virtual {
+                    space,
+                    range: Some(ext),
+                    sparse: true,
+                    permanently_frozen,
+                    root_pdb,
+                    root_space_id,
+                    ..
+                } = mem.backing
+                else {
+                    return None;
+                };
+                let len = ext.last.saturating_sub(ext.base).saturating_add(1);
+                if len == 0 {
+                    return None;
+                }
+                let resolved_dir = self.classes.resolve_space_page_dir_checked_with_gpu(
+                    object.client,
+                    space,
+                    object.parent,
+                    object.handle,
+                );
+                let is_gsp = self.gpus.facts(mem.gpu).is_some_and(|f| f.uses_gsp_rm());
+                let (space_pdb_opt, space_id) = match resolved_dir {
+                    Ok(Some((_, dir))) => {
+                        let resolved_sid = self.classes.resolve_space_id(
+                            object.client,
+                            space,
+                            object.parent,
+                            object.handle,
+                        );
+                        let sid = if resolved_sid != 0 {
+                            resolved_sid
+                        } else {
+                            root_space_id
+                        };
+                        let pdb = if dir.sysmem { None } else { Some(dir.address) };
+                        (pdb, sid)
+                    }
+                    Ok(None) => {
+                        let resolved_sid = self.classes.resolve_space_id(
+                            object.client,
+                            space,
+                            object.parent,
+                            object.handle,
+                        );
+                        let sid = if resolved_sid != 0 {
+                            resolved_sid
+                        } else {
+                            root_space_id
+                        };
+                        let pdb = if (resolved_sid == 0 || permanently_frozen) && root_pdb.is_some()
+                        {
+                            root_pdb
+                        } else {
+                            Some(0)
+                        };
+                        (pdb, sid)
+                    }
+                    Err(_) => (
+                        root_pdb.or_else(|| (is_gsp && root_space_id != 0).then_some(0)),
+                        root_space_id,
+                    ),
+                };
+                let other_ref = self.classes.has_other_sparse_virtual_ref(
+                    object.client,
+                    object.handle,
+                    mem.gpu,
+                    space,
+                    space_pdb_opt.unwrap_or(0),
+                    space_id,
+                    ext,
+                    mem.duped,
+                );
+                Some((
+                    mem.gpu,
+                    ext,
+                    len,
+                    space_pdb_opt,
+                    space_id,
+                    other_ref,
+                    permanently_frozen,
+                ))
+            });
+        let other_sparse_ref = sparse_cleanup_target.and_then(|(_, _, _, _, _, other, _)| other);
+        let sparse_has_other_ref = other_sparse_ref.is_some();
+        for slot in self.classes.dma_maps.iter_mut() {
+            if let Some(rec) = slot.as_mut() {
+                if rec.pending_cleanup && rec.client == object.client && rec.dma == object.handle {
+                    if let Some((surv_client, surv_handle)) = other_sparse_ref {
+                        rec.client = surv_client;
+                        rec.dma = surv_handle;
+                        rec.dma_sparse = true;
+                    } else {
+                        rec.client = 0;
+                        rec.dma = 0;
+                        rec.dma_sparse = false;
+                    }
+                }
+                if let Some((gpu, ext, len, Some(space_pdb), space_id, None, false)) =
+                    sparse_cleanup_target
+                {
+                    let ext_end = ext.base.saturating_add(len);
+                    if rec.pending_cleanup
+                        && !rec.permanently_frozen
+                        && rec.dma_sparse
+                        && rec.size != 0
+                        && dma_record_matches_space(rec, gpu, space_pdb, space_id)
+                        && rec.va < ext_end
+                        && rec.va.saturating_add(rec.size) > ext.base
+                    {
+                        rec.client = 0;
+                        rec.dma = 0;
+                        rec.dma_sparse = false;
+                    }
+                }
+            }
+        }
+        self.drain_pending_unmap_cleanups();
+        if let Some((gpu_id, prev_mask)) =
+            self.remove_user_shared_data_poll(object.client, object.handle)
+        {
+            if (prev_mask != 0 || self.has_rusd_poll_pending(gpu_id))
+                && self
+                    .gpus
+                    .facts_mut(gpu_id)
+                    .is_some_and(|f| f.arch()[0] >= 0x170)
+            {
+                let union_mask = self.user_shared_data_poll_union(gpu_id);
+                let st = self
+                    .engine
+                    .request_user_shared_data_poll(gpu_id, union_mask);
+                if st == status::OK {
+                    self.clear_rusd_poll_pending(gpu_id);
+                } else {
+                    self.set_rusd_poll_pending(gpu_id);
+                }
+            }
+        }
+        let dtotal = self.classes.dma_maps.len();
+        for idx in 0..dtotal {
+            let Some(rec) = self.classes.dma_maps[idx] else {
+                continue;
+            };
+            if !rec.pending_cleanup
+                && rec.client == object.client
+                && (rec.dma == object.handle
+                    || rec.memory == object.handle
+                    || rec.resolved_mem == object.handle)
+            {
+                let restore_sparse =
+                    rec.dma_sparse && (rec.dma != object.handle || sparse_has_other_ref);
+                let can_release = if rec.permanently_frozen {
+                    false
+                } else if !self.engine.has_engine() && !rec.hw_mapped {
+                    true
+                } else {
+                    let st = self.unmap_range_for_space(
+                        rec.gpu,
+                        rec.space_pdb,
+                        rec.space_id,
+                        rec.va,
+                        rec.size,
+                        restore_sparse,
+                    );
+                    st == status::OK
+                        || (self.engine.has_engine()
+                            && !self
+                                .engine
+                                .space_active(rec.gpu, rec.space_pdb, rec.space_id))
+                };
+                if can_release {
+                    self.classes.dma_maps[idx] = None;
+                    if let Some(b) = rec.phys_backing {
+                        self.unpin_and_release_backing(
+                            rec.phys_gpu,
+                            rec.phys_size,
+                            b.into_backing(),
+                        );
+                    }
+                } else {
+                    let (next_client, next_dma) = if restore_sparse {
+                        if rec.dma != object.handle {
+                            (rec.client, rec.dma)
+                        } else if let Some((surv_client, surv_handle)) = other_sparse_ref {
+                            (surv_client, surv_handle)
+                        } else {
+                            (0, 0)
+                        }
+                    } else {
+                        (0, 0)
+                    };
+                    self.classes.dma_maps[idx] = Some(DmaMapRecord {
+                        client: next_client,
+                        dma: next_dma,
+                        memory: 0,
+                        resolved_mem: 0,
+                        pending_cleanup: true,
+                        dma_sparse: restore_sparse && next_client != 0 && next_dma != 0,
+                        ..rec
+                    });
+                }
+            }
+        }
+        let mut keep_sparse_orphan: Option<(u64, u64, bool)> = None;
+        if let Some((gpu, ext, len, Some(space_pdb), space_id, None, sparse_frozen)) =
+            sparse_cleanup_target
+        {
+            if sparse_frozen || self.engine.has_engine() {
+                let _ = self.classes.dma_maps.reserve_extra(1);
+                let retired = if sparse_frozen {
+                    false
+                } else {
+                    let st =
+                        self.unmap_range_for_space(gpu, space_pdb, space_id, ext.base, len, false);
+                    st == status::OK || !self.engine.space_active(gpu, space_pdb, space_id)
+                };
+                if !retired
+                    && self
+                        .classes
+                        .record_dma_map(DmaMapRecord {
+                            client: 0,
+                            dma: 0,
+                            memory: 0,
+                            resolved_mem: 0,
+                            gpu,
+                            space_pdb,
+                            space_id,
+                            va: ext.base,
+                            size: len,
+                            phys_gpu: gpu,
+                            phys_size: 0,
+                            phys_backing: None,
+                            pending_cleanup: true,
+                            permanently_frozen: sparse_frozen,
+                            hw_mapped: true,
+                            dma_sparse: false,
+                        })
+                        .is_err()
+                {
+                    keep_sparse_orphan = Some((space_pdb, space_id, sparse_frozen));
+                }
+            }
+        }
+        keep_sparse_orphan
     }
 
     /// Retries any `pending_cleanup` DMA records overlapping `[va, va + size)` in the same space
@@ -9127,6 +9710,21 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                     } else {
                         0
                     };
+                    let cached_root_pdb =
+                        match self.classes.resolve_space_page_dir_checked_with_gpu(
+                            object.client,
+                            h_va_space,
+                            device.handle,
+                            0,
+                        ) {
+                            Ok(Some((_, dir))) if dir.sysmem => None,
+                            Ok(Some((_, dir))) => Some(dir.address),
+                            Ok(None) => Some(0),
+                            Err(_) => None,
+                        };
+                    let cached_root_sid =
+                        self.classes
+                            .resolve_space_id(object.client, h_va_space, device.handle, 0);
                     self.memory_entry(
                         object,
                         memory::Object {
@@ -9141,6 +9739,8 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                                 page_size: memory::PAGE_4K,
                                 sparse: false,
                                 permanently_frozen: false,
+                                root_pdb: cached_root_pdb,
+                                root_space_id: cached_root_sid,
                             },
                             p2p: 0,
                             duped: false,
@@ -9523,240 +10123,7 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             .classes
             .channels
             .userd_released(object.client, object.handle);
-        // Check upfront whether `object` is a `FLAG_SPARSE` virtual reservation and whether any
-        // other live memory handle (e.g. from `RM_DUP_OBJECT`) still shares that reservation.
-        let sparse_cleanup_target = self
-            .classes
-            .memory
-            .find(object.client, object.handle)
-            .and_then(|mem| {
-                let Backing::Virtual {
-                    space,
-                    range: Some(ext),
-                    sparse: true,
-                    permanently_frozen,
-                    ..
-                } = mem.backing
-                else {
-                    return None;
-                };
-                let len = ext.last.saturating_sub(ext.base).saturating_add(1);
-                if len == 0 {
-                    return None;
-                }
-                let resolved_dir = self.classes.resolve_space_page_dir_checked_with_gpu(
-                    object.client,
-                    space,
-                    object.parent,
-                    object.handle,
-                );
-                let space_pdb_opt = match resolved_dir {
-                    Ok(Some((_, dir))) if dir.sysmem => None,
-                    Ok(Some((_, dir))) => Some(dir.address),
-                    Ok(None) => Some(0),
-                    Err(_) => None,
-                };
-                let space_id = self.classes.resolve_space_id(
-                    object.client,
-                    space,
-                    object.parent,
-                    object.handle,
-                );
-                let other_ref = self.classes.has_other_sparse_virtual_ref(
-                    object.client,
-                    object.handle,
-                    mem.gpu,
-                    space,
-                    space_pdb_opt.unwrap_or(0),
-                    space_id,
-                    ext,
-                    mem.duped,
-                );
-                Some((
-                    mem.gpu,
-                    ext,
-                    len,
-                    space_pdb_opt,
-                    space_id,
-                    other_ref,
-                    permanently_frozen,
-                ))
-            });
-        let other_sparse_ref = sparse_cleanup_target.and_then(|(_, _, _, _, _, other, _)| other);
-        let sparse_has_other_ref = other_sparse_ref.is_some();
-        // If this object is a sparse virtual DMA allocation being destroyed, retarget any existing
-        // pending_cleanup records to a surviving duplicate handle (preserving sparse restoration)
-        // or detach them before draining so handle recycling cannot falsely match a later
-        // allocation; when this is the LAST live reference, also clear `dma_sparse` on any
-        // overlapping pending_cleanup records in the same space so a deferred sibling unmap can
-        // never reinstall `SPARSE_PTE` after the reservation is freed.
-        for slot in self.classes.dma_maps.iter_mut() {
-            if let Some(rec) = slot.as_mut() {
-                if rec.pending_cleanup && rec.client == object.client && rec.dma == object.handle {
-                    if let Some((surv_client, surv_handle)) = other_sparse_ref {
-                        rec.client = surv_client;
-                        rec.dma = surv_handle;
-                        rec.dma_sparse = true;
-                    } else {
-                        rec.client = 0;
-                        rec.dma = 0;
-                        rec.dma_sparse = false;
-                    }
-                }
-                if let Some((gpu, ext, len, Some(space_pdb), space_id, None, false)) =
-                    sparse_cleanup_target
-                {
-                    let ext_end = ext.base.saturating_add(len);
-                    if rec.pending_cleanup
-                        && !rec.permanently_frozen
-                        && rec.dma_sparse
-                        && rec.size != 0
-                        && dma_record_matches_space(rec, gpu, space_pdb, space_id)
-                        && rec.va < ext_end
-                        && rec.va.saturating_add(rec.size) > ext.base
-                    {
-                        rec.client = 0;
-                        rec.dma = 0;
-                        rec.dma_sparse = false;
-                    }
-                }
-            }
-        }
-        self.drain_pending_unmap_cleanups();
-        if let Some((gpu_id, prev_mask)) =
-            self.remove_user_shared_data_poll(object.client, object.handle)
-        {
-            if (prev_mask != 0 || self.has_rusd_poll_pending(gpu_id))
-                && self
-                    .gpus
-                    .facts_mut(gpu_id)
-                    .is_some_and(|f| f.arch()[0] >= 0x170)
-            {
-                let union_mask = self.user_shared_data_poll_union(gpu_id);
-                let st = self
-                    .engine
-                    .request_user_shared_data_poll(gpu_id, union_mask);
-                if st == status::OK {
-                    self.clear_rusd_poll_pending(gpu_id);
-                } else {
-                    self.set_rusd_poll_pending(gpu_id);
-                }
-            }
-        }
-        // Tear down any RM_MAP_MEMORY_DMA mappings referencing this handle (either as the
-        // virtual DMA object, ContextDma, or backing memory) before releasing the backing.
-        let dtotal = self.classes.dma_maps.len();
-        for idx in 0..dtotal {
-            let Some(rec) = self.classes.dma_maps[idx] else {
-                continue;
-            };
-            if !rec.pending_cleanup
-                && rec.client == object.client
-                && (rec.dma == object.handle
-                    || rec.memory == object.handle
-                    || rec.resolved_mem == object.handle)
-            {
-                let restore_sparse =
-                    rec.dma_sparse && (rec.dma != object.handle || sparse_has_other_ref);
-                let can_release = if rec.permanently_frozen {
-                    // Frozen live mapping from an unconfirmed prior incarnation: never touch a
-                    // replacement GPU's BAR0 or release its backing; demote to frozen pending.
-                    false
-                } else if !self.engine.has_engine() && !rec.hw_mapped {
-                    true
-                } else {
-                    let st = self.unmap_range_for_space(
-                        rec.gpu,
-                        rec.space_pdb,
-                        rec.space_id,
-                        rec.va,
-                        rec.size,
-                        restore_sparse,
-                    );
-                    st == status::OK
-                        || (self.engine.has_engine()
-                            && !self
-                                .engine
-                                .space_active(rec.gpu, rec.space_pdb, rec.space_id))
-                };
-                if can_release {
-                    self.classes.dma_maps[idx] = None;
-                    if let Some(b) = rec.phys_backing {
-                        self.unpin_and_release_backing(rec.phys_gpu, rec.phys_size, b);
-                    }
-                } else {
-                    let (next_client, next_dma) = if restore_sparse {
-                        if rec.dma != object.handle {
-                            (rec.client, rec.dma)
-                        } else if let Some((surv_client, surv_handle)) = other_sparse_ref {
-                            (surv_client, surv_handle)
-                        } else {
-                            (0, 0)
-                        }
-                    } else {
-                        (0, 0)
-                    };
-                    self.classes.dma_maps[idx] = Some(DmaMapRecord {
-                        client: next_client,
-                        dma: next_dma,
-                        memory: 0,
-                        resolved_mem: 0,
-                        pending_cleanup: true,
-                        dma_sparse: restore_sparse && next_client != 0 && next_dma != 0,
-                        ..rec
-                    });
-                }
-            }
-        }
-        // When freeing the LAST live reference to a `FLAG_SPARSE` virtual reservation on a live
-        // engine, clear any restored `SPARSE_PTE` entries back to invalid `0` and confirm
-        // retirement BEFORE releasing the software VA range. Pre-reserve a `dma_maps` slot so an
-        // unconfirmed unmap can record a retryable `pending_cleanup` entry; if recording still
-        // fails, retain a `client: 0, handle: 0` quarantined virtual reservation keyed by
-        // `(gpu, space_pdb, space_id)` so no client sharing that root can reuse the VA range.
-        let mut keep_sparse_orphan: Option<(u64, u64, bool)> = None;
-        if let Some((gpu, ext, len, Some(space_pdb), space_id, None, sparse_frozen)) =
-            sparse_cleanup_target
-        {
-            if sparse_frozen || self.engine.has_engine() {
-                let _ = self.classes.dma_maps.reserve_extra(1);
-                let retired = if sparse_frozen {
-                    // Frozen FLAG_SPARSE reservation belonging to an unconfirmed prior
-                    // incarnation: skip hardware unmap against any replacement engine and
-                    // keep the VA range permanently reserved as a frozen orphan record.
-                    false
-                } else {
-                    let st =
-                        self.unmap_range_for_space(gpu, space_pdb, space_id, ext.base, len, false);
-                    st == status::OK || !self.engine.space_active(gpu, space_pdb, space_id)
-                };
-                if !retired
-                    && self
-                        .classes
-                        .record_dma_map(DmaMapRecord {
-                            client: 0,
-                            dma: 0,
-                            memory: 0,
-                            resolved_mem: 0,
-                            gpu,
-                            space_pdb,
-                            space_id,
-                            va: ext.base,
-                            size: len,
-                            phys_gpu: gpu,
-                            phys_size: 0,
-                            phys_backing: None,
-                            pending_cleanup: true,
-                            permanently_frozen: sparse_frozen,
-                            hw_mapped: true,
-                            dma_sparse: false,
-                        })
-                        .is_err()
-                {
-                    keep_sparse_orphan = Some((space_pdb, space_id, sparse_frozen));
-                }
-            }
-        }
+        let keep_sparse_orphan = self.teardown_dma_and_sparse(object);
         if let Some(memory) = self.classes.memory.remove(object.client, object.handle) {
             if let Some((orphan_pdb, orphan_sid, orphan_frozen)) = keep_sparse_orphan {
                 if let Backing::Virtual {

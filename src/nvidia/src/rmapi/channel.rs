@@ -37,6 +37,9 @@ use crate::rmapi::vaspace::VaSpace;
 use core::sync::atomic::{AtomicU32, Ordering};
 use nv_rs_abi::NvStatus;
 
+/// `NV_ERR_BUSY_RETRY` (`nvstatuscodes.h`, matching `uvm::status::BUSY_RETRY`).
+pub const NV_ERR_BUSY_RETRY: NvStatus = status::BUSY_RETRY;
+
 pub const CLASS_GROUP: u32 = 0xa06c;
 pub const CLASS_SHARE: u32 = 0x9067;
 pub const CLASS_CHANNEL: u32 = 0xc36f;
@@ -1087,6 +1090,8 @@ pub struct Group {
     pub engine_param: u32,
     /// grpID: `kfifoChidMgrAllocChannelGroupHwID`.
     pub id: u32,
+    /// Monotonic generation uniquely identifying this TSG lifetime across hardware TSG ID reuse.
+    pub generation: u64,
     /// `tsgUniqueId`, from the counter the channels' `cid` comes from.
     pub unique_id: u32,
     pub runlist: u32,
@@ -1152,6 +1157,9 @@ pub struct Channel {
     pub group: u32,
     /// Hardware TSG ID of the owning group, preserved across `retire_pending` after `group` is cleared.
     pub group_id: u32,
+    /// Generation of the owning group, preserved across `retire_pending` so deferred-preempt
+    /// fallbacks never match a newer group that reused `group_id`.
+    pub group_generation: u64,
     pub gpu: u32,
     /// ChID, which on a GV100 is also the work-submit token.
     pub id: u32,
@@ -1345,6 +1353,7 @@ pub struct Table<A: RmAlloc = DefaultAlloc> {
     /// OBJSYS+0x180 `currentChannelUniqueId`: pre-incremented for every channel (`cid`)
     /// and every group (`tsgUniqueId`).
     pub unique: u32,
+    next_group_generation: u64,
     runlist_fallbacks: [RunlistFallbackSlot; FALLBACK_GPU_SLOTS],
     retired_userds: DynVec<RetiredUserd, A>,
 }
@@ -1447,6 +1456,7 @@ impl<A: RmAlloc> Table<A> {
             channels: Slab::new(),
             objects: Slab::new(),
             unique: 0,
+            next_group_generation: 0,
             runlist_fallbacks: [const { RunlistFallbackSlot::empty() }; FALLBACK_GPU_SLOTS],
             retired_userds: DynVec::new(),
         }
@@ -1519,34 +1529,65 @@ impl<A: RmAlloc> Table<A> {
         self.unique
     }
 
-    /// Returns `true` if a freed group on `gpu` is still held in `retire_pending` awaiting a
-    /// confirmed `preempt_group` retry for hardware TSG `group_id`.
-    fn has_retired_pending_preempt_group(&self, gpu: u32, group_id: u32) -> bool {
+    fn alloc_group_generation(&mut self) -> u64 {
+        self.next_group_generation = self.next_group_generation.wrapping_add(1);
+        if self.next_group_generation == 0 {
+            self.next_group_generation = 1;
+        }
+        self.next_group_generation
+    }
+
+    /// Returns `true` if a freed group on `gpu` with `(group_id, group_gen)` is still held in
+    /// `retire_pending` awaiting a confirmed `preempt_group` retry.
+    fn has_retired_pending_preempt_group(&self, gpu: u32, group_id: u32, group_gen: u64) -> bool {
+        self.groups.iter().flatten().any(|g| {
+            g.retire_pending && g.gpu == gpu && g.id == group_id && g.generation == group_gen
+        })
+    }
+
+    /// Returns `true` if either a live group (`pending_preempt`) or a retired group
+    /// (`retire_pending`) on `gpu` matching `(group_id, group_gen)` awaits a confirmed
+    /// `preempt_group`.
+    fn has_pending_preempt_group_for(&self, gpu: u32, group_id: u32, group_gen: u64) -> bool {
+        self.groups.iter().flatten().any(|g| {
+            g.gpu == gpu
+                && g.id == group_id
+                && g.generation == group_gen
+                && (g.retire_pending || g.pending_preempt)
+        })
+    }
+
+    /// Returns `true` if any deferred-retirement channel or retired pending-preempt group on
+    /// `gpu` for `(group_id, group_gen)` still holds a pending `preempt_group` retry.
+    fn has_deferred_preempt_for_group(&self, gpu: u32, group_id: u32, group_gen: u64) -> bool {
+        self.has_retired_pending_preempt_group(gpu, group_id, group_gen)
+            || self.channels.iter().flatten().any(|ch| {
+                ch.retire_pending
+                    && ch.gpu == gpu
+                    && ch.group_generation == group_gen
+                    && (ch.pending_preempt_group == Some(group_id)
+                        || (ch.group_id == group_id
+                            && self.has_pending_preempt_group_for(gpu, group_id, group_gen)))
+            })
+    }
+
+    /// Returns `true` if any retired group or retired channel (of any generation) on `gpu`
+    /// still reserves hardware TSG `group_id` for a deferred preemption retry.
+    fn has_any_deferred_preempt_hw_id(&self, gpu: u32, group_id: u32) -> bool {
         self.groups
             .iter()
             .flatten()
             .any(|g| g.retire_pending && g.gpu == gpu && g.id == group_id)
-    }
-
-    /// Returns `true` if either a live group (`pending_preempt`) or a retired group
-    /// (`retire_pending`) on `gpu` with hardware TSG `group_id` awaits a confirmed `preempt_group`.
-    fn has_pending_preempt_group(&self, gpu: u32, group_id: u32) -> bool {
-        self.groups
-            .iter()
-            .flatten()
-            .any(|g| g.gpu == gpu && g.id == group_id && (g.retire_pending || g.pending_preempt))
-    }
-
-    /// Returns `true` if any deferred-retirement channel or retired pending-preempt group on
-    /// `gpu` still holds a pending `preempt_group` retry for hardware TSG `group_id`.
-    fn has_deferred_preempt_group(&self, gpu: u32, group_id: u32) -> bool {
-        self.has_retired_pending_preempt_group(gpu, group_id)
             || self.channels.iter().flatten().any(|ch| {
                 ch.retire_pending
                     && ch.gpu == gpu
                     && (ch.pending_preempt_group == Some(group_id)
                         || (ch.group_id == group_id
-                            && self.has_pending_preempt_group(gpu, group_id)))
+                            && self.has_pending_preempt_group_for(
+                                gpu,
+                                group_id,
+                                ch.group_generation,
+                            )))
             })
     }
 
@@ -1564,6 +1605,7 @@ impl<A: RmAlloc> Table<A> {
             let has_retired_member = self.channels.iter().flatten().any(|ch| {
                 ch.retire_pending
                     && ch.gpu == gpu
+                    && ch.group_generation == g.generation
                     && (ch.group_id == g.id || ch.pending_preempt_group == Some(g.id))
             });
             if has_retired_member {
@@ -1588,7 +1630,7 @@ impl<A: RmAlloc> Table<A> {
                     .iter()
                     .flatten()
                     .any(|group| group.gpu == gpu && group.id == *id)
-                && !self.has_deferred_preempt_group(gpu, *id)
+                && !self.has_any_deferred_preempt_hw_id(gpu, *id)
         })
     }
 
@@ -1692,6 +1734,7 @@ impl<A: RmAlloc> Table<A> {
             return status::INSUFFICIENT_RESOURCES;
         };
         let unique_id = self.next_unique();
+        let generation = self.alloc_group_generation();
         self.groups[slot_idx] = Some(Group {
             client: request.client,
             handle: request.handle,
@@ -1700,6 +1743,7 @@ impl<A: RmAlloc> Table<A> {
             error_notifier: word(params, 0),
             engine_param: engine_type,
             id,
+            generation,
             unique_id,
             runlist,
             runlist_assigned: false,
@@ -1735,7 +1779,10 @@ impl<A: RmAlloc> Table<A> {
         };
         let group = self.groups[slot_idx].expect("slot is live");
         let has_channel_preempt = self.channels.iter().flatten().any(|ch| {
-            ch.retire_pending && ch.gpu == group.gpu && ch.pending_preempt_group == Some(group.id)
+            ch.retire_pending
+                && ch.gpu == group.gpu
+                && ch.group_generation == group.generation
+                && ch.pending_preempt_group == Some(group.id)
         });
         if has_channel_preempt {
             self.groups[slot_idx] = None;
@@ -2060,23 +2107,26 @@ impl<A: RmAlloc> Table<A> {
         // Check deferred-preemption reservation BEFORE allocating any legacy shares,
         // CHID, USERD, or channel instance so an ordinary join attempts recovery first and
         // returns `NV_ERR_BUSY_RETRY` cleanly without allocating or writing an instance if
-        // preemption is still unconfirmed. `flag_3b0` channels bypass immediate join
-        // scheduling and are allowed to allocate without inheriting the retiring runlist.
-        if group.in_use && !flag_3b0 && !group.runlist_assigned {
-            if let Some(retiring_rl) = group.retiring_runlist {
-                if self.has_deferred_preempt_group(group.gpu, group.id) {
+        // preemption is still unconfirmed. Gate on the pending reservation / deferred preempt
+        // state rather than `!group.runlist_assigned`, so a `flag_3b0` replacement binding the
+        // retiring runlist cannot let a subsequent ordinary join bypass recovery. `flag_3b0`
+        // channels bypass immediate join scheduling and are allowed to allocate.
+        if group.in_use && !flag_3b0 {
+            let retry_rl = group.retiring_runlist.or_else(|| {
+                self.has_deferred_preempt_for_group(group.gpu, group.id, group.generation)
+                    .then_some(group.runlist)
+            });
+            if let Some(retiring_rl) = retry_rl {
+                if self.has_deferred_preempt_for_group(group.gpu, group.id, group.generation) {
                     self.reap_retired_channels(engine, group.gpu, retiring_rl);
                 }
-                if !self.has_deferred_preempt_group(group.gpu, group.id) {
+                if !self.has_deferred_preempt_for_group(group.gpu, group.id, group.generation) {
                     if let Some(g) = self.group_mut(request.client, group_handle) {
                         g.retiring_runlist = None;
                     }
-                } else if self
-                    .group(request.client, group_handle)
-                    .is_some_and(|g| !g.runlist_assigned && g.retiring_runlist.is_some())
-                {
+                } else {
                     cleanup_rm_group(self, engine);
-                    return NvStatus(0x0c); // NV_ERR_BUSY_RETRY
+                    return NV_ERR_BUSY_RETRY;
                 }
             }
         }
@@ -2376,6 +2426,7 @@ impl<A: RmAlloc> Table<A> {
             handle: request.handle,
             group: group_handle,
             group_id: group.id,
+            group_generation: group.generation,
             gpu: request.gpu,
             id,
             cid,
@@ -2441,24 +2492,24 @@ impl<A: RmAlloc> Table<A> {
         let Some(channel) = self.channel(client, handle) else {
             return status::INVALID_STATE;
         };
-        if !channel.runlist_set {
-            if let Some((gpu, group_id, retiring_rl)) = self
-                .group(client, channel.group)
-                .and_then(|g| g.retiring_runlist.map(|rl| (g.gpu, g.id, rl)))
-            {
-                if self.has_deferred_preempt_group(gpu, group_id) {
-                    self.reap_retired_channels(engine, gpu, retiring_rl);
+        if let Some((gpu, group_id, group_gen, retiring_rl)) =
+            self.group(client, channel.group).and_then(|g| {
+                let rl = g.retiring_runlist.or_else(|| {
+                    self.has_deferred_preempt_for_group(g.gpu, g.id, g.generation)
+                        .then_some(g.runlist)
+                })?;
+                Some((g.gpu, g.id, g.generation, rl))
+            })
+        {
+            if self.has_deferred_preempt_for_group(gpu, group_id, group_gen) {
+                self.reap_retired_channels(engine, gpu, retiring_rl);
+            }
+            if !self.has_deferred_preempt_for_group(gpu, group_id, group_gen) {
+                if let Some(g) = self.group_mut(client, channel.group) {
+                    g.retiring_runlist = None;
                 }
-                if !self.has_deferred_preempt_group(gpu, group_id) {
-                    if let Some(g) = self.group_mut(client, channel.group) {
-                        g.retiring_runlist = None;
-                    }
-                } else if self
-                    .group(client, channel.group)
-                    .is_some_and(|g| g.retiring_runlist.is_some())
-                {
-                    return NvStatus(0x0c); // NV_ERR_BUSY_RETRY
-                }
+            } else {
+                return NV_ERR_BUSY_RETRY;
             }
         }
         if Self::is_graphics(engine, &channel) != Some(false) {
@@ -2648,7 +2699,7 @@ impl<A: RmAlloc> Table<A> {
         let members = self.member_count(client, current.group);
         let has_deferred = self
             .group(client, current.group)
-            .is_some_and(|g| self.has_deferred_preempt_group(g.gpu, g.id));
+            .is_some_and(|g| self.has_deferred_preempt_for_group(g.gpu, g.id, g.generation));
         if let Some(group) = self.group_mut(client, current.group) {
             if !has_deferred {
                 group.retiring_runlist = None;
@@ -2758,9 +2809,9 @@ impl<A: RmAlloc> Table<A> {
             return status::INVALID_ARGUMENT;
         }
         if (request.class == CLASS_NVDEC || request.class == CLASS_NVENC)
-            && self
-                .group(request.client, ch_group)
-                .is_some_and(|group| self.has_deferred_preempt_group(ch_gpu, group.id))
+            && self.group(request.client, ch_group).is_some_and(|group| {
+                self.has_deferred_preempt_for_group(ch_gpu, group.id, group.generation)
+            })
         {
             // Refuse video reclassification BEFORE assigning a runlist while a retired channel
             // on this hardware TSG ID still awaits confirmed hardware preemption, so a pending
@@ -2814,7 +2865,7 @@ impl<A: RmAlloc> Table<A> {
             // Refuse video reclassification while a retired channel on this hardware TSG ID
             // still awaits confirmed hardware preemption, so a pending CE preemption cannot
             // be bypassed via video-only scheduling toggles.
-            if self.has_deferred_preempt_group(ch_gpu, group.id) {
+            if self.has_deferred_preempt_for_group(ch_gpu, group.id, group.generation) {
                 return status::IN_USE;
             }
             let result = engine.video_object_alloc(
@@ -3439,13 +3490,37 @@ impl<A: RmAlloc> Table<A> {
                 None => return status::INVALID_STATE,
             },
         };
+        // Retry deferred TSG retirement on `retiring_runlist` BEFORE rejecting a runlist mismatch
+        // or staging/enabling any replacement members:
+        // - If the retry confirms retirement, clear `retiring_runlist` and let the replacement
+        //   proceed with its normal runlist selection.
+        // - If retirement remains pending and the requested runlist differs from the reserved
+        //   runlist, refuse with `INVALID_STATE`.
+        // - If retirement remains pending even on a matching runlist, refuse with
+        //   `NV_ERR_BUSY_RETRY` so members of this TSG are never staged, bound, enabled, or
+        //   submitted while the retiring TSG's hardware preemption is still unconfirmed.
         if let Some(retiring_rl) = group.retiring_runlist {
-            if self.has_deferred_preempt_group(group.gpu, group.id) {
-                if retiring_rl != runlist {
+            if self.has_deferred_preempt_for_group(group.gpu, group.id, group.generation) {
+                self.reap_retired_channels(engine, group.gpu, retiring_rl);
+            }
+            if !self.has_deferred_preempt_for_group(group.gpu, group.id, group.generation) {
+                if let Some(g) = self.group_mut(client, handle) {
+                    g.retiring_runlist = None;
+                }
+            } else {
+                let still_retiring_rl = self
+                    .group(client, handle)
+                    .and_then(|g| g.retiring_runlist)
+                    .unwrap_or(retiring_rl);
+                if still_retiring_rl != runlist {
                     return status::INVALID_STATE;
                 }
-            } else if let Some(g) = self.group_mut(client, handle) {
-                g.retiring_runlist = None;
+                return NV_ERR_BUSY_RETRY;
+            }
+        } else if self.has_deferred_preempt_for_group(group.gpu, group.id, group.generation) {
+            self.reap_retired_channels(engine, group.gpu, runlist);
+            if self.has_deferred_preempt_for_group(group.gpu, group.id, group.generation) {
+                return NV_ERR_BUSY_RETRY;
             }
         }
         if let Some(group) = self.group_mut(client, handle) {
@@ -4438,7 +4513,7 @@ impl<A: RmAlloc> Table<A> {
             };
             if ch.retire_pending && ch.gpu == gpu && ch.runlist == runlist {
                 let pending_gid = ch.pending_preempt_group.or_else(|| {
-                    self.has_pending_preempt_group(ch.gpu, ch.group_id)
+                    self.has_pending_preempt_group_for(ch.gpu, ch.group_id, ch.group_generation)
                         .then_some(ch.group_id)
                 });
                 if let Some(group_id) = pending_gid {
@@ -4452,12 +4527,14 @@ impl<A: RmAlloc> Table<A> {
                     }
                     // If the owning group was already freed (or kept `retire_pending`) while
                     // preemption was pending and no remaining deferred channel references
-                    // `group_id`, release engine TSG tracking and the reserved TSG ID now that
-                    // hardware preemption is confirmed. If the live group still exists, clear
-                    // its `pending_preempt` and temporary `retiring_runlist` reservation.
+                    // `(group_id, ch.group_generation)`, release engine TSG tracking and the
+                    // reserved TSG ID now that hardware preemption is confirmed. If the original
+                    // live group still exists, clear its `pending_preempt` and temporary
+                    // `retiring_runlist` reservation.
                     let other_ch_pending = self.channels.iter().flatten().any(|other| {
                         other.retire_pending
                             && other.gpu == ch.gpu
+                            && other.group_generation == ch.group_generation
                             && other.pending_preempt_group == Some(group_id)
                     });
                     if !other_ch_pending {
@@ -4465,7 +4542,12 @@ impl<A: RmAlloc> Table<A> {
                             .groups
                             .iter()
                             .flatten()
-                            .find(|g| !g.retire_pending && g.gpu == ch.gpu && g.id == group_id)
+                            .find(|g| {
+                                !g.retire_pending
+                                    && g.gpu == ch.gpu
+                                    && g.id == group_id
+                                    && g.generation == ch.group_generation
+                            })
                             .map(|g| (g.client, g.handle));
                         if let Some((g_client, g_handle)) = live_group {
                             if let Some(g) = self.group_mut(g_client, g_handle) {
@@ -4475,7 +4557,10 @@ impl<A: RmAlloc> Table<A> {
                         } else {
                             for g_slot in self.groups.iter_mut() {
                                 if g_slot.is_some_and(|g| {
-                                    g.retire_pending && g.gpu == ch.gpu && g.id == group_id
+                                    g.retire_pending
+                                        && g.gpu == ch.gpu
+                                        && g.id == group_id
+                                        && g.generation == ch.group_generation
                                 }) {
                                     *g_slot = None;
                                 }
@@ -4893,11 +4978,16 @@ impl<A: RmAlloc> Table<A> {
         // awaits deferred hardware preemption on this hardware TSG ID, keep its runlist reserved
         // separately in `retiring_runlist` until preemption completes.
         if self.member_count(client, group_handle) == 0 {
-            let group_meta = self
-                .group(client, group_handle)
-                .map(|g| (g.gpu, g.id, g.retiring_runlist.unwrap_or(g.runlist)));
-            if let Some((gpu, group_id, old_runlist)) = group_meta {
-                let has_deferred = self.has_deferred_preempt_group(gpu, group_id);
+            let group_meta = self.group(client, group_handle).map(|g| {
+                (
+                    g.gpu,
+                    g.id,
+                    g.generation,
+                    g.retiring_runlist.unwrap_or(g.runlist),
+                )
+            });
+            if let Some((gpu, group_id, group_gen, old_runlist)) = group_meta {
+                let has_deferred = self.has_deferred_preempt_for_group(gpu, group_id, group_gen);
                 if let Some(group) = self.group_mut(client, group_handle) {
                     group.runlist_assigned = false;
                     group.retiring_runlist = has_deferred.then_some(old_runlist);
@@ -5384,6 +5474,7 @@ mod unit_tests {
                 error_notifier: 0,
                 engine_param: 0,
                 id: idx as u32,
+                generation: (idx + 1) as u64,
                 unique_id: (idx + 1) as u32,
                 runlist: 0,
                 runlist_assigned: true,
@@ -5409,6 +5500,7 @@ mod unit_tests {
                 gpu: 0,
                 group: shared_group_handle,
                 group_id: idx as u32,
+                group_generation: (idx + 1) as u64,
                 share: 0,
                 space: 0,
                 veid: 0,
@@ -5664,6 +5756,7 @@ mod unit_tests {
             error_notifier: 0,
             engine_param: 0,
             id: 1,
+            generation: 1,
             unique_id: 1,
             runlist: 0,
             runlist_assigned: true,
@@ -5689,6 +5782,7 @@ mod unit_tests {
             gpu: 0,
             group,
             group_id: 1,
+            group_generation: 1,
             share: 0,
             space: 0,
             veid: 0,
@@ -5878,6 +5972,7 @@ mod unit_tests {
             gpu: 0,
             group,
             group_id: 1,
+            group_generation: 1,
             share: 0,
             space: 0,
             veid: 0,
@@ -6089,6 +6184,7 @@ mod unit_tests {
                 error_notifier: 0,
                 engine_param: 0,
                 id: idx + 1,
+                generation: u64::from(idx + 1),
                 unique_id: idx + 1,
                 runlist: 0,
                 runlist_assigned: true,
@@ -6114,6 +6210,7 @@ mod unit_tests {
                 gpu: 0,
                 group,
                 group_id: idx + 1,
+                group_generation: u64::from(idx + 1),
                 share: 0,
                 space: 0,
                 veid: 0,
@@ -6340,6 +6437,7 @@ mod unit_tests {
             error_notifier: 0,
             engine_param: 0,
             id: 1,
+            generation: 1,
             unique_id: 1,
             runlist: 0,
             runlist_assigned: true,
@@ -6365,6 +6463,7 @@ mod unit_tests {
             gpu: 0,
             group,
             group_id: 1,
+            group_generation: 1,
             share: 0,
             space: 0,
             veid: 0,
@@ -6446,6 +6545,7 @@ mod unit_tests {
             gpu: 0,
             group,
             group_id: 1,
+            group_generation: 1,
             share: 0,
             space: 0,
             veid: 0,
@@ -6720,6 +6820,7 @@ mod unit_tests {
             error_notifier: 0,
             engine_param: 0,
             id: 1,
+            generation: 1,
             unique_id: 1,
             runlist: 0,
             runlist_assigned: true,
@@ -6785,6 +6886,7 @@ mod unit_tests {
             gpu: 0,
             group,
             group_id: 1,
+            group_generation: 1,
             share: 0,
             space: 0,
             veid: 0,
@@ -6831,6 +6933,7 @@ mod unit_tests {
             gpu: 0,
             group,
             group_id: 1,
+            group_generation: 1,
             share: 0,
             space: 0,
             veid: 0,
@@ -7224,6 +7327,7 @@ mod unit_tests {
                     error_notifier: 0,
                     engine_param: 0,
                     id: gid,
+                    generation: u64::from(gid),
                     unique_id: gid,
                     runlist: 0,
                     runlist_assigned: true,
@@ -7254,6 +7358,7 @@ mod unit_tests {
                     veid: 0,
                     group: group_h,
                     group_id: gid,
+                    group_generation: u64::from(gid),
                     share: 0,
                     space: 0,
                     notifier: None,
@@ -7377,6 +7482,7 @@ mod unit_tests {
             error_notifier: 0,
             engine_param: 0,
             id: 0,
+            generation: 1,
             unique_id: 1,
             runlist: 0,
             runlist_assigned: false,
@@ -7488,6 +7594,7 @@ mod unit_tests {
             error_notifier: 0,
             engine_param: 0,
             id: 10,
+            generation: 10,
             unique_id: 10,
             runlist: 2,
             runlist_assigned: true,
@@ -7518,6 +7625,7 @@ mod unit_tests {
             veid: 0,
             group: group_h,
             group_id: 10,
+            group_generation: 10,
             share: 0,
             space: 0,
             notifier: None,
@@ -7584,6 +7692,7 @@ mod unit_tests {
             veid: 0,
             group: group_h,
             group_id: 10,
+            group_generation: 10,
             share: 0,
             space: 0,
             notifier: None,

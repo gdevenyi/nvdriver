@@ -1731,158 +1731,20 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             return status::INVALID_ARGUMENT;
         }
         let map_len_for_va = map_len_aligned.max(0x1000);
-        let hw_root = self.dma_root(gpu, client, h_device, va_space_handle);
-        let (va_aligned, dma_va_index, dma_va_prev) = if let Some(va_raw) = fixed_va {
-            let aligned = va_raw & !0xfff;
-            let Some((slot, prev)) = self.classes.memory.record_dma_va_transactional_for_root(
-                client,
-                h_device,
-                va_space_handle,
-                gpu,
-                hw_root,
-                dma,
-                handle,
-                aligned,
-                map_len_for_va,
-                map_len_aligned,
-                virt_range.is_none(),
-            ) else {
-                return status::NO_MEMORY;
-            };
-            (aligned, Some(slot), prev)
-        } else {
-            // Dynamic `0x70` (`NV01_MEMORY_VIRTUAL`) or un-ranged DMA handle without
-            // `NVOS46_FLAGS_DMA_OFFSET_FIXED`: `dmaOffset` is output-only (may contain
-            // uninitialized stack bytes), so always allocate a fresh non-overlapping VA.
-            if let Some((alloc_va, slot)) = self.classes.alloc_dma_va_for_root(
-                client,
-                h_device,
-                va_space_handle,
-                hw_root,
-                dma,
-                handle,
-                gpu,
-                space_pdb,
-                space_id,
-                map_len_for_va,
-                map_len_aligned,
-            ) {
-                (alloc_va, Some(slot), None)
-            } else {
-                let dma_align = if map_len_for_va >= memory::PAGE_2M
-                    && matches!(backing, Backing::Video { .. } | Backing::System { .. })
-                {
-                    memory::PAGE_2M
-                } else {
-                    0x1_0000
-                };
-                (
-                    self.classes.alloc_space_dma_va(
-                        gpu,
-                        space_pdb,
-                        space_id,
-                        map_len_for_va,
-                        dma_align,
-                    ),
-                    None,
-                    None,
-                )
-            }
-        };
-        let rollback_va_table = |this: &mut Self| {
-            if let Some(slot) = dma_va_index {
-                this.classes.memory.rollback_dma_va(slot, dma_va_prev);
-            }
-        };
-        if let Some(range) = virt_range {
-            if map_len_aligned != 0 {
-                let Some(va_end) = va_aligned.checked_add(map_len_aligned - 1) else {
-                    rollback_va_table(self);
-                    return status::INVALID_ARGUMENT;
-                };
-                if va_aligned < range.base || va_end > range.last {
-                    rollback_va_table(self);
-                    return status::INVALID_ARGUMENT;
-                }
-            }
-        }
-        if map_len_aligned != 0 {
-            let Some(va_end) = va_aligned.checked_add(map_len_aligned) else {
-                rollback_va_table(self);
-                return status::INVALID_ARGUMENT;
-            };
-            if va_end > crate::mmu::v2_map::VA_LIMIT {
-                rollback_va_table(self);
-                return status::INVALID_ARGUMENT;
-            }
-        } else if va_aligned >= crate::mmu::v2_map::VA_LIMIT {
-            rollback_va_table(self);
-            return status::INVALID_ARGUMENT;
-        }
-        let Some(out_va) = va_aligned.checked_add(pte_adjust) else {
-            rollback_va_table(self);
-            return status::INVALID_ARGUMENT;
-        };
-        if map_len_aligned != 0
-            && self
-                .gpus
-                .facts_mut(gpu)
-                .is_some_and(|f| f.is_gsp_rm() || f.uses_gsp_rm())
-        {
-            let va_end_incl = va_aligned.saturating_add(map_len_aligned - 1);
-            if virt_range.is_none() && va_aligned <= 0x1_1fff_ffff && va_end_incl >= 0x1_0000_0000 {
-                rollback_va_table(self);
-                return status::INVALID_ARGUMENT;
-            }
-            let externally_owned = va_space_handle != 0
-                && self
-                    .classes
-                    .space(client, va_space_handle)
-                    .is_some_and(|s| s.externally_owned);
-            if !externally_owned
-                && va_aligned <= 0x0000_00ff_ffff_ffff
-                && va_end_incl >= 0x0000_00f0_0000_0000
-            {
-                rollback_va_table(self);
-                return status::INVALID_ARGUMENT;
-            }
-        }
-        if map_len_aligned != 0 {
-            self.retry_overlapping_pending_dma_cleanups(
-                os,
-                engine,
-                client,
-                dma,
-                gpu,
-                space_pdb,
-                space_id,
-                va_aligned,
-                map_len_aligned,
-            );
-            if let Err(st) = self.classes.reserve_dma_map(
-                client,
-                dma,
-                handle,
-                gpu,
-                space_pdb,
-                space_id,
-                va_aligned,
-                map_len_aligned,
-            ) {
-                rollback_va_table(self);
-                return st;
-            }
-            if !self.classes.memory.pin_export(phys_gpu, backing) {
-                self.classes.cancel_dma_map(client, dma, va_aligned);
-                rollback_va_table(self);
-                return status::INSUFFICIENT_RESOURCES;
-            }
-        }
+        let allow_2m_align = matches!(backing, Backing::Video { .. } | Backing::System { .. });
+        let hw_root = self.resolve_dma_map_hw_root(
+            gpu,
+            client,
+            h_device,
+            va_space_handle,
+            space_pdb,
+            space_id,
+        );
         let turing_plus = self
             .gpus
             .facts_mut(gpu)
             .is_some_and(|f| !f.is_gv100() && f.arch()[0] >= 0x160);
-        let plan = DmaMapExecPlan {
+        let mut plan = DmaMapExecPlan {
             client,
             dma,
             handle,
@@ -1891,8 +1753,8 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             phys_gpu,
             space_pdb,
             space_id,
-            va_aligned,
-            out_va,
+            va_aligned: 0,
+            out_va: 0,
             mem_off_aligned,
             map_len,
             map_len_aligned,
@@ -1903,10 +1765,224 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             turing_plus,
             dma_sparse,
             mem,
-            dma_va_index,
-            dma_va_prev,
+            dma_va_index: None,
+            dma_va_prev: None,
         };
+        let va_st = self.acquire_dma_map_va(
+            h_device,
+            va_space_handle,
+            hw_root,
+            fixed_va,
+            virt_range.is_none(),
+            map_len_for_va,
+            allow_2m_align,
+            &mut plan,
+        );
+        if va_st != status::OK {
+            return va_st;
+        }
+        let rollback_va_table = |this: &mut Self, plan: &DmaMapExecPlan| {
+            if let Some(slot) = plan.dma_va_index {
+                this.classes.memory.rollback_dma_va(slot, plan.dma_va_prev);
+            }
+        };
+        if let Some(range) = virt_range {
+            if plan.map_len_aligned != 0 {
+                let Some(va_end) = plan.va_aligned.checked_add(plan.map_len_aligned - 1) else {
+                    rollback_va_table(self, &plan);
+                    return status::INVALID_ARGUMENT;
+                };
+                if plan.va_aligned < range.base || va_end > range.last {
+                    rollback_va_table(self, &plan);
+                    return status::INVALID_ARGUMENT;
+                }
+            }
+        }
+        if plan.map_len_aligned != 0 {
+            let Some(va_end) = plan.va_aligned.checked_add(plan.map_len_aligned) else {
+                rollback_va_table(self, &plan);
+                return status::INVALID_ARGUMENT;
+            };
+            if va_end > crate::mmu::v2_map::VA_LIMIT {
+                rollback_va_table(self, &plan);
+                return status::INVALID_ARGUMENT;
+            }
+        } else if plan.va_aligned >= crate::mmu::v2_map::VA_LIMIT {
+            rollback_va_table(self, &plan);
+            return status::INVALID_ARGUMENT;
+        }
+        let Some(out_va) = plan.va_aligned.checked_add(pte_adjust) else {
+            rollback_va_table(self, &plan);
+            return status::INVALID_ARGUMENT;
+        };
+        plan.out_va = out_va;
+        if plan.map_len_aligned != 0
+            && self
+                .gpus
+                .facts_mut(plan.gpu)
+                .is_some_and(|f| f.is_gsp_rm() || f.uses_gsp_rm())
+        {
+            let va_end_incl = plan.va_aligned.saturating_add(plan.map_len_aligned - 1);
+            if virt_range.is_none()
+                && plan.va_aligned <= 0x1_1fff_ffff
+                && va_end_incl >= 0x1_0000_0000
+            {
+                rollback_va_table(self, &plan);
+                return status::INVALID_ARGUMENT;
+            }
+            let externally_owned = va_space_handle != 0
+                && self
+                    .classes
+                    .space(plan.client, va_space_handle)
+                    .is_some_and(|s| s.externally_owned);
+            if !externally_owned
+                && plan.va_aligned <= 0x0000_00ff_ffff_ffff
+                && va_end_incl >= 0x0000_00f0_0000_0000
+            {
+                rollback_va_table(self, &plan);
+                return status::INVALID_ARGUMENT;
+            }
+        }
+        if plan.map_len_aligned != 0 {
+            self.retry_overlapping_pending_dma_cleanups(
+                os,
+                engine,
+                plan.client,
+                plan.dma,
+                plan.gpu,
+                plan.space_pdb,
+                plan.space_id,
+                plan.va_aligned,
+                plan.map_len_aligned,
+            );
+            if let Err(st) = self.classes.reserve_dma_map(
+                plan.client,
+                plan.dma,
+                plan.handle,
+                plan.gpu,
+                plan.space_pdb,
+                plan.space_id,
+                plan.va_aligned,
+                plan.map_len_aligned,
+            ) {
+                rollback_va_table(self, &plan);
+                return st;
+            }
+            if !self
+                .classes
+                .memory
+                .pin_export(plan.phys_gpu, plan.mem.backing)
+            {
+                self.classes
+                    .cancel_dma_map(plan.client, plan.dma, plan.va_aligned);
+                rollback_va_table(self, &plan);
+                return status::INSUFFICIENT_RESOURCES;
+            }
+        }
         self.finish_map_memory_dma(os, engine, top, &plan)
+    }
+
+    #[inline(never)]
+    fn resolve_dma_map_hw_root(
+        &self,
+        gpu: u32,
+        client: u32,
+        h_device: u32,
+        va_space_handle: u32,
+        space_pdb: u64,
+        space_id: u64,
+    ) -> memory::DmaRoot {
+        // Derive `hw_root` from the exact resolved `(space_pdb, space_id)` so any selector pair
+        // resolving to the same page directory and VA space (e.g. a Subdevice of Device B mapping
+        // a DMA object under Device A, then a fixed remap through Device A) produces one ledger
+        // root and never duplicates records in `dma_mappings`.
+        let uses_gsp_rm = self.gpus.facts(gpu).is_some_and(|f| f.uses_gsp_rm());
+        if !uses_gsp_rm {
+            memory::DmaRoot::SharedPdb(space_pdb)
+        } else if let Some(explicit_sid) = self
+            .classes
+            .explicit_kernel_space_id(client, va_space_handle)
+        {
+            memory::DmaRoot::ExplicitSpace(explicit_sid)
+        } else if space_id != 0 {
+            memory::DmaRoot::DeviceDefaultSpace(space_id)
+        } else {
+            self.dma_root(gpu, client, h_device, va_space_handle)
+        }
+    }
+
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn acquire_dma_map_va(
+        &mut self,
+        h_device: u32,
+        va_space_handle: u32,
+        hw_root: memory::DmaRoot,
+        fixed_va: Option<u64>,
+        reserves_va: bool,
+        map_len_for_va: u64,
+        allow_2m_align: bool,
+        plan: &mut DmaMapExecPlan,
+    ) -> NvStatus {
+        if let Some(va_raw) = fixed_va {
+            let aligned = va_raw & !0xfff;
+            let Some((slot, prev)) = self.classes.memory.record_dma_va_transactional_for_root(
+                plan.client,
+                h_device,
+                va_space_handle,
+                plan.gpu,
+                hw_root,
+                plan.dma,
+                plan.handle,
+                aligned,
+                map_len_for_va,
+                plan.map_len_aligned,
+                reserves_va,
+            ) else {
+                return status::NO_MEMORY;
+            };
+            if prev.is_some_and(|p| p.permanently_frozen) {
+                self.classes.memory.rollback_dma_va(slot, prev);
+                return status::IN_USE;
+            }
+            plan.va_aligned = aligned;
+            plan.dma_va_index = Some(slot);
+            plan.dma_va_prev = prev;
+            status::OK
+        } else if let Some((alloc_va, slot)) = self.classes.alloc_dma_va_for_root(
+            plan.client,
+            h_device,
+            va_space_handle,
+            hw_root,
+            plan.dma,
+            plan.handle,
+            plan.gpu,
+            plan.space_pdb,
+            plan.space_id,
+            map_len_for_va,
+            plan.map_len_aligned,
+        ) {
+            plan.va_aligned = alloc_va;
+            plan.dma_va_index = Some(slot);
+            plan.dma_va_prev = None;
+            status::OK
+        } else {
+            let dma_align = if map_len_for_va >= memory::PAGE_2M && allow_2m_align {
+                memory::PAGE_2M
+            } else {
+                0x1_0000
+            };
+            plan.va_aligned = self.classes.alloc_space_dma_va(
+                plan.gpu,
+                plan.space_pdb,
+                plan.space_id,
+                map_len_for_va,
+                dma_align,
+            );
+            plan.dma_va_index = None;
+            plan.dma_va_prev = None;
+            status::OK
+        }
     }
 
     #[inline(never)]
@@ -2006,7 +2082,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             Ok(Some(old)) => {
                 self.pending_post_dma_va_index = None;
                 self.pending_post_dma_va_prev = None;
-                if let Some(old_backing) = old.phys_backing {
+                if let Some(old_backing) = old.phys_backing.map(memory::PhysBacking::into_backing) {
                     Self::unpin_and_release_backing_raw(
                         &mut self.classes,
                         os,
@@ -2087,7 +2163,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             if let Some(slot) = dma_va_index {
                 self.classes.memory.rollback_dma_va(slot, dma_va_prev);
             }
-            if let Some(b) = rec.phys_backing {
+            if let Some(b) = rec.phys_backing.map(memory::PhysBacking::into_backing) {
                 Self::unpin_and_release_backing_raw(
                     &mut self.classes,
                     os,
@@ -2148,7 +2224,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                     Some(&old),
                 );
                 if removed_full {
-                    if let Some(old_b) = old.phys_backing {
+                    if let Some(old_b) = old.phys_backing.map(memory::PhysBacking::into_backing) {
                         Self::unpin_and_release_backing_raw(
                             &mut self.classes,
                             os,
@@ -2162,7 +2238,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             } else if let Some(slot) = dma_va_index {
                 self.classes.memory.rollback_dma_va(slot, dma_va_prev);
             }
-            if let Some(b) = rec.phys_backing {
+            if let Some(b) = rec.phys_backing.map(memory::PhysBacking::into_backing) {
                 Self::unpin_and_release_backing_raw(
                     &mut self.classes,
                     os,
@@ -2195,7 +2271,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                     dma_va_prev.as_ref(),
                     Some(&old),
                 );
-                if let Some(old_b) = old.phys_backing {
+                if let Some(old_b) = old.phys_backing.map(memory::PhysBacking::into_backing) {
                     Self::unpin_and_release_backing_raw(
                         &mut self.classes,
                         os,
@@ -2370,7 +2446,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 plan.dma_va_prev.as_ref(),
                 Some(&old),
             );
-            if let Some(old_b) = old.phys_backing {
+            if let Some(old_b) = old.phys_backing.map(memory::PhysBacking::into_backing) {
                 Self::unpin_and_release_backing_raw(
                     &mut self.classes,
                     os,
@@ -2531,7 +2607,8 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                             plan.dma_va_prev.as_ref(),
                             Some(&old),
                         );
-                        if let Some(old_b) = old.phys_backing {
+                        if let Some(old_b) = old.phys_backing.map(memory::PhysBacking::into_backing)
+                        {
                             Self::unpin_and_release_backing_raw(
                                 &mut self.classes,
                                 os,
@@ -2563,7 +2640,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                         size: full_span,
                         phys_gpu: plan.phys_gpu,
                         phys_size: plan.size,
-                        phys_backing: Some(plan.mem.backing),
+                        phys_backing: memory::PhysBacking::from_backing(plan.mem.backing),
                         pending_cleanup: true,
                         permanently_frozen: false,
                         hw_mapped: engine.has_engine(),
@@ -2576,7 +2653,10 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                                 plan.dma_va_prev.as_ref(),
                                 Some(&superseded),
                             );
-                            if let Some(old_b) = superseded.phys_backing {
+                            if let Some(old_b) = superseded
+                                .phys_backing
+                                .map(memory::PhysBacking::into_backing)
+                            {
                                 Self::unpin_and_release_backing_raw(
                                     &mut self.classes,
                                     os,
@@ -2646,7 +2726,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                                 size: pending_len,
                                 phys_gpu: plan.phys_gpu,
                                 phys_size: plan.size,
-                                phys_backing: Some(plan.mem.backing),
+                                phys_backing: memory::PhysBacking::from_backing(plan.mem.backing),
                                 pending_cleanup: true,
                                 permanently_frozen: false,
                                 hw_mapped: engine.has_engine(),
@@ -2682,7 +2762,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                                 size: unconfirmed_len,
                                 phys_gpu: plan.phys_gpu,
                                 phys_size: plan.size,
-                                phys_backing: Some(plan.mem.backing),
+                                phys_backing: memory::PhysBacking::from_backing(plan.mem.backing),
                                 pending_cleanup: true,
                                 permanently_frozen: false,
                                 hw_mapped: engine.has_engine(),
@@ -2734,7 +2814,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                     size: plan.map_len_aligned,
                     phys_gpu: plan.phys_gpu,
                     phys_size: plan.size,
-                    phys_backing: Some(backing),
+                    phys_backing: memory::PhysBacking::from_backing(backing),
                     pending_cleanup: false,
                     permanently_frozen: false,
                     hw_mapped: engine.has_engine(),
@@ -2748,7 +2828,9 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 }
                 match self.classes.record_dma_map(record) {
                     Ok(Some(old)) => {
-                        if let Some(old_backing) = old.phys_backing {
+                        if let Some(old_backing) =
+                            old.phys_backing.map(memory::PhysBacking::into_backing)
+                        {
                             Self::unpin_and_release_backing_raw(
                                 &mut self.classes,
                                 os,
@@ -2822,7 +2904,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                                     size: plan.map_len_aligned,
                                     phys_gpu: plan.phys_gpu,
                                     phys_size: plan.size,
-                                    phys_backing: Some(backing),
+                                    phys_backing: memory::PhysBacking::from_backing(backing),
                                     pending_cleanup: true,
                                     permanently_frozen: false,
                                     hw_mapped: engine.has_engine(),
@@ -2834,7 +2916,9 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                                         plan.dma_va_prev.as_ref(),
                                         Some(&old),
                                     );
-                                    if let Some(old_backing) = old.phys_backing {
+                                    if let Some(old_backing) =
+                                        old.phys_backing.map(memory::PhysBacking::into_backing)
+                                    {
                                         Self::unpin_and_release_backing_raw(
                                             &mut self.classes,
                                             os,
@@ -2892,7 +2976,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                             size: plan.map_len_aligned,
                             phys_gpu: plan.phys_gpu,
                             phys_size: plan.size,
-                            phys_backing: Some(backing),
+                            phys_backing: memory::PhysBacking::from_backing(backing),
                             pending_cleanup: true,
                             permanently_frozen: false,
                             hw_mapped: engine.has_engine(),
@@ -2904,7 +2988,9 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                                 plan.dma_va_prev.as_ref(),
                                 Some(&old),
                             );
-                            if let Some(old_backing) = old.phys_backing {
+                            if let Some(old_backing) =
+                                old.phys_backing.map(memory::PhysBacking::into_backing)
+                            {
                                 Self::unpin_and_release_backing_raw(
                                     &mut self.classes,
                                     os,
@@ -3123,7 +3209,10 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             .consume_dma_map(client, dma, rec.memory, va, unmap_size)
         {
             if removed_full {
-                if let Some(b) = removed_rec.phys_backing {
+                if let Some(b) = removed_rec
+                    .phys_backing
+                    .map(memory::PhysBacking::into_backing)
+                {
                     Self::unpin_and_release_backing_raw(
                         &mut self.classes,
                         os,

@@ -3365,17 +3365,7 @@ fn pre_unmap_memory_dma(node: &Node, owner: u64, top: &[u8]) -> Option<u32> {
     }
     let dma_rec = node
         .classes
-        .find_dma_map(client, h_dma, h_mem, va_aligned)
-        .filter(|r| {
-            r.gpu == gpu
-                && match req_root {
-                    nv_rs_core::rmapi::memory::DmaRoot::ExplicitSpace(sid)
-                    | nv_rs_core::rmapi::memory::DmaRoot::DeviceDefaultSpace(sid) => {
-                        r.space_id == 0 || r.space_id == sid
-                    }
-                    _ => true,
-                }
-        });
+        .find_dma_map_for_root(client, h_dma, h_mem, va_aligned, gpu, req_root);
     let space_id = dma_rec.map_or(0, |r| r.space_id);
     if dma_rec.is_some_and(|r| r.permanently_frozen) {
         return None;
@@ -4008,6 +3998,7 @@ fn post_alloc_virtual_sparse(
             space,
             range: Some(ext),
             sparse: true,
+            permanently_frozen: false,
             ..
         } => (space, ext),
         _ => return None,
@@ -4076,6 +4067,7 @@ fn pre_free_virtual_sparse(
             space,
             range: Some(ext),
             sparse: true,
+            permanently_frozen: false,
             ..
         } => (space, ext),
         _ => return None,
