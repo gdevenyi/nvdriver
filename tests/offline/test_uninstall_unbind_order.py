@@ -19,7 +19,12 @@ MODULES = ['nvidia_rs_drm', 'nvidia_rs_modeset', 'nvidia_rs_peermem',
            'nvidia_rs_modeset_bridge', 'nvidia_rs_uvm_bridge', CORE]
 HOOKS = r'''
 lsmod() { cat /work/modules; }
-mountpoint() { return 1; }
+mountpoint() {
+    if [ "${MOUNTED_DEV_NODES:-0}" = "1" ]; then
+        return 0
+    fi
+    return 1
+}
 dkms() { return 0; }
 sudo() {
     case "$1" in
@@ -183,7 +188,12 @@ make() {
 }
 mokutil() { return 1; }
 lsmod() { cat /work/modules; }
-mountpoint() { return 1; }
+mountpoint() {
+    if [ "${MOUNTED_DEV_NODES:-0}" = "1" ]; then
+        return 0
+    fi
+    return 1
+}
 modinfo() {
     case "$*" in
         "-n nvidia_rs") echo /lib/modules/fake/updates/nvdriver/nvidia_rs.ko ;;
@@ -221,7 +231,7 @@ sudo() {
                 return 0
             fi
             printf 'install:%s->%s\n' "$4" "$5" >> /work/events ;;
-        depmod|modprobe|udevadm|bash)
+        depmod|modprobe|udevadm|bash|umount)
             printf 'cmd:%s\n' "$*" >> /work/events ;;
         *) printf 'unexpected:%s\n' "$*" >> /work/events; return 98 ;;
     esac
@@ -349,7 +359,7 @@ class InstallGm107FirmwareOrder(unittest.TestCase):
                  modprobe_args=None, extra_devices=(), modprobe_confs=None,
                  configure_modprobe='0', proc_cmdline='',
                  loaded_modules=('nvidia_rs',), fail_rmmod='',
-                 fail_unbind='', fail_bind=''):
+                 fail_unbind='', fail_bind='', mounted_dev_nodes=False):
         with tempfile.TemporaryDirectory() as td:
             work = Path(td)
             (work / 'proc_cmdline').write_text(proc_cmdline)
@@ -450,6 +460,7 @@ class InstallGm107FirmwareOrder(unittest.TestCase):
                 '--setenv', 'FAIL_RMMOD', fail_rmmod,
                 '--setenv', 'FAIL_UNBIND', fail_unbind,
                 '--setenv', 'FAIL_BIND', fail_bind,
+                '--setenv', 'MOUNTED_DEV_NODES', '1' if mounted_dev_nodes else '0',
                 *extra_env,
                 '/bin/bash', '/work/install.sh',
             ]
@@ -1027,22 +1038,24 @@ class InstallGm107FirmwareOrder(unittest.TestCase):
         )
 
     def test_failed_nvidia_rs_rmmod_rebinds_unbound_gpus_and_reloads_children(self):
-        # Simulate detached teardown pinning nvidia_rs after unbind: install.sh must
-        # request rollback bind for every GPU it unbound, reload dependent modules in
-        # reverse order, avoid installing new files, and exit non-zero.
+        # Immediate rollback bind success: install.sh rebinds every GPU it unbound,
+        # reloads dependent modules (including nvidia_rs_drm) in reverse order,
+        # restores unmounted /dev/nvidia* bind mounts, avoids installing new files,
+        # and exits non-zero.
         rc, events, stderr = self.exercise(
             pci_device_id='0x1380',
             extra_devices=[('0000:02:00.0', '0x1db5')],
             stage_gm20x=_make_fw_pack(True),
             loaded_modules=('nvidia_rs_drm', 'nvidia_rs_uvm_bridge', 'nvidia_rs'),
             fail_rmmod='nvidia_rs',
+            mounted_dev_nodes=True,
         )
         self.assertNotEqual(rc, 0)
         self.assertIn('cat /sys/module/nvidia_rs/refcnt', stderr)
         self.assertFalse([e for e in events if e.startswith('install:')], events)
         unload_ops = [
             e for e in events
-            if e.startswith(('rmmod:', 'unbind:', 'bind:', 'cmd:modprobe '))
+            if e.startswith(('rmmod:', 'unbind:', 'bind:', 'cmd:modprobe ', 'cmd:bash '))
         ]
         self.assertEqual(
             unload_ops,
@@ -1056,25 +1069,35 @@ class InstallGm107FirmwareOrder(unittest.TestCase):
                 'bind:0000:02:00.0',
                 'cmd:modprobe nvidia_rs_uvm_bridge',
                 'cmd:modprobe nvidia_rs_drm',
+                'cmd:bash tools/bind_dev_nodes.sh --bind',
             ],
         )
 
     def test_failed_nvidia_rs_rmmod_rebinds_only_gpus_actually_unbound_and_tolerates_deferred_bind(self):
-        # Partial unbind + bind returning non-zero (e.g. -EPROBE_DEFER while detached
-        # teardown is still active) must still attempt every unbound GPU and warn clearly.
+        # Partial unbind + deferred bind (e.g. -EPROBE_DEFER while detached teardown
+        # is still active) must attempt every unbound GPU, reload non-DRM children,
+        # skip premature nvidia_rs_drm reload and premature bind_dev_nodes.sh --bind,
+        # and instruct the operator on rebind, DRM reload, and device-node binding.
         rc, events, stderr = self.exercise(
             pci_device_id='0x1380',
             extra_devices=[('0000:02:00.0', '0x1db5'), ('0000:03:00.0', '0x1db5')],
             stage_gm20x=_make_fw_pack(True),
+            loaded_modules=('nvidia_rs_drm', 'nvidia_rs_uvm_bridge', 'nvidia_rs'),
             fail_unbind='0000:02:00.0',
             fail_rmmod='nvidia_rs',
             fail_bind='1',
+            mounted_dev_nodes=True,
         )
         self.assertNotEqual(rc, 0)
         bind_ops = [e for e in events if e.startswith('bind:')]
         self.assertEqual(bind_ops, ['bind:0000:01:00.0', 'bind:0000:03:00.0'])
+        self.assertIn('cmd:modprobe nvidia_rs_uvm_bridge', events)
+        self.assertNotIn('cmd:modprobe nvidia_rs_drm', events)
+        self.assertNotIn('cmd:bash tools/bind_dev_nodes.sh --bind', events)
         self.assertIn('echo 0000:01:00.0 | sudo tee /sys/bus/pci/drivers/nvidia_rs/bind', stderr)
         self.assertIn('echo 0000:03:00.0 | sudo tee /sys/bus/pci/drivers/nvidia_rs/bind', stderr)
+        self.assertIn('sudo modprobe nvidia_rs_drm', stderr)
+        self.assertIn('sudo bash tools/bind_dev_nodes.sh --bind', stderr)
 
     def test_failed_child_module_rmmod_aborts_before_unbinding_gpus_and_reloads_earlier_children(self):
         # A busy dependent module must abort before unbinding nvidia_rs GPUs and reload

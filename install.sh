@@ -697,19 +697,41 @@ fi
 UNBOUND_NVRS_BDFS=()
 UNLOADED_NVRS_MODS=()
 rollback_nvidia_rs_unload() {
-  local bdf i mod
+  local bdf i mod deferred_drm=0
+  local -a deferred_bdfs=()
   for bdf in ${UNBOUND_NVRS_BDFS[@]+"${UNBOUND_NVRS_BDFS[@]}"}; do
     # Writing to nvidia_rs/bind either immediately rebinds the device or—if a
     # retained detached-teardown lease is still pinning nvidia_rs—registers the
     # deferred reattach request so retained-lease release restores it once safe.
-    if ! echo "$bdf" | sudo tee /sys/bus/pci/drivers/nvidia_rs/bind >/dev/null 2>&1; then
-      echo "WARN: rollback bind for $bdf returned non-zero (if detached teardown is still active, reattachment was queued automatically); otherwise rebind with: echo $bdf | sudo tee /sys/bus/pci/drivers/nvidia_rs/bind" >&2
+    if ! echo "$bdf" | sudo tee /sys/bus/pci/drivers/nvidia_rs/bind >/dev/null 2>&1 || \
+       [ ! -e "/sys/bus/pci/drivers/nvidia_rs/$bdf" ]; then
+      deferred_bdfs+=("$bdf")
+      echo "WARN: rollback bind for $bdf did not attach immediately (if detached teardown is still active, reattachment was queued automatically); verify /sys/bus/pci/drivers/nvidia_rs/$bdf or rebind with: echo $bdf | sudo tee /sys/bus/pci/drivers/nvidia_rs/bind" >&2
     fi
   done
   for ((i = ${#UNLOADED_NVRS_MODS[@]} - 1; i >= 0; i--)); do
     mod=${UNLOADED_NVRS_MODS[i]}
+    if [ "$mod" = "nvidia_rs_drm" ] && [ "${#deferred_bdfs[@]}" -gt 0 ]; then
+      # Defer nvidia_rs_drm reload while any GPU attachment is still pending so DRM
+      # init does not create a synthetic card (rm_open=false) that blocks the real GPU.
+      deferred_drm=1
+      continue
+    fi
     sudo modprobe "$mod" 2>/dev/null || true
   done
+  if [ "${#deferred_bdfs[@]}" -gt 0 ]; then
+    echo "WARN: deferred GPU attachment pending for: ${deferred_bdfs[*]}." >&2
+    if [ "$deferred_drm" = "1" ]; then
+      echo "WARN: deferred reloading nvidia_rs_drm until GPU reattachment completes; once all GPUs appear under /sys/bus/pci/drivers/nvidia_rs, run: sudo modprobe nvidia_rs_drm" >&2
+    fi
+    if [ "$UNMOUNTED_DEV_NODES" = "1" ] && ! { [ -d /sys/module/nvidia ] && [ ! -L /sys/module/nvidia ]; }; then
+      echo "WARN: /dev/nvidia* bind mounts were not restored while GPU nodes are missing; once all GPUs reappear under /sys/bus/pci/drivers/nvidia_rs, run: sudo bash tools/bind_dev_nodes.sh --bind" >&2
+    fi
+    if [ "$PERSISTENCED_WAS_ACTIVE" = "1" ]; then
+      echo "WARN: nvidia-persistenced was not restarted while GPU attachment is deferred; once GPUs and /dev/nvidia* nodes are restored, run: sudo systemctl start nvidia-persistenced" >&2
+    fi
+    return 0
+  fi
   if [ "$UNMOUNTED_DEV_NODES" = "1" ]; then
     if ! { [ -d /sys/module/nvidia ] && [ ! -L /sys/module/nvidia ]; }; then
       sudo bash tools/bind_dev_nodes.sh --bind >/dev/null 2>&1 || true
