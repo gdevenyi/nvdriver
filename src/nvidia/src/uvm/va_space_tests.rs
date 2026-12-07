@@ -87,11 +87,31 @@ struct MockTree {
     keep_channel_mappings: bool,
     /// `[start, end)` of each mapping.
     mapped: Vec<(u64, u64)>,
+    /// Semaphore pool bases currently mapped in this tree's page tables.
+    pool_bases: Vec<u64>,
 }
 
 impl Mock {
     fn tree(&mut self, token: u64) -> Option<&mut MockTree> {
         self.trees.iter_mut().find(|tree| tree.token == token)
+    }
+    /// Simulates GPU quiescence retiring a `TreeHold::Kept` tree (`confirm_tree_retired`),
+    /// removing it from `trees` and freeing any retained semaphore pool whose last pending
+    /// dependency was `token`.
+    fn retire_kept_tree(&mut self, token: u64) {
+        self.trees.retain(|tree| tree.token != token);
+        let mut freed = Vec::new();
+        self.retained_pools.retain_mut(|(pool_base, pending)| {
+            pending.retain(|&t| t != token);
+            if pending.is_empty() {
+                freed.push(*pool_base);
+                return false;
+            }
+            true
+        });
+        for pool_base in freed {
+            self.log.push(format!("pool_free {pool_base:x}"));
+        }
     }
     /// The VA ranges mapped in the page tree of GPU VA space `token`.
     fn mapped(&self, token: u64) -> Vec<(u64, u64)> {
@@ -156,6 +176,7 @@ impl Backend for Mock {
                 hold: TreeHold::Normal,
                 keep_channel_mappings: false,
                 mapped: Vec::new(),
+                pool_bases: Vec::new(),
             });
             Ok(token)
         } else {
@@ -481,6 +502,11 @@ impl Backend for Mock {
         }
         let st = self.step("pool_map_user", entry);
         if st == status::OK {
+            if let Some(tree) = self.tree(token) {
+                if !tree.pool_bases.contains(&base) {
+                    tree.pool_bases.push(base);
+                }
+            }
             Ok(SemaphorePoolMapOutcome::Mapped)
         } else {
             Ok(SemaphorePoolMapOutcome::FailedRollbackConfirmed(st))
@@ -488,6 +514,9 @@ impl Backend for Mock {
     }
     fn semaphore_pool_unmap_user(&mut self, base: u64, token: u64) -> Result<(), Unavailable> {
         self.log.push(format!("pool_unmap_user {base:x} {token:x}"));
+        if let Some(tree) = self.tree(token) {
+            tree.pool_bases.retain(|&b| b != base);
+        }
         if self.fail_pool_unmap_user_on_token == Some(token) {
             return Err(Unavailable("tlb-invalidate-failed"));
         }
@@ -510,47 +539,80 @@ impl Backend for Mock {
     fn semaphore_pool_map_cpu(&mut self, base: u64) -> Result<NvStatus, Unavailable> {
         Ok(self.step("pool_map_cpu", format!("pool_map_cpu {base:x}")))
     }
-    /// As `KernelUvmBackend::semaphore_pool_free`: the pages stay keyed to any held/kept page
-    /// trees of the file that may still map them, and free automatically once those trees retire.
-    /// Returns `Ok(true)` when retained on at least one still-attached (non-kept) held tree.
+    /// As `KernelUvmBackend::semaphore_pool_free`:
+    /// - Held/kept trees stay pending without being unmapped.
+    /// - Non-held trees that map `base` (or were already pending) are unmapped and TLB-flushed;
+    ///   unconfirmed invalidations stay pending so retiring a held sibling can never free
+    ///   backing still reachable through a non-held tree.
+    ///
+    /// Returns `Ok(true)` when retained on at least one still-attached (non-kept) tree.
     fn semaphore_pool_free(&mut self, base: u64) -> Result<bool, Unavailable> {
-        let held: Vec<u64> = self
-            .trees
+        let mut pending: Vec<u64> = self
+            .retained_pools
             .iter()
-            .filter(|tree| tree.hold.keeps_memory())
-            .map(|tree| tree.token)
-            .collect();
-        let retained_on_attached = self
-            .trees
-            .iter()
-            .any(|tree| tree.hold.keeps_memory() && tree.hold != TreeHold::Kept);
-        if let Some((_, existing)) = self.retained_pools.iter_mut().find(|(b, _)| *b == base) {
-            for token in held {
-                if !existing.contains(&token) {
-                    existing.push(token);
+            .find(|(b, _)| *b == base)
+            .map(|(_, p)| p.clone())
+            .unwrap_or_default();
+        for tree in &mut self.trees {
+            if tree.hold.keeps_memory() {
+                if !pending.contains(&tree.token) {
+                    pending.push(tree.token);
+                }
+                continue;
+            }
+            let was_pending = pending.contains(&tree.token);
+            let had_mapped = tree.pool_bases.contains(&base);
+            tree.pool_bases.retain(|&b| b != base);
+            if had_mapped || was_pending {
+                if self.fail_pool_unmap_user_on_token == Some(tree.token) {
+                    if !pending.contains(&tree.token) {
+                        pending.push(tree.token);
+                    }
+                } else {
+                    pending.retain(|&t| t != tree.token);
                 }
             }
+        }
+        if !pending.is_empty() {
+            if let Some((_, existing)) = self.retained_pools.iter_mut().find(|(b, _)| *b == base) {
+                *existing = pending.clone();
+            } else {
+                self.retained_pools.push((base, pending.clone()));
+            }
             self.log.push(format!("pool_disown {base:x}"));
-            let still_attached = existing.iter().any(|&tok| {
+            let retained_on_attached = pending.iter().any(|&tok| {
                 self.trees
                     .iter()
                     .any(|t| t.token == tok && t.hold != TreeHold::Kept)
             });
-            return Ok(retained_on_attached || still_attached);
-        }
-        if !held.is_empty() {
-            self.log.push(format!("pool_disown {base:x}"));
-            self.retained_pools.push((base, held));
             Ok(retained_on_attached)
         } else {
+            self.retained_pools.retain(|(b, _)| *b != base);
             self.log.push(format!("pool_free {base:x}"));
             Ok(false)
         }
     }
-    fn semaphore_pool_held_on_va_space(&self, base: u64, gpu_va_space: u64) -> bool {
-        self.retained_pools
+    fn semaphore_pool_retention_on_va_space(
+        &self,
+        base: u64,
+        gpu_va_space: u64,
+    ) -> SemaphorePoolRetention {
+        let is_pending = self
+            .retained_pools
             .iter()
-            .any(|(b, pending)| *b == base && pending.contains(&gpu_va_space))
+            .any(|(b, pending)| *b == base && pending.contains(&gpu_va_space));
+        if !is_pending {
+            return SemaphorePoolRetention::None;
+        }
+        if self
+            .trees
+            .iter()
+            .any(|t| t.token == gpu_va_space && t.hold.keeps_memory())
+        {
+            SemaphorePoolRetention::Held
+        } else {
+            SemaphorePoolRetention::PendingUnmap
+        }
     }
     fn semaphore_pool_retain(
         &mut self,
@@ -7350,5 +7412,142 @@ fn tight_ledger_post_clear_unmap_fallbacks_preserve_live_fragments_in_external_o
     assert_eq!(
         file3.external_object(0x2000_1000, 0x1000),
         Some((0xc1d0_0001, 0x5c00_0052, 0x1000))
+    );
+}
+
+#[test]
+fn semaphore_pool_free_tracks_non_held_mapped_trees_across_held_sibling_retirement() {
+    // Pool mapped on GPU A (0x101, held) and GPU B (0x102, non-held):
+    // 1. When GPU B's non-held unmap invalidation fails during UVM_FREE, BOTH 0x101 (Held) and
+    //    0x102 (PendingUnmap) stay tracked. Detaching and retiring GPU A's kept tree MUST NOT
+    //    free the backing or release the VA reservation until GPU B confirms unmap.
+    let (mut file, mut mock) = ready();
+    assert_eq!(register_gpu(&mut file, &mut mock, &UUID_B).0, 0);
+    assert_eq!(register_va_space(&mut file, &mut mock, &UUID_B), 0);
+
+    // Map two pools onto both GPUs: 0x3500_0000 (GPU B fails flush) and 0x3600_0000 (GPU B flushes).
+    assert_eq!(pool(&mut file, &mut mock, 0x3500_0000, 0x1000, &[], 0), 0);
+    assert_eq!(pool(&mut file, &mut mock, 0x3600_0000, 0x1000, &[], 0), 0);
+    assert!(mock.tree(0x101).unwrap().pool_bases.contains(&0x3500_0000));
+    assert!(mock.tree(0x102).unwrap().pool_bases.contains(&0x3500_0000));
+    assert!(mock.tree(0x102).unwrap().pool_bases.contains(&0x3600_0000));
+
+    // Hold GPU A via an unconfirmed channel stop while GPU B stays normal.
+    mock.channels = vec![(0x60, Some(5), vec![resource(0, 0x1000, 0x2000, 0x1000)])];
+    assert_eq!(
+        register_channel(&mut file, &mut mock, &UUID_A, 0x60, 0x4000_0000, 0x10_0000),
+        0
+    );
+    mock.stop_replies = Some([Err(ETIMEDOUT), Err(ETIMEDOUT)]);
+    assert_eq!(unregister_channel(&mut file, &mut mock, 0x60), 0);
+
+    // Part A: GPU B's TLB invalidation fails during UVM_FREE(0x3500_0000).
+    mock.fail_pool_unmap_user_on_token = Some(0x102);
+    mock.taken();
+    assert_eq!(
+        range(&mut file, &mut mock, ioctl::UVM_FREE, 0x3500_0000, 0x1000),
+        0
+    );
+    assert_eq!(mock.retained_pools, vec![(0x3500_0000, vec![0x101, 0x102])]);
+
+    // Part B: GPU B's TLB invalidation succeeds during UVM_FREE(0x3600_0000).
+    mock.fail_pool_unmap_user_on_token = None;
+    assert_eq!(
+        range(&mut file, &mut mock, ioctl::UVM_FREE, 0x3600_0000, 0x1000),
+        0
+    );
+    assert!(
+        !mock.tree(0x102).unwrap().pool_bases.contains(&0x3600_0000),
+        "non-held GPU B must be unmapped immediately during UVM_FREE"
+    );
+    assert_eq!(
+        mock.retained_pools,
+        vec![
+            (0x3500_0000, vec![0x101, 0x102]),
+            (0x3600_0000, vec![0x101])
+        ]
+    );
+
+    // Detach held GPU A (`keep_gpu_va_space 101`) and retire its kept tree (`confirm_tree_retired`).
+    mock.fail_pool_unmap_user_on_token = Some(0x102);
+    mock.taken();
+    assert_eq!(
+        call(
+            &mut file,
+            &mut mock,
+            ioctl::UVM_UNREGISTER_GPU_VASPACE,
+            &[(0, &UUID_A)]
+        )
+        .0,
+        0
+    );
+    mock.retire_kept_tree(0x101);
+    let log_after_a = mock.taken();
+    assert!(
+        log_after_a.iter().any(|e| e == "pool_free 36000000"),
+        "pool whose non-held GPU B already confirmed unmap must free once held GPU A retires: {log_after_a:?}"
+    );
+    assert!(
+        !log_after_a.iter().any(|e| e == "pool_free 35000000"),
+        "pool with unconfirmed non-held GPU B MUST NOT free when held GPU A retires: {log_after_a:?}"
+    );
+    assert_eq!(mock.retained_pools, vec![(0x3500_0000, vec![0x102])]);
+    // VA 0x3500_0000 stays reserved (`IN_USE`) because GPU B is still pending unmap,
+    // while 0x3600_0000 is immediately reusable once GPU A detached.
+    assert_eq!(
+        range(
+            &mut file,
+            &mut mock,
+            ioctl::UVM_CREATE_EXTERNAL_RANGE,
+            0x3500_0000,
+            0x1000
+        ),
+        IN_USE
+    );
+    assert_eq!(
+        range(
+            &mut file,
+            &mut mock,
+            ioctl::UVM_CREATE_EXTERNAL_RANGE,
+            0x3600_0000,
+            0x1000
+        ),
+        0
+    );
+
+    // Once GPU B's transient fault clears, cleanup confirms GPU B's unmap, frees 0x3500_0000
+    // backing, and makes VA 0x3500_0000 reusable.
+    mock.fail_pool_unmap_user_on_token = None;
+    mock.taken();
+    assert_eq!(
+        call(
+            &mut file,
+            &mut mock,
+            ioctl::UVM_CLEAN_UP_ZOMBIE_RESOURCES,
+            &[]
+        )
+        .0,
+        0
+    );
+    let log_cleanup = mock.taken();
+    let unmap_b = log_cleanup
+        .iter()
+        .position(|e| e == "pool_unmap_user 35000000 102")
+        .expect("cleanup must retry unmap on pending non-held GPU B");
+    let free_b = log_cleanup
+        .iter()
+        .position(|e| e == "pool_free 35000000")
+        .expect("confirmed GPU B unmap must free retained pool backing");
+    assert!(unmap_b < free_b, "unmap must precede free: {log_cleanup:?}");
+    assert!(mock.retained_pools.is_empty());
+    assert_eq!(
+        range(
+            &mut file,
+            &mut mock,
+            ioctl::UVM_CREATE_EXTERNAL_RANGE,
+            0x3500_0000,
+            0x1000
+        ),
+        0
     );
 }

@@ -1214,6 +1214,11 @@ pub struct Channel {
     /// re-enables it in hardware and `CMD_SCHEDULE` does not skip enabling.
     pub reenable_on_bind: bool,
     pub eviction_unconfirmed: bool,
+    /// True when `rollback_schedule_state` could not confirm `engine.disable` after a failed
+    /// `schedule` attempt, leaving hardware `enabled == true` while `disables` was restored.
+    /// `schedule` must confirm `engine.disable` before including this channel in any subsequent
+    /// submission (including `bSkipEnable` submit-only retries).
+    pub rollback_disable_pending: bool,
     /// Physical channel +0x3b0 (allocation flags bit 6): skips schedule-at-allocation
     /// and skips the `_nv028267rm` teardown ops on channel stop.
     pub flag_3b0: bool,
@@ -2469,6 +2474,7 @@ impl<A: RmAlloc> Table<A> {
             enable_staged: false,
             reenable_on_bind: false,
             eviction_unconfirmed: false,
+            rollback_disable_pending: false,
             flag_3b0,
             rm_group,
             retire_pending: false,
@@ -2545,6 +2551,7 @@ impl<A: RmAlloc> Table<A> {
         if let Some(channel) = self.channel_mut(client, handle) {
             channel.bound = true;
             channel.enabled = true;
+            channel.rollback_disable_pending = false;
             channel.on_runlist = true;
             channel.enable_staged = true;
             channel.reenable_on_bind = false;
@@ -3577,15 +3584,17 @@ impl<A: RmAlloc> Table<A> {
             return status::INVALID_STATE;
         }
         // Do not short-circuit an `in_use` group while any live member still needs binding,
-        // runlist membership, or enable staging requested by this call (e.g. a `flag_3b0`
-        // replacement that joined while retirement was pending, a prior `bSkipEnable` member,
-        // or a channel stopped externally with `reenable_on_bind`). Already-staged members
-        // (`bound && on_runlist && enable_staged && !reenable_on_bind`, including those with
-        // remaining `disables`) stay untouched and preserve staged disable references;
-        // `bSkipEnable` remains submit-only for already-bound members without enabling.
+        // runlist membership, pending rollback disable confirmation, or enable staging requested
+        // by this call (e.g. a `flag_3b0` replacement that joined while retirement was pending,
+        // a prior `bSkipEnable` member, or a channel stopped externally with `reenable_on_bind`).
+        // Already-staged members (`bound && on_runlist && enable_staged && !reenable_on_bind &&
+        // !rollback_disable_pending`, including those with remaining `disables`) stay untouched
+        // and preserve staged disable references; `bSkipEnable` remains submit-only for
+        // already-bound members without enabling.
         let any_member_needs_stage = self.members(client, handle).any(|ch| {
             !ch.bound
                 || !ch.on_runlist
+                || ch.rollback_disable_pending
                 || (!skip_enable && (!ch.enable_staged || ch.reenable_on_bind))
         });
         if self.member_count(client, handle) == 0
@@ -3597,6 +3606,25 @@ impl<A: RmAlloc> Table<A> {
             // The disable direction of 0xa06c0201 and the effect of bSkipSubmit on the
             // flush were not read.
             return status::NOT_SUPPORTED;
+        }
+        // Confirm any unfinished rollback disable before staging or submitting the group.
+        // Without this, a channel whose earlier rollback `engine.disable` failed (leaving
+        // `enabled = true` with `disables > 0`, e.g. after RC recovery) could be included in a
+        // subsequent submit-only `[1, 0, 1]` retry or a `[1, 0, 0]` call whose remaining
+        // `disables` still forbids enabling. On failure/timeout, stop immediately without
+        // submitting or corrupting channel state so the caller can retry cleanly.
+        for channel in self.channels.iter_mut().flatten().filter(|channel| {
+            !channel.retire_pending
+                && channel.client == client
+                && channel.group == handle
+                && channel.rollback_disable_pending
+        }) {
+            let disable_st = engine.disable(channel.gpu, channel.id);
+            if disable_st != status::OK && disable_st != status::NOT_SUPPORTED {
+                return disable_st;
+            }
+            channel.enabled = false;
+            channel.rollback_disable_pending = false;
         }
         let (was_in_use, was_schedule_pending) = (group.in_use, group.schedule_pending);
         // Once a group is already in use (whether retrying a timed-out submission or servicing
@@ -3757,6 +3785,9 @@ impl<A: RmAlloc> Table<A> {
                 let disable_st = engine.disable(channel.gpu, channel.id);
                 if disable_st == status::OK || disable_st == status::NOT_SUPPORTED {
                     channel.enabled = false;
+                    channel.rollback_disable_pending = false;
+                } else {
+                    channel.rollback_disable_pending = true;
                 }
             }
             if get_bit(did_dec_disable, m) {
@@ -3980,15 +4011,27 @@ impl<A: RmAlloc> Table<A> {
             .members(client, handle)
             .take(MAX_GROUP_CHANNELS)
             .count();
-        for member in self.members(client, handle).take(count) {
-            let _ = engine.disable(group.gpu, member.id);
+        for member in self
+            .channels
+            .iter_mut()
+            .flatten()
+            .filter(|c| !c.retire_pending && c.client == client && c.group == handle)
+            .take(count)
+        {
+            let disable_st = engine.disable(group.gpu, member.id);
+            if member.rollback_disable_pending
+                && (disable_st == status::OK || disable_st == status::NOT_SUPPORTED)
+            {
+                member.enabled = false;
+                member.rollback_disable_pending = false;
+            }
         }
         let result = engine.preempt_group(group.gpu, group.id, true, manual.then_some(timeout));
         if let Some(g) = self.group_mut(client, handle) {
             g.pending_preempt = result != status::OK && result != status::NOT_SUPPORTED;
         }
         for member in self.members(client, handle).take(count) {
-            if member.enabled {
+            if member.enabled && !member.rollback_disable_pending {
                 let _ = engine.enable(group.gpu, member.id);
             }
         }
@@ -4189,12 +4232,17 @@ impl<A: RmAlloc> Table<A> {
             if let Some(ch) = self.channels[idx].as_mut() {
                 if ch.client == client && ch.group == group_handle {
                     let chid = ch.id;
-                    ch.enabled = false;
+                    let disable_st = engine.disable(gpu, chid);
                     ch.on_runlist = false;
                     ch.enable_staged = false;
                     ch.reenable_on_bind = false;
                     ch.disables = ch.disables.saturating_add(1);
-                    let _ = engine.disable(gpu, chid);
+                    if disable_st == status::OK || disable_st == status::NOT_SUPPORTED {
+                        ch.enabled = false;
+                        ch.rollback_disable_pending = false;
+                    } else if ch.enabled {
+                        ch.rollback_disable_pending = true;
+                    }
                 }
             }
         }
@@ -4612,6 +4660,7 @@ impl<A: RmAlloc> Table<A> {
                     }
                     if let Some(c) = self.channels[idx].as_mut() {
                         c.enabled = false;
+                        c.rollback_disable_pending = false;
                     }
                 }
                 if ch.bound {
@@ -4797,9 +4846,14 @@ impl<A: RmAlloc> Table<A> {
             // The teardown table of `_nv028267rm` (`.rodata+0x4c5a930`), in its order:
             // disable, group preempt with its wait, runlist removal, the flush, the status
             // snapshot, the unbind; then the bus flush at its exit.
-            let _ = engine.disable(gpu, id);
+            let disable_st = engine.disable(gpu, id);
             if let Some(channel) = self.channels[index].as_mut() {
-                channel.enabled = false;
+                if disable_st == status::OK || disable_st == status::NOT_SUPPORTED {
+                    channel.enabled = false;
+                    channel.rollback_disable_pending = false;
+                } else if channel.enabled {
+                    removal_confirmed = false;
+                }
                 channel.enable_staged = false;
                 channel.reenable_on_bind = false;
             }
@@ -4860,7 +4914,7 @@ impl<A: RmAlloc> Table<A> {
         if several && !flag_3b0 {
             self.for_each_member_in_order(client, group_handle, count, |member| {
                 engine.channel_status(gpu, member.id);
-                if member.enabled && member.id != id {
+                if member.enabled && !member.rollback_disable_pending && member.id != id {
                     let _ = engine.enable(gpu, member.id);
                 }
             });
@@ -4873,7 +4927,7 @@ impl<A: RmAlloc> Table<A> {
             if removal_confirmed && engine.engine_runlist(gpu, ENGINE_GR0) == Some(runlist) {
                 if let Some(group_id) = group_id {
                     self.for_each_member_in_order(client, group_handle, count, |member| {
-                        if member.id != id && member.enabled {
+                        if member.id != id && member.enabled && !member.rollback_disable_pending {
                             engine.gr_clear_sibling(gpu, group_id, member.instance);
                         }
                     });
@@ -5172,7 +5226,11 @@ impl<A: RmAlloc> Table<A> {
             return false;
         };
         ch.eviction_unconfirmed = true;
-        if ch.enabled || ch.reenable_on_bind {
+        if ch.rollback_disable_pending {
+            ch.enabled = false;
+            ch.rollback_disable_pending = false;
+            ch.enable_staged = false;
+        } else if ch.enabled || ch.reenable_on_bind {
             ch.enabled = false;
             ch.enable_staged = false;
             ch.reenable_on_bind = true;
@@ -5203,7 +5261,11 @@ impl<A: RmAlloc> Table<A> {
         };
         ch.context_bound = false;
         ch.eviction_unconfirmed = false;
-        if ch.enabled || ch.reenable_on_bind {
+        if ch.rollback_disable_pending {
+            ch.enabled = false;
+            ch.rollback_disable_pending = false;
+            ch.enable_staged = false;
+        } else if ch.enabled || ch.reenable_on_bind {
             ch.enabled = false;
             ch.enable_staged = false;
             ch.reenable_on_bind = true;
@@ -5226,6 +5288,7 @@ impl<A: RmAlloc> Table<A> {
         match self.channel_mut(client, channel) {
             Some(ch) => {
                 ch.enabled = true;
+                ch.rollback_disable_pending = false;
                 ch.enable_staged = true;
                 ch.reenable_on_bind = false;
                 ch.eviction_unconfirmed = false;
@@ -5577,6 +5640,7 @@ mod unit_tests {
                 enable_staged: false,
                 reenable_on_bind: false,
                 eviction_unconfirmed: false,
+                rollback_disable_pending: false,
                 context_bound: false,
                 rm_group: 0,
                 retire_pending: false,
@@ -5859,6 +5923,7 @@ mod unit_tests {
             enable_staged: false,
             reenable_on_bind: false,
             eviction_unconfirmed: false,
+            rollback_disable_pending: false,
             context_bound: false,
             rm_group: 0,
             retire_pending: false,
@@ -6049,6 +6114,7 @@ mod unit_tests {
             enable_staged: false,
             reenable_on_bind: false,
             eviction_unconfirmed: false,
+            rollback_disable_pending: false,
             context_bound: false,
             rm_group: 0,
             retire_pending: false,
@@ -6287,6 +6353,7 @@ mod unit_tests {
                 enable_staged: true,
                 reenable_on_bind: false,
                 eviction_unconfirmed: false,
+                rollback_disable_pending: false,
                 context_bound: false,
                 rm_group: 0,
                 retire_pending: false,
@@ -6540,6 +6607,7 @@ mod unit_tests {
             enable_staged: true,
             reenable_on_bind: false,
             eviction_unconfirmed: false,
+            rollback_disable_pending: false,
             context_bound: false,
             rm_group: 0,
             retire_pending: false,
@@ -6622,6 +6690,7 @@ mod unit_tests {
             enable_staged: true,
             reenable_on_bind: false,
             eviction_unconfirmed: false,
+            rollback_disable_pending: false,
             context_bound: false,
             rm_group: 0,
             retire_pending: false,
@@ -6963,6 +7032,7 @@ mod unit_tests {
             enable_staged: true,
             reenable_on_bind: false,
             eviction_unconfirmed: false,
+            rollback_disable_pending: false,
             context_bound: false,
             rm_group: 0,
             retire_pending: false,
@@ -7010,6 +7080,7 @@ mod unit_tests {
             enable_staged: true,
             reenable_on_bind: false,
             eviction_unconfirmed: false,
+            rollback_disable_pending: false,
             context_bound: false,
             rm_group: 0,
             retire_pending: false,
@@ -7430,6 +7501,7 @@ mod unit_tests {
                     enable_staged: false,
                     reenable_on_bind: false,
                     eviction_unconfirmed: false,
+                    rollback_disable_pending: false,
                     flag_3b0: true,
                     rm_group: 0,
                     retire_pending: false,
@@ -7697,6 +7769,7 @@ mod unit_tests {
             enable_staged: true,
             reenable_on_bind: false,
             eviction_unconfirmed: false,
+            rollback_disable_pending: false,
             flag_3b0: false,
             rm_group: 0,
             retire_pending: false,
@@ -7764,6 +7837,7 @@ mod unit_tests {
             enable_staged: false,
             reenable_on_bind: false,
             eviction_unconfirmed: false,
+            rollback_disable_pending: false,
             flag_3b0: true,
             rm_group: 0,
             retire_pending: false,

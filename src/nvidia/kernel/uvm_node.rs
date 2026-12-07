@@ -13,8 +13,8 @@ use nv_rs_core::uvm::status;
 use nv_rs_core::uvm::va_space::{
     map_external_host_pages, Backend, ChannelBindOutcome, ChannelInfo, ChannelMapOutcome,
     ChannelResource, ChannelStop, ChannelUnmapOutcome, Environment, ExternalUnmapFailure,
-    GpuProperties, KernelFile, Protection, RmUserObject, SemaphorePoolMapOutcome, TreeHold, Vma,
-    FILE_CHANNELS, FILE_RANGES,
+    GpuProperties, KernelFile, Protection, RmUserObject, SemaphorePoolMapOutcome,
+    SemaphorePoolRetention, TreeHold, Vma, FILE_CHANNELS, FILE_RANGES,
 };
 use nv_rs_core::gpu::legacy_hal::mmu_v1;
 use nv_rs_core::uvm::{mmu_v1 as uvm_mmu_v1, mmu_v2, mmu_v3};
@@ -114,10 +114,11 @@ struct SysmemPageTree {
     /// loses no file-wide mapping (`TreeHold`).
     hold: TreeHold,
     token: u64,
-    /// Original VA-space token captured in [`Self::init`] and preserved across
-    /// [`mark_tree_kept`] (which zeros `token`) so tearing down a kept tree still releases its
-    /// exact `UvmPinRange` backing pins in RM.
-    orig_token: u64,
+    /// Monotonically unique non-zero key allocated per `SysmemPageTree` lifetime in
+    /// [`Self::init`] and preserved across [`mark_tree_kept`] (which zeros `token`) so
+    /// `UvmPinRange` pins belong strictly to this tree instance and retiring a later tree
+    /// registered with the same RM `(client, handle)` token never releases a kept tree's pins.
+    pin_key: u64,
     owner: usize,
     gpu_id: u32,
     /// PCI incarnation token captured when this page tree was bound to `gpu_id`, so a
@@ -145,7 +146,7 @@ impl SysmemPageTree {
             keep_channel_mappings: false,
             hold: TreeHold::Normal,
             token: 0,
-            orig_token: 0,
+            pin_key: 0,
             owner: 0,
             gpu_id: 0,
             gpu_incarnation: 0,
@@ -223,7 +224,7 @@ impl SysmemPageTree {
         self.v1_big_shift = v1_shift;
         if let Some(root) = self.alloc_page(0) {
             self.token = token;
-            self.orig_token = token;
+            self.pin_key = alloc_tree_pin_key();
             self.owner = unsafe { *ptr::addr_of!(CURRENT_UVM_FILE) };
             self.gpu_id = raw_gpu_id;
             self.gpu_incarnation = if gpu_id.is_some() {
@@ -308,7 +309,7 @@ impl SysmemPageTree {
             self.dev = ptr::null_mut();
         }
         self.token = 0;
-        self.orig_token = 0;
+        self.pin_key = 0;
         self.gpu_id = 0;
         self.gpu_incarnation = 0;
         self.has_gpu_id = false;
@@ -771,8 +772,18 @@ fn v1_big_page_shift(_gpu_id: u32) -> Result<u8, ()> {
 }
 
 static mut PAGE_TREES: KernelVec<SysmemPageTree> = KernelVec::new();
+static NEXT_TREE_PIN_KEY: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(1);
 static HAS_KEPT_TREES: core::sync::atomic::AtomicBool =
     core::sync::atomic::AtomicBool::new(false);
+
+fn alloc_tree_pin_key() -> u64 {
+    loop {
+        let key = NEXT_TREE_PIN_KEY.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        if key != 0 {
+            return key;
+        }
+    }
+}
 
 /// Lock-free hint checked by `rmapi_node` when a GPU confirms quiescence so the UVM deferred
 /// drain worker is only woken when at least one `TreeHold::Kept` page tree exists.
@@ -1275,9 +1286,8 @@ impl SemaphorePoolTable {
         }
     }
 
-    /// Records confirmed `semaphore_pool_unmap_user` + TLB invalidation on `tree_idx`, freeing
-    /// a retained pool as soon as no pending tree remains.
-    fn confirm_unmap_on_tree(
+    /// Clears `tree_idx` from `pool_idx`'s pending set without freeing the pool yet.
+    fn clear_pending_tree(
         &mut self,
         pool_idx: usize,
         tree_idx: usize,
@@ -1297,6 +1307,17 @@ impl SemaphorePoolTable {
                 self.pools.as_mut_slice()[pool_idx].pending_tree_overflow_oom = false;
             }
         }
+    }
+
+    /// Records confirmed `semaphore_pool_unmap_user` + TLB invalidation on `tree_idx`, freeing
+    /// a retained pool as soon as no pending tree remains.
+    fn confirm_unmap_on_tree(
+        &mut self,
+        pool_idx: usize,
+        tree_idx: usize,
+        any_other_owner_tree_ge_64: bool,
+    ) {
+        self.clear_pending_tree(pool_idx, tree_idx, any_other_owner_tree_ge_64);
         let retained = self.pools.as_slice()[pool_idx].retained;
         if retained && !self.has_any_pending(pool_idx) {
             self.free_slot(pool_idx);
@@ -1489,16 +1510,16 @@ impl Backend for KernelUvmBackend {
                     mark_tree_kept(tree);
                     kept = true;
                 } else {
-                    let (gpu_id, gpu_inc, orig_token) =
-                        (tree.gpu_id, tree.gpu_incarnation, tree.orig_token);
+                    let (gpu_id, gpu_inc, pin_key) =
+                        (tree.gpu_id, tree.gpu_incarnation, tree.pin_key);
                     tree.destroy();
                     let any_active_ge_64 = trees.as_slice().iter().skip(64).any(|t| t.active);
-                    destroyed_info = Some((pos, gpu_id, gpu_inc, orig_token, any_active_ge_64));
+                    destroyed_info = Some((pos, gpu_id, gpu_inc, pin_key, any_active_ge_64));
                 }
             }
         }
-        if let Some((pos, gpu_id, gpu_inc, orig_token, any_active_ge_64)) = destroyed_info {
-            unsafe { rmapi_node::release_uvm_pins_for_va_space(gpu_id, gpu_inc, orig_token) };
+        if let Some((pos, gpu_id, gpu_inc, pin_key, any_active_ge_64)) = destroyed_info {
+            unsafe { rmapi_node::release_uvm_pins_for_va_space(gpu_id, gpu_inc, pin_key) };
             clear_destroyed_tree_bit(pos, any_active_ge_64);
         } else if kept {
             let _ = reclaim_kept_trees_locked();
@@ -1507,7 +1528,7 @@ impl Backend for KernelUvmBackend {
     }
 
     fn try_retire_gpu_va_space(&mut self, gpu_va_space: u64) -> Result<bool, Unavailable> {
-        let (pos, gpu_id, gpu_inc, orig_token, any_active_ge_64) = {
+        let (pos, gpu_id, gpu_inc, pin_key, any_active_ge_64) = {
             let trees = unsafe { &mut *ptr::addr_of_mut!(PAGE_TREES) };
             let Some(pos) = trees
                 .iter()
@@ -1528,13 +1549,12 @@ impl Backend for KernelUvmBackend {
             if !unsafe { flush_tree_tlb(tree) } {
                 return Ok(false);
             }
-            let (gpu_id, gpu_inc, orig_token) =
-                (tree.gpu_id, tree.gpu_incarnation, tree.orig_token);
+            let (gpu_id, gpu_inc, pin_key) = (tree.gpu_id, tree.gpu_incarnation, tree.pin_key);
             tree.destroy();
             let any_active_ge_64 = trees.as_slice().iter().skip(64).any(|t| t.active);
-            (pos, gpu_id, gpu_inc, orig_token, any_active_ge_64)
+            (pos, gpu_id, gpu_inc, pin_key, any_active_ge_64)
         };
-        unsafe { rmapi_node::release_uvm_pins_for_va_space(gpu_id, gpu_inc, orig_token) };
+        unsafe { rmapi_node::release_uvm_pins_for_va_space(gpu_id, gpu_inc, pin_key) };
         clear_destroyed_tree_bit(pos, any_active_ge_64);
         Ok(true)
     }
@@ -1581,7 +1601,7 @@ impl Backend for KernelUvmBackend {
             rmapi_node::commit_uvm_external_pin_for_kept_va_space(
                 tree.gpu_id,
                 tree.gpu_incarnation,
-                gpu_va_space,
+                tree.pin_key,
                 base,
                 length,
                 memory_client,
@@ -1859,7 +1879,7 @@ impl Backend for KernelUvmBackend {
                     pin_res,
                     tree.gpu_id,
                     tree.gpu_incarnation,
-                    gpu_va_space,
+                    tree.pin_key,
                     base,
                     length,
                     memory.client,
@@ -1945,7 +1965,7 @@ impl Backend for KernelUvmBackend {
                 pin_res,
                 tree.gpu_id,
                 tree.gpu_incarnation,
-                gpu_va_space,
+                tree.pin_key,
                 base,
                 length,
                 memory.client,
@@ -1986,7 +2006,7 @@ impl Backend for KernelUvmBackend {
                             res,
                             tree.gpu_id,
                             tree.gpu_incarnation,
-                            gpu_va_space,
+                            tree.pin_key,
                             base,
                             length,
                             memory_client,
@@ -2007,14 +2027,14 @@ impl Backend for KernelUvmBackend {
                 unsafe { rmapi_node::release_uvm_quarantine_pin(res) };
             }
             // Confirming this range's unmap + TLB invalidation releases ONLY quarantine pins
-            // previously committed for this exact `(gpu_id, gpu_incarnation, gpu_va_space, base,
+            // previously committed for this exact `(gpu_id, gpu_incarnation, tree.pin_key, base,
             // length)` range, without disturbing pins held by sibling ranges sharing the same
-            // backing.
+            // backing or kept trees that previously used the same RM token.
             unsafe {
                 rmapi_node::release_uvm_quarantine_pins_for_range(
                     tree.gpu_id,
                     tree.gpu_incarnation,
-                    gpu_va_space,
+                    tree.pin_key,
                     base,
                     length,
                 );
@@ -2458,18 +2478,61 @@ impl Backend for KernelUvmBackend {
 
     fn semaphore_pool_free(&mut self, base: u64) -> Result<bool, Unavailable> {
         let owner = unsafe { *ptr::addr_of!(CURRENT_UVM_FILE) };
-        let trees = unsafe { &*ptr::addr_of!(PAGE_TREES) };
+        let trees = unsafe { &mut *ptr::addr_of_mut!(PAGE_TREES) };
         let table = unsafe { &mut *ptr::addr_of_mut!(SEM_POOLS) };
         let Some(pool_idx) = table.find_live_pool(owner, base) else {
             return Ok(false);
         };
-        // A held or kept page tree (`hold_gpu_va_space`, `keep_gpu_va_space`) or a tree whose
-        // rollback invalidation did not confirm may still map the pool: retain its backing keyed
-        // to those exact trees (both `< 64` and `>= 64`) and free automatically once every one
-        // confirms unmap or retires.
-        for (idx, tree) in trees.iter().enumerate() {
-            if tree.active && tree.owner == owner && tree.hold.keeps_memory() {
+        let length = table.pools.as_slice()[pool_idx].length;
+        // Account for EVERY active page tree of `owner` before releasing semaphore backing:
+        // - Held/kept trees (`hold_gpu_va_space`, `keep_gpu_va_space`) are never unmapped while
+        //   active; record them as pending so backing stays alive until they retire.
+        // - Non-held trees that map this pool (or already owe invalidation) are unmapped and
+        //   TLB-flushed now; only confirmed invalidation clears their dependency, while any
+        //   unconfirmed flush records the tree as pending so retiring a held sibling tree can
+        //   never free backing still reachable through an un-invalidated non-held tree.
+        for idx in 0..trees.len() {
+            let (is_owner, keeps_memory) = {
+                let tree = &trees.as_slice()[idx];
+                (tree.active && tree.owner == owner, tree.hold.keeps_memory())
+            };
+            if !is_owner {
+                continue;
+            }
+            if keeps_memory {
                 table.record_pending_tree(pool_idx, idx);
+                continue;
+            }
+            let was_pending = table.has_exact_pending_tree(pool_idx, idx)
+                || (idx >= 64 && table.pools.as_slice()[pool_idx].pending_tree_overflow_oom);
+            let mut had_mapped = false;
+            let flushed = {
+                let tree = &mut trees.as_mut_slice()[idx];
+                for i in 0..(length / PAGE_4K) {
+                    let va = base + i * PAGE_4K;
+                    if tree.read_pte_4k_raw(va).is_some_and(|pte| pte != 0) {
+                        had_mapped = true;
+                    }
+                    tree.unmap_page_4k(va);
+                }
+                if had_mapped || was_pending {
+                    unsafe { flush_tree_tlb(tree) }
+                } else {
+                    true
+                }
+            };
+            if had_mapped || was_pending {
+                if flushed {
+                    let any_other_owner_tree_ge_64 = trees
+                        .as_slice()
+                        .iter()
+                        .enumerate()
+                        .skip(64)
+                        .any(|(i, t)| i != idx && t.active && t.owner == owner);
+                    table.clear_pending_tree(pool_idx, idx, any_other_owner_tree_ge_64);
+                } else {
+                    table.record_pending_tree(pool_idx, idx);
+                }
             }
         }
         if !table.has_any_pending(pool_idx) {
@@ -2478,7 +2541,7 @@ impl Backend for KernelUvmBackend {
         }
         table.pools.as_mut_slice()[pool_idx].retained = true;
         let overflow_oom = table.pools.as_slice()[pool_idx].pending_tree_overflow_oom;
-        let retained_on_attached = trees.iter().enumerate().any(|(idx, tree)| {
+        let retained_on_attached = trees.as_slice().iter().enumerate().any(|(idx, tree)| {
             tree.active
                 && tree.owner == owner
                 && tree.token != 0
@@ -2487,24 +2550,36 @@ impl Backend for KernelUvmBackend {
         Ok(retained_on_attached)
     }
 
-    fn semaphore_pool_held_on_va_space(&self, base: u64, gpu_va_space: u64) -> bool {
+    fn semaphore_pool_retention_on_va_space(
+        &self,
+        base: u64,
+        gpu_va_space: u64,
+    ) -> SemaphorePoolRetention {
         let owner = unsafe { *ptr::addr_of!(CURRENT_UVM_FILE) };
         let trees = unsafe { &*ptr::addr_of!(PAGE_TREES) };
         let Some(tree_idx) = trees
             .iter()
             .position(|t| t.active && t.token == gpu_va_space)
         else {
-            return false;
+            return SemaphorePoolRetention::None;
         };
         let table = unsafe { &*ptr::addr_of!(SEM_POOLS) };
-        table.pools.iter().enumerate().any(|(pool_idx, p)| {
+        let is_pending = table.pools.iter().enumerate().any(|(pool_idx, p)| {
             p.active
                 && p.retained
                 && p.owner == owner
                 && p.base == base
                 && (table.has_exact_pending_tree(pool_idx, tree_idx)
                     || (tree_idx >= 64 && p.pending_tree_overflow_oom))
-        })
+        });
+        if !is_pending {
+            return SemaphorePoolRetention::None;
+        }
+        if trees.as_slice()[tree_idx].hold.keeps_memory() {
+            SemaphorePoolRetention::Held
+        } else {
+            SemaphorePoolRetention::PendingUnmap
+        }
     }
 
     fn semaphore_pool_retain(
@@ -3040,13 +3115,13 @@ fn reclaim_kept_trees_locked() -> bool {
                     tree.has_gpu_id,
                     tree.gpu_id,
                     tree.gpu_incarnation,
-                    tree.orig_token,
+                    tree.pin_key,
                 ))
             } else {
                 None
             }
         };
-        let Some((has_gpu_id, gpu_id, gpu_incarnation, orig_token)) = reclaim_info else {
+        let Some((has_gpu_id, gpu_id, gpu_incarnation, pin_key)) = reclaim_info else {
             continue;
         };
         let quiesced = has_gpu_id
@@ -3055,7 +3130,7 @@ fn reclaim_kept_trees_locked() -> bool {
         if quiesced {
             trees.as_mut_slice()[idx].destroy();
             unsafe {
-                rmapi_node::release_uvm_pins_for_va_space(gpu_id, gpu_incarnation, orig_token);
+                rmapi_node::release_uvm_pins_for_va_space(gpu_id, gpu_incarnation, pin_key);
             }
             let any_active_ge_64 = trees.as_slice().iter().skip(64).any(|t| t.active);
             clear_destroyed_tree_bit(idx, any_active_ge_64);
@@ -3630,7 +3705,7 @@ pub unsafe extern "C" fn nv_rs_uvm_file_release(file: *mut UvmFile) {
                         rmapi_node::set_vaspace_page_directory(client, handle, None) == status::OK;
                     let tree = &mut trees.as_mut_slice()[idx];
                     if unset_ok && flush_tree_tlb(tree) {
-                        let info = (tree.gpu_id, tree.gpu_incarnation, tree.orig_token);
+                        let info = (tree.gpu_id, tree.gpu_incarnation, tree.pin_key);
                         tree.destroy();
                         Some(info)
                     } else {
@@ -3639,8 +3714,8 @@ pub unsafe extern "C" fn nv_rs_uvm_file_release(file: *mut UvmFile) {
                         None
                     }
                 };
-                if let Some((gpu_id, gpu_inc, orig_token)) = destroyed_info {
-                    rmapi_node::release_uvm_pins_for_va_space(gpu_id, gpu_inc, orig_token);
+                if let Some((gpu_id, gpu_inc, pin_key)) = destroyed_info {
+                    rmapi_node::release_uvm_pins_for_va_space(gpu_id, gpu_inc, pin_key);
                     let any_active_ge_64 = trees.as_slice().iter().skip(64).any(|t| t.active);
                     clear_destroyed_tree_bit(idx, any_active_ge_64);
                 } else {

@@ -61,6 +61,8 @@ pub(super) struct RecordingEngine {
     pub fail_extra: Option<(&'static str, NvStatus)>,
     /// Optional per-group failure for `preempt_group(group == target)`.
     pub fail_preempt_group: Option<(u32, NvStatus)>,
+    /// Optional per-channel failure for `disable(channel == target)`.
+    pub fail_disable_channel: Option<(u32, NvStatus)>,
     pub scrub_rebuild_runlist: Option<u32>,
     pub runlist_prefix: usize,
     pub timeslice: Option<(u8, u8)>,
@@ -93,6 +95,7 @@ impl Default for RecordingEngine {
             fail: None,
             fail_extra: None,
             fail_preempt_group: None,
+            fail_disable_channel: None,
             scrub_rebuild_runlist: None,
             runlist_prefix: 0,
             timeslice: None,
@@ -282,6 +285,11 @@ impl Engine for RecordingEngine {
     }
     fn disable(&mut self, _: u32, channel: u32) -> NvStatus {
         self.log.push(format!("disable ch={channel:x}"));
+        if let Some((target, status)) = self.fail_disable_channel {
+            if target == channel {
+                return status;
+            }
+        }
         self.result("disable")
     }
     fn channel_idle(&mut self, _: u32, channel: u32) {
@@ -7698,6 +7706,358 @@ fn schedule_rollback_unbind_and_disable_failure_retains_flag_3b0_channel_until_r
     assert!(
         disable_pos < unbind_pos && unbind_pos < free_pos,
         "expected disable -> unbind -> instance-free order: {:?}",
+        world.engine.log
+    );
+}
+
+#[test]
+fn schedule_retries_failed_rollback_disable_before_submit_only_retry() {
+    let mut world = World::new();
+    let client = world.client;
+    const TSG_H: u32 = 0x5c00_2500;
+    const CH_A: u32 = 0x5c00_2501;
+    const TSG2_H: u32 = 0x5c00_2510;
+    const CH_1: u32 = 0x5c00_2511;
+    const CH_2: u32 = 0x5c00_2512;
+    const TSG3_H: u32 = 0x5c00_2520;
+    const CH_3: u32 = 0x5c00_2521;
+
+    // 1. Single channel with `disables == 1` (e.g. after RC recovery):
+    //    `[1, 0, 0]` consumes `disables` and enables the channel, then fails runlist prep and
+    //    rollback `engine.disable` fails -> `enabled = true`, `rollback_disable_pending = true`,
+    //    `disables = 1`. A subsequent `[1, 0, 1]` submit-only retry MUST confirm `engine.disable`
+    //    before submitting and abort cleanly while `disable` keeps failing.
+    assert_eq!(
+        world
+            .alloc(
+                DEVICE,
+                TSG_H,
+                channel::CLASS_GROUP,
+                &group_params(0, SPACE, channel::ENGINE_COPY0 + 2),
+            )
+            .0,
+        0
+    );
+    assert_eq!(
+        world
+            .channel(TSG_H, CH_A, &ChannelParams::workload(0, NOTIFIER, 0))
+            .0,
+        0
+    );
+    assert!(world
+        .node
+        .classes
+        .channels
+        .set_context_bound(client, CH_A, true));
+    assert_eq!(world.control(TSG_H, channel::CMD_SCHEDULE, &[1, 0, 0]).0, 0);
+    let ch_a_id = world.id(CH_A);
+    let ch_a_inst = world
+        .node
+        .classes
+        .channels
+        .channel(client, CH_A)
+        .unwrap()
+        .instance
+        .address;
+    assert!(world
+        .node
+        .classes
+        .channels
+        .rc_recover_by_instance(&mut world.engine, &mut world.os, GPU, ch_a_inst, 31, 1)
+        .is_some());
+    {
+        let ch = world.node.classes.channels.channel(client, CH_A).unwrap();
+        assert_eq!(ch.disables, 1);
+        assert!(!ch.enabled);
+        assert!(!ch.rollback_disable_pending);
+    }
+
+    world.engine.fail = Some(("runlist-begin", status::TIMEOUT));
+    world.engine.fail_extra = Some(("disable", status::TIMEOUT));
+    world.engine.take();
+    assert_eq!(
+        world.control(TSG_H, channel::CMD_SCHEDULE, &[1, 0, 0]).0,
+        status::TIMEOUT.0
+    );
+    {
+        let ch = world.node.classes.channels.channel(client, CH_A).unwrap();
+        assert_eq!(ch.disables, 1, "rollback must restore disable refcount");
+        assert!(ch.enabled, "failed rollback disable leaves hw enabled");
+        assert!(
+            ch.rollback_disable_pending,
+            "failed rollback disable must record rollback_disable_pending"
+        );
+        assert!(!ch.on_runlist);
+    }
+
+    // While `disable` still times out, `[1, 0, 1]` MUST fail without submitting the runlist.
+    world.engine.fail = Some(("disable", status::TIMEOUT));
+    world.engine.fail_extra = None;
+    world.engine.take();
+    assert_eq!(
+        world.control(TSG_H, channel::CMD_SCHEDULE, &[1, 0, 1]).0,
+        status::TIMEOUT.0
+    );
+    assert!(
+        world
+            .engine
+            .log
+            .iter()
+            .any(|e| e == &format!("disable ch={ch_a_id:x}")),
+        "submit-only retry must retry failed rollback disable: {:?}",
+        world.engine.log
+    );
+    assert!(
+        !world
+            .engine
+            .log
+            .iter()
+            .any(|e| e.starts_with("runlist-submit")),
+        "failed disable retry must abort before submitting runlist: {:?}",
+        world.engine.log
+    );
+    {
+        let ch = world.node.classes.channels.channel(client, CH_A).unwrap();
+        assert_eq!(ch.disables, 1);
+        assert!(ch.enabled);
+        assert!(ch.rollback_disable_pending);
+        assert!(!ch.on_runlist);
+    }
+
+    // Once `disable` succeeds, `[1, 0, 1]` confirms disable BEFORE submitting, leaving
+    // `enabled = false`, `rollback_disable_pending = false`, `disables = 1`.
+    world.engine.fail = None;
+    world.engine.take();
+    assert_eq!(world.control(TSG_H, channel::CMD_SCHEDULE, &[1, 0, 1]).0, 0);
+    let dis_pos = world
+        .engine
+        .log
+        .iter()
+        .position(|e| e == &format!("disable ch={ch_a_id:x}"))
+        .expect("submit-only retry must confirm disable");
+    let sub_pos = world
+        .engine
+        .log
+        .iter()
+        .position(|e| e.starts_with("runlist-submit"))
+        .expect("submit-only retry must submit runlist after confirmed disable");
+    assert!(
+        dis_pos < sub_pos,
+        "disable confirmation must precede runlist submission: {:?}",
+        world.engine.log
+    );
+    {
+        let ch = world.node.classes.channels.channel(client, CH_A).unwrap();
+        assert_eq!(ch.disables, 1);
+        assert!(!ch.enabled);
+        assert!(!ch.rollback_disable_pending);
+        assert!(ch.bound && ch.on_runlist);
+    }
+
+    // 2. Partial failure across 2 channels in one TSG: CH_1 disable succeeds while CH_2 times out;
+    //    CH_1 clears `rollback_disable_pending`/`enabled`, CH_2 keeps it, runlist is NOT submitted,
+    //    and once CH_2's fault clears the retry disables only CH_2 before submitting.
+    assert_eq!(
+        world
+            .alloc(
+                DEVICE,
+                TSG2_H,
+                channel::CLASS_GROUP,
+                &group_params(0, SPACE, channel::ENGINE_COPY0 + 2),
+            )
+            .0,
+        0
+    );
+    assert_eq!(
+        world
+            .channel(TSG2_H, CH_1, &ChannelParams::workload(1, NOTIFIER, 0))
+            .0,
+        0
+    );
+    assert_eq!(
+        world
+            .channel(TSG2_H, CH_2, &ChannelParams::workload(2, NOTIFIER, 0))
+            .0,
+        0
+    );
+    assert!(world
+        .node
+        .classes
+        .channels
+        .set_context_bound(client, CH_1, true));
+    assert!(world
+        .node
+        .classes
+        .channels
+        .set_context_bound(client, CH_2, true));
+    let ch_1_id = world.id(CH_1);
+    let ch_2_id = world.id(CH_2);
+    assert_eq!(
+        world.control(TSG2_H, channel::CMD_SCHEDULE, &[1, 0, 0]).0,
+        0
+    );
+    let ch_1_inst = world
+        .node
+        .classes
+        .channels
+        .channel(client, CH_1)
+        .unwrap()
+        .instance
+        .address;
+    assert!(world
+        .node
+        .classes
+        .channels
+        .rc_recover_by_instance(&mut world.engine, &mut world.os, GPU, ch_1_inst, 31, 1)
+        .is_some());
+
+    world.engine.fail = Some(("runlist-begin", status::TIMEOUT));
+    world.engine.fail_extra = Some(("disable", status::TIMEOUT));
+    world.engine.take();
+    assert_eq!(
+        world.control(TSG2_H, channel::CMD_SCHEDULE, &[1, 0, 0]).0,
+        status::TIMEOUT.0
+    );
+    assert!(
+        world
+            .node
+            .classes
+            .channels
+            .channel(client, CH_1)
+            .unwrap()
+            .rollback_disable_pending
+    );
+    assert!(
+        world
+            .node
+            .classes
+            .channels
+            .channel(client, CH_2)
+            .unwrap()
+            .rollback_disable_pending
+    );
+
+    world.engine.fail = None;
+    world.engine.fail_extra = None;
+    world.engine.fail_disable_channel = Some((ch_2_id, status::TIMEOUT));
+    world.engine.take();
+    assert_eq!(
+        world.control(TSG2_H, channel::CMD_SCHEDULE, &[1, 0, 1]).0,
+        status::TIMEOUT.0
+    );
+    assert!(
+        !world
+            .engine
+            .log
+            .iter()
+            .any(|e| e.starts_with("runlist-submit")),
+        "partial disable failure must not submit runlist: {:?}",
+        world.engine.log
+    );
+    {
+        let c1 = world.node.classes.channels.channel(client, CH_1).unwrap();
+        let c2 = world.node.classes.channels.channel(client, CH_2).unwrap();
+        assert!(!c1.enabled && !c1.rollback_disable_pending && c1.disables == 1);
+        assert!(c2.enabled && c2.rollback_disable_pending && c2.disables == 1);
+    }
+
+    world.engine.fail_disable_channel = None;
+    world.engine.take();
+    assert_eq!(
+        world.control(TSG2_H, channel::CMD_SCHEDULE, &[1, 0, 1]).0,
+        0
+    );
+    assert!(
+        !world
+            .engine
+            .log
+            .iter()
+            .any(|e| e == &format!("disable ch={ch_1_id:x}")),
+        "already-confirmed CH_1 must not be disabled twice: {:?}",
+        world.engine.log
+    );
+    assert!(
+        world
+            .engine
+            .log
+            .iter()
+            .any(|e| e == &format!("disable ch={ch_2_id:x}")),
+        "pending CH_2 must be disabled before submit: {:?}",
+        world.engine.log
+    );
+    {
+        let c1 = world.node.classes.channels.channel(client, CH_1).unwrap();
+        let c2 = world.node.classes.channels.channel(client, CH_2).unwrap();
+        assert!(!c1.enabled && !c1.rollback_disable_pending && c1.disables == 1);
+        assert!(!c2.enabled && !c2.rollback_disable_pending && c2.disables == 1);
+    }
+
+    // 3. Existing retry path is preserved when rollback `disable` succeeds cleanly.
+    assert_eq!(
+        world
+            .alloc(
+                DEVICE,
+                TSG3_H,
+                channel::CLASS_GROUP,
+                &group_params(0, SPACE, channel::ENGINE_COPY0 + 2),
+            )
+            .0,
+        0
+    );
+    assert_eq!(
+        world
+            .channel(TSG3_H, CH_3, &ChannelParams::workload(3, NOTIFIER, 0))
+            .0,
+        0
+    );
+    assert!(world
+        .node
+        .classes
+        .channels
+        .set_context_bound(client, CH_3, true));
+    let ch_3_id = world.id(CH_3);
+    assert_eq!(
+        world.control(TSG3_H, channel::CMD_SCHEDULE, &[1, 0, 0]).0,
+        0
+    );
+    let ch_3_inst = world
+        .node
+        .classes
+        .channels
+        .channel(client, CH_3)
+        .unwrap()
+        .instance
+        .address;
+    assert!(world
+        .node
+        .classes
+        .channels
+        .rc_recover_by_instance(&mut world.engine, &mut world.os, GPU, ch_3_inst, 31, 1)
+        .is_some());
+
+    world.engine.fail = Some(("runlist-begin", status::TIMEOUT));
+    world.engine.take();
+    assert_eq!(
+        world.control(TSG3_H, channel::CMD_SCHEDULE, &[1, 0, 0]).0,
+        status::TIMEOUT.0
+    );
+    {
+        let c3 = world.node.classes.channels.channel(client, CH_3).unwrap();
+        assert!(!c3.enabled && !c3.rollback_disable_pending && c3.disables == 1);
+    }
+    world.engine.fail = None;
+    world.engine.take();
+    assert_eq!(
+        world.control(TSG3_H, channel::CMD_SCHEDULE, &[1, 0, 1]).0,
+        0
+    );
+    assert!(
+        !world
+            .engine
+            .log
+            .iter()
+            .any(|e| e == &format!("disable ch={ch_3_id:x}")),
+        "clean rollback must not emit an extra disable on submit-only retry: {:?}",
         world.engine.log
     );
 }

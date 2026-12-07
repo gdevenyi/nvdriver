@@ -315,6 +315,19 @@ pub enum SemaphorePoolMapOutcome {
     FailedRollbackUnconfirmed(NvStatus),
 }
 
+/// Retention classification for an attached GPU VA space queried by
+/// [`Backend::semaphore_pool_retention_on_va_space`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SemaphorePoolRetention {
+    /// This VA space holds no remaining backing dependency on the pool.
+    None,
+    /// This VA space is held (e.g. unstopped channel) and must not be unmapped until detach.
+    Held,
+    /// This non-held VA space had an unconfirmed unmap/TLB flush and must retry
+    /// `semaphore_pool_unmap_user` on cleanup, overlapping allocation, or detach.
+    PendingUnmap,
+}
+
 /// The GPU- and RM-facing half of the module. Method comments name the calls of the stock
 /// module each one stands for; see `analysis/closed-driver-580/uvm.md` for their effects.
 pub trait Backend {
@@ -477,14 +490,21 @@ pub trait Backend {
     ) -> Result<(), Unavailable>;
     /// `uvm_mem_map_cpu_user` from the `mmap` handler.
     fn semaphore_pool_map_cpu(&mut self, base: u64) -> Result<NvStatus, Unavailable>;
-    /// `uvm_mem_free`. While a GPU VA space of the file is held or kept
-    /// (`hold_gpu_va_space`, `keep_gpu_va_space`), the pool stays allocated instead.
+    /// `uvm_mem_free`. Unmaps non-held trees and confirms TLB invalidation before releasing their
+    /// backing dependency; any held/kept tree (`hold_gpu_va_space`, `keep_gpu_va_space`) or
+    /// non-held tree whose unmap invalidation did not confirm keeps the pool allocated until
+    /// every pending tree confirms unmap or retires.
     /// Returns `Ok(true)` when the pool was retained on at least one still-attached (non-kept)
-    /// GPU VA space so the caller keeps the VA span reserved until those VA spaces detach.
+    /// GPU VA space so the caller keeps the VA span reserved until resolved.
     fn semaphore_pool_free(&mut self, base: u64) -> Result<bool, Unavailable>;
-    /// Returns `true` when `gpu_va_space` still has a retained semaphore pool pending at `base`.
-    fn semaphore_pool_held_on_va_space(&self, _base: u64, _gpu_va_space: u64) -> bool {
-        false
+    /// Classifies why `gpu_va_space` still has a retained semaphore pool pending at `base`
+    /// (`Held` vs `PendingUnmap`, or `None`).
+    fn semaphore_pool_retention_on_va_space(
+        &self,
+        _base: u64,
+        _gpu_va_space: u64,
+    ) -> SemaphorePoolRetention {
+        SemaphorePoolRetention::None
     }
     /// Retains a semaphore pool's backing pages keyed to the GPU VA-space trees in
     /// `pending_trees` that still owe unmap/invalidation or retirement confirmation. Once
@@ -1890,13 +1910,14 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
             } => return Ok(status::INVALID_ARGUMENT),
             RangeKind::SemaphorePool { .. } => {
                 if backend.semaphore_pool_free(base)? {
-                    let held_gpus = self.attached_held_gpus_for_pool(backend, base);
-                    if held_gpus != 0 {
+                    let (pending_gpus, held_gpus) =
+                        self.attached_retained_gpus_for_pool(backend, base);
+                    if pending_gpus != 0 || held_gpus != 0 {
                         self.ranges[index] = Some(Range {
                             start: base,
                             end: base + length - 1,
                             kind: RangeKind::RetainedSemaphorePool {
-                                pending_gpus: 0,
+                                pending_gpus,
                                 held_gpus,
                             },
                         });
@@ -2177,25 +2198,29 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
         }
     }
 
-    /// Computes the bitmask of attached GPU VA spaces holding a retained semaphore pool at
-    /// `base` (falling back to all attached GPU VA spaces if the backend reported active
-    /// retention without identifying a specific VA space).
-    fn attached_held_gpus_for_pool(&self, backend: &impl Backend, base: u64) -> u32 {
+    /// Classifies attached GPU VA spaces holding a retained semaphore pool at `base` into
+    /// `(pending_gpus, held_gpus)` (`PendingUnmap` -> `pending_gpus`, `Held` -> `held_gpus`),
+    /// falling back fail-closed to `(0, all_attached)` if the backend reported active retention
+    /// without identifying a specific attached VA space.
+    fn attached_retained_gpus_for_pool(&self, backend: &impl Backend, base: u64) -> (u32, u32) {
+        let mut pending_gpus = 0u32;
         let mut held_gpus = 0u32;
         let mut all_attached = 0u32;
         for gpu in self.gpus.iter().flatten() {
             if let Some(token) = gpu.va_space {
                 let bit = 1u32 << gpu.properties.id;
                 all_attached |= bit;
-                if backend.semaphore_pool_held_on_va_space(base, token) {
-                    held_gpus |= bit;
+                match backend.semaphore_pool_retention_on_va_space(base, token) {
+                    SemaphorePoolRetention::PendingUnmap => pending_gpus |= bit,
+                    SemaphorePoolRetention::Held => held_gpus |= bit,
+                    SemaphorePoolRetention::None => {}
                 }
             }
         }
-        if held_gpus != 0 {
-            held_gpus
+        if pending_gpus != 0 || held_gpus != 0 {
+            (pending_gpus, held_gpus)
         } else {
-            all_attached
+            (0, all_attached)
         }
     }
 
@@ -2244,13 +2269,13 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
         }
         if pending_gpus == 0 {
             if backend.semaphore_pool_free(base)? {
-                let held_gpus = self.attached_held_gpus_for_pool(backend, base);
-                if held_gpus != 0 {
+                let (ret_pending, held_gpus) = self.attached_retained_gpus_for_pool(backend, base);
+                if ret_pending != 0 || held_gpus != 0 {
                     self.ranges[index] = Some(Range {
                         start: base,
                         end: base + length - 1,
                         kind: RangeKind::RetainedSemaphorePool {
-                            pending_gpus: 0,
+                            pending_gpus: ret_pending,
                             held_gpus,
                         },
                     });

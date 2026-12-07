@@ -8737,4 +8737,181 @@ mod tests {
         assert!(!table.has_quarantined_dma_for_gpu(gpu_id));
         assert_eq!(os.freed_tokens, std::vec![pages]);
     }
+
+    #[test]
+    fn retiring_second_tree_with_distinct_pin_key_preserves_kept_tree_pins() {
+        struct TrackOs {
+            freed_tokens: std::vec::Vec<OsToken>,
+        }
+        impl OsMemory for TrackOs {
+            fn alloc_pages(
+                &mut self,
+                _: u32,
+                _: u64,
+                _: u64,
+                _: bool,
+                _: u32,
+                _: i32,
+            ) -> Result<OsToken, NvStatus> {
+                Err(status::NOT_SUPPORTED)
+            }
+            fn free_pages(&mut self, _: u32, pages: OsToken, _: u64, _: bool, _: u32) {
+                self.freed_tokens.push(pages);
+            }
+            fn kernel_map(&mut self, _: u32, _: OsToken, _: u64) -> Result<(), NvStatus> {
+                Err(status::NOT_SUPPORTED)
+            }
+            fn kernel_unmap(&mut self, _: u32, _: OsToken) {}
+            fn user_map(
+                &mut self,
+                _: OsToken,
+                _: u64,
+                _: u32,
+                _: u64,
+                _: u32,
+            ) -> Result<u64, NvStatus> {
+                Err(status::NOT_SUPPORTED)
+            }
+            fn user_unmap(&mut self, _: OsToken, _: u64) {}
+            fn match_offset(&mut self, _: OsToken, _: u64) -> Option<u64> {
+                None
+            }
+            fn add_context(&mut self, _: &MappingContext) -> NvStatus {
+                status::NOT_SUPPORTED
+            }
+            fn lock_user_pages(&mut self, _: u64, _: u64, _: bool) -> Result<OsToken, NvStatus> {
+                Err(status::NOT_SUPPORTED)
+            }
+            fn unlock_user_pages(&mut self, _: OsToken, _: u64, _: bool) {}
+            fn lookup_user_io(&mut self, _: u64, _: u64) -> NvStatus {
+                status::NOT_SUPPORTED
+            }
+            fn register_user_pages(
+                &mut self,
+                _: u32,
+                _: OsToken,
+                _: u64,
+                _: bool,
+            ) -> Result<OsToken, NvStatus> {
+                Err(status::NOT_SUPPORTED)
+            }
+            fn unregister_user_pages(&mut self, _: u32, _: OsToken, _: u64) {}
+            fn reserve_page_tables(&mut self, _: u32, _: u64, _: u64) -> NvStatus {
+                status::NOT_SUPPORTED
+            }
+            fn flush_gpu_cache(&mut self, _: u32) {}
+            fn map_video(&mut self, _: u32, _: u64, _: u64, _: i32) -> Result<u64, NvStatus> {
+                Err(status::NOT_SUPPORTED)
+            }
+            fn unmap_video(&mut self, _: u32, _: u64) {}
+        }
+
+        let mut table: Table = Table::new();
+        let gpu_id = 0x300u32;
+        let inc = 42u64;
+        // Distinct per-tree pin keys allocated for two SysmemPageTree lifetimes that shared the
+        // same RM `(client, handle)` VA-space token after the first tree became `TreeHold::Kept`.
+        let kept_tree_key = 1u64;
+        let second_tree_key = 2u64;
+        let kept_pages: OsToken = 0xdead_1111;
+        let second_pages: OsToken = 0xdead_2222;
+        let kept_obj = Object {
+            client: 1,
+            handle: 0x41,
+            gpu: gpu_id,
+            size: 0x2000,
+            backing: Backing::System {
+                pages: kept_pages,
+                contiguous: true,
+                cache: 0,
+                gpu_cacheable: false,
+                kernel_mapped: false,
+                shared: false,
+            },
+            p2p: 0,
+            duped: false,
+        };
+        let second_obj = Object {
+            client: 1,
+            handle: 0x42,
+            gpu: gpu_id,
+            size: 0x2000,
+            backing: Backing::System {
+                pages: second_pages,
+                contiguous: true,
+                cache: 0,
+                gpu_cacheable: false,
+                kernel_mapped: false,
+                shared: false,
+            },
+            p2p: 0,
+            duped: false,
+        };
+        table.insert(kept_obj).unwrap();
+        table.insert(second_obj).unwrap();
+
+        // Both trees map and quarantine external backing at the exact same GPU VA on `(gpu_id, inc)`.
+        let res1 = table.reserve_dma_quarantine_pins(1).unwrap();
+        table.pin_object_for_uvm_live_mapping_incarnation(
+            gpu_id,
+            inc,
+            false,
+            UvmPinRange {
+                gpu_va_space: kept_tree_key,
+                base: 0x1000_0000,
+                length: 0x2000,
+            },
+            kept_obj,
+            res1,
+        );
+        let res2 = table.reserve_dma_quarantine_pins(1).unwrap();
+        table.pin_object_for_uvm_live_mapping_incarnation(
+            gpu_id,
+            inc,
+            false,
+            UvmPinRange {
+                gpu_va_space: second_tree_key,
+                base: 0x1000_0000,
+                length: 0x2000,
+            },
+            second_obj,
+            res2,
+        );
+        assert!(table.promote_uvm_external_range_for_kept_va_space(
+            gpu_id,
+            inc,
+            false,
+            kept_tree_key,
+            0x1000_0000,
+            0x2000,
+            1,
+            0x41,
+        ));
+        let _ = table.remove(1, 0x41);
+        let _ = table.remove(1, 0x42);
+
+        // Retiring the second tree (and even unmapping the identical VA range on it) MUST free
+        // ONLY `second_pages` while keeping `kept_pages` pinned for the kept tree.
+        let mut os = TrackOs {
+            freed_tokens: std::vec::Vec::new(),
+        };
+        table.release_uvm_quarantine_pins_for_range_incarnation(
+            gpu_id,
+            inc,
+            second_tree_key,
+            0x1000_0000,
+            0x2000,
+            &mut os,
+        );
+        table.release_uvm_pins_for_va_space(gpu_id, inc, second_tree_key, &mut os);
+        assert_eq!(os.freed_tokens, std::vec![second_pages]);
+        assert!(table.has_backing_ref(kept_obj.gpu, kept_obj.backing));
+        assert!(table.has_quarantined_dma_for_gpu(gpu_id));
+
+        // Only retiring the kept tree itself releases `kept_pages`.
+        table.release_uvm_pins_for_va_space(gpu_id, inc, kept_tree_key, &mut os);
+        assert_eq!(os.freed_tokens, std::vec![second_pages, kept_pages]);
+        assert!(!table.has_backing_ref(kept_obj.gpu, kept_obj.backing));
+        assert!(!table.has_quarantined_dma_for_gpu(gpu_id));
+    }
 }

@@ -506,17 +506,20 @@ static bool nv_rs_freeze_and_retire_unbound_slot_locked(int idx, struct pci_dev 
 /* Attempts to finish UVM backing release and retire unbound slot `idx` after RMAPI has
  * confirmed quiescence (`qrc > 0`) for `(gpu_id, incarnation)`.
  * Caller MUST hold `nv_rs_unbound_uvm_work_lock` and MUST NOT hold `nv_rs_unbound_uvm_lock`.
+ * `probing_replacement` is true ONLY when called directly from a distinct replacement GPU's
+ * probe reconciliation; otherwise this helper decides under `nv_rs_unbound_uvm_lock` at the
+ * moment of UVM refusal whether a distinct replacement is currently waiting in
+ * `nv_rs_deferred_probes`, avoiding any stale pre-lock decision.
  * Returns true if slot `idx` was retired (either UVM acknowledged release, UVM already
- * permanently froze `(uuid, incarnation)`, or `freeze_on_refusal` was requested for a
- * distinct replacement device and we completed freeze+retire), or false if UVM refused
- * release with `!freeze_on_refusal` and the record (plus its freeze slot and module pin)
- * must be retained. */
+ * permanently froze `(uuid, incarnation)`, or a distinct replacement is probing/waiting and
+ * we completed freeze+retire), or false if UVM refused release with no replacement waiting
+ * and the record (plus its freeze slot and module pin) must be retained for retry. */
 static bool nv_rs_retire_quiesced_unbound_slot_locked(int idx, struct pci_dev *pdev,
                                                       u32 gpu_id, u64 incarnation,
                                                       bool has_uuid, const u8 *uuid,
                                                       bool wake_deferred,
                                                       bool mark_pci_dma_quiesced,
-                                                      bool freeze_on_refusal,
+                                                      bool probing_replacement,
                                                       struct pci_dev **out_released,
                                                       bool *out_drop_pin,
                                                       void **out_freeze_slot)
@@ -539,26 +542,36 @@ static bool nv_rs_retire_quiesced_unbound_slot_locked(int idx, struct pci_dev *p
         mutex_unlock(&nv_rs_unbound_uvm_lock);
         return true;
     }
-    if (has_uuid && (nv_rs_uvm_backing_is_frozen(uuid, incarnation) || freeze_on_refusal)) {
-        (void)nv_rs_freeze_and_retire_unbound_slot_locked(
-            idx, pdev, gpu_id, incarnation, has_uuid, uuid, wake_deferred,
-            out_released, out_drop_pin);
-        return true;
+    if (has_uuid) {
+        bool should_freeze = probing_replacement ||
+                             nv_rs_uvm_backing_is_frozen(uuid, incarnation);
+        if (!should_freeze) {
+            mutex_lock(&nv_rs_unbound_uvm_lock);
+            if (nv_rs_unbound_slot_matches_locked(idx, pdev, incarnation)) {
+                if (nv_rs_has_waiting_replacement_locked(pdev, gpu_id)) {
+                    should_freeze = true;
+                } else {
+                    /* UVM refused release and no distinct replacement is waiting right now:
+                     * keep the unbound record, its reserved freeze slot, and a module pin
+                     * intact so the worker retries release and rebind/replacement can still
+                     * adopt or freeze it cleanly. */
+                    if (mark_pci_dma_quiesced)
+                        nv_rs_unbound_uvm_gpus[idx].pci_dma_quiesced = true;
+                    if (!nv_rs_unbound_uvm_gpus[idx].module_pinned &&
+                        !atomic_read(&nv_rs_driver_exiting) &&
+                        try_module_get(THIS_MODULE))
+                        nv_rs_unbound_uvm_gpus[idx].module_pinned = true;
+                }
+            }
+            mutex_unlock(&nv_rs_unbound_uvm_lock);
+        }
+        if (should_freeze) {
+            (void)nv_rs_freeze_and_retire_unbound_slot_locked(
+                idx, pdev, gpu_id, incarnation, has_uuid, uuid, wake_deferred,
+                out_released, out_drop_pin);
+            return true;
+        }
     }
-    /* UVM refused release (e.g., UUID/incarnation could not be revalidated or bridge still
-     * holds matching unfrozen backing): keep the unbound record, its reserved freeze slot,
-     * and a module pin intact so the worker retries release and rebind/replacement can still
-     * adopt or freeze it cleanly. */
-    mutex_lock(&nv_rs_unbound_uvm_lock);
-    if (nv_rs_unbound_slot_matches_locked(idx, pdev, incarnation)) {
-        if (mark_pci_dma_quiesced)
-            nv_rs_unbound_uvm_gpus[idx].pci_dma_quiesced = true;
-        if (!nv_rs_unbound_uvm_gpus[idx].module_pinned &&
-            !atomic_read(&nv_rs_driver_exiting) &&
-            try_module_get(THIS_MODULE))
-            nv_rs_unbound_uvm_gpus[idx].module_pinned = true;
-    }
-    mutex_unlock(&nv_rs_unbound_uvm_lock);
     return false;
 }
 
@@ -570,7 +583,7 @@ static bool nv_rs_retire_quiesced_unbound_slot_locked(int idx, struct pci_dev *p
  * Returns 1 if the slot was retired (or no longer matches), 0 otherwise. */
 static int nv_rs_unbound_try_quiesce_live_slot(int idx, struct pci_dev *pdev, u32 gpu_id,
                                                u64 incarnation, bool has_uuid, const u8 *uuid,
-                                               bool wake_deferred, bool freeze_on_refusal,
+                                               bool wake_deferred, bool probing_replacement,
                                                bool *out_disc, bool *out_bus_deleted,
                                                bool *out_retry_oom)
 {
@@ -587,8 +600,6 @@ static int nv_rs_unbound_try_quiesce_live_slot(int idx, struct pci_dev *pdev, u3
         mutex_lock(&nv_rs_unbound_uvm_work_lock);
         mutex_lock(&nv_rs_unbound_uvm_lock);
         still_matches = nv_rs_unbound_slot_matches_locked(idx, pdev, incarnation);
-        if (still_matches && !freeze_on_refusal)
-            freeze_on_refusal = nv_rs_has_waiting_replacement_locked(pdev, gpu_id);
         mutex_unlock(&nv_rs_unbound_uvm_lock);
         if (!still_matches) {
             mutex_unlock(&nv_rs_unbound_uvm_work_lock);
@@ -599,7 +610,7 @@ static int nv_rs_unbound_try_quiesce_live_slot(int idx, struct pci_dev *pdev, u3
         if (qrc > 0) {
             bool retired = nv_rs_retire_quiesced_unbound_slot_locked(
                 idx, pdev, gpu_id, incarnation, has_uuid, uuid, wake_deferred, true,
-                freeze_on_refusal, &released, &drop_pin, &freeze_slot);
+                probing_replacement, &released, &drop_pin, &freeze_slot);
             mutex_unlock(&nv_rs_unbound_uvm_work_lock);
             device_unlock(&pdev->dev);
             if (released)
@@ -669,7 +680,6 @@ static void nv_rs_unbound_uvm_work_fn(struct work_struct *work)
         bool has_uuid = false;
         bool disc = false;
         bool bus_deleted = false;
-        bool waiting_replacement = false;
 
         mutex_lock(&nv_rs_unbound_uvm_lock);
         if (nv_rs_unbound_uvm_gpus[i].used) {
@@ -681,7 +691,6 @@ static void nv_rs_unbound_uvm_work_fn(struct work_struct *work)
                 memcpy(uuid, nv_rs_unbound_uvm_gpus[i].uuid, sizeof(uuid));
             disc = nv_rs_unbound_uvm_gpus[i].disconnected;
             bus_deleted = nv_rs_unbound_uvm_gpus[i].bus_deleted;
-            waiting_replacement = nv_rs_has_waiting_replacement_locked(pdev, gpu_id);
         }
         mutex_unlock(&nv_rs_unbound_uvm_lock);
         if (!pdev)
@@ -707,7 +716,7 @@ static void nv_rs_unbound_uvm_work_fn(struct work_struct *work)
              * holding device_lock(&pdev->dev) across backing release. Never rely on a
              * cached pci_dma_quiesced flag that could outlive a later driver bind. */
             if (nv_rs_unbound_try_quiesce_live_slot(i, pdev, gpu_id, incarnation, has_uuid,
-                                                    uuid, false, waiting_replacement, &disc,
+                                                    uuid, false, false, &disc,
                                                     &bus_deleted, &retry_oom) > 0) {
                 pci_dev_put(pdev);
                 continue;
@@ -727,15 +736,13 @@ static void nv_rs_unbound_uvm_work_fn(struct work_struct *work)
             mutex_lock(&nv_rs_unbound_uvm_work_lock);
             mutex_lock(&nv_rs_unbound_uvm_lock);
             still_matches = nv_rs_unbound_slot_matches_locked(i, pdev, incarnation);
-            if (still_matches)
-                waiting_replacement = nv_rs_has_waiting_replacement_locked(pdev, gpu_id);
             mutex_unlock(&nv_rs_unbound_uvm_lock);
             if (still_matches) {
                 int qrc = nv_rs_rmapi_mark_gpu_quiesced(gpu_id, incarnation, true);
                 if (qrc > 0) {
                     (void)nv_rs_retire_quiesced_unbound_slot_locked(
                         i, pdev, gpu_id, incarnation, has_uuid, uuid, false, false,
-                        waiting_replacement, &released, &drop_pin, &freeze_slot);
+                        false, &released, &drop_pin, &freeze_slot);
                 } else if (qrc < 0) {
                     retry_oom = true;
                 }
@@ -758,7 +765,6 @@ static void nv_rs_unbound_uvm_work_fn(struct work_struct *work)
             if (nv_rs_unbound_slot_matches_locked(i, pdev, incarnation)) {
                 still_matches = true;
                 still_dma_quiesced = nv_rs_unbound_uvm_gpus[i].pci_dma_quiesced;
-                waiting_replacement = nv_rs_has_waiting_replacement_locked(pdev, gpu_id);
             }
             mutex_unlock(&nv_rs_unbound_uvm_lock);
             if (still_matches && still_dma_quiesced) {
@@ -772,7 +778,7 @@ static void nv_rs_unbound_uvm_work_fn(struct work_struct *work)
                 if (qrc > 0) {
                     (void)nv_rs_retire_quiesced_unbound_slot_locked(
                         i, pdev, gpu_id, incarnation, has_uuid, uuid, false, false,
-                        waiting_replacement, &released, &drop_pin, &freeze_slot);
+                        false, &released, &drop_pin, &freeze_slot);
                 } else if (qrc < 0) {
                     retry_oom = true;
                 } else {
