@@ -66,6 +66,45 @@ has_volta_gpu() {
   return 1
 }
 
+apply_nvidia_rs_kv() {
+  local key=$1 has_eq=$2 val=$3 val_lower val_u
+  if [ "$has_eq" = "1" ] && [[ "$val" == \"* ]]; then
+    val=${val#\"}
+    if [ "${val%\"}" != "$val" ]; then
+      val=${val%\"}
+    fi
+  fi
+  # Linux `parameq()` treats '-' and '_' identically in module parameter names.
+  key=${key//-/_}
+  case "$key" in
+    pci_target)
+      if [ "$has_eq" = "1" ]; then
+        opt_pci_target=$val
+        opt_pci_target_set=1
+      fi
+      ;;
+    runtime_engines)
+      if [ "$has_eq" = "0" ]; then
+        opt_runtime_engines=1
+      else
+        val_lower=${val,,}
+        case "$val_lower" in
+          0|n|no|f|false|off) opt_runtime_engines=0 ;;
+          1|y|yes|t|true|on) opt_runtime_engines=1 ;;
+        esac
+      fi
+      ;;
+    bringup)
+      if [ "$has_eq" = "1" ]; then
+        val_u=${val#+}
+        if [[ "$val_u" =~ ^(0[xX][0-9a-fA-F]{1,8}|0[0-7]{0,10}|[1-9][0-9]{0,9})$ ]]; then
+          opt_bringup=$((val_u))
+        fi
+      fi
+      ;;
+  esac
+}
+
 apply_nvidia_rs_options_str() {
   # Tokenize a module-option string using Linux kernel `next_arg()` double-quote rules
   # (lib/cmdline.c) so quoted values containing spaces (e.g.
@@ -74,7 +113,7 @@ apply_nvidia_rs_options_str() {
   # Updates caller-scoped `opt_pci_target`, `opt_pci_target_set`,
   # `opt_runtime_engines`, and `opt_bringup`.
   local s=$1
-  local len=${#s} i=0 ch tok in_quote whole_quoted has_eq key val val_lower
+  local len=${#s} i=0 ch tok in_quote whole_quoted has_eq key val
   while [ "$i" -lt "$len" ]; do
     while [ "$i" -lt "$len" ]; do
       ch=${s:i:1}
@@ -120,60 +159,100 @@ apply_nvidia_rs_options_str() {
       has_eq=1
       key=${tok%%=*}
       val=${tok#*=}
-      if [[ "$val" == \"* ]]; then
-        val=${val#\"}
-        if [ "${val%\"}" != "$val" ]; then
-          val=${val%\"}
-        fi
-      fi
     else
       key=$tok
       val=""
     fi
 
-    # Linux `parameq()` treats '-' and '_' identically in module parameter names.
-    key=${key//-/_}
-    case "$key" in
-      pci_target)
-        if [ "$has_eq" = "1" ]; then
-          opt_pci_target=$val
-          opt_pci_target_set=1
-        fi
-        ;;
-      runtime_engines)
-        if [ "$has_eq" = "0" ]; then
-          opt_runtime_engines=1
+    apply_nvidia_rs_kv "$key" "$has_eq" "$val"
+  done
+}
+
+apply_kcmdline_nvidia_rs_options() {
+  # Parse Linux /proc/cmdline `nvidia_rs.<param>` / `nvidia-rs.<param>` entries using the
+  # same quote-aware tokenization as `lib/cmdline.c:next_arg()` and forward matching
+  # parameters directly to `apply_nvidia_rs_kv` without re-splitting quoted spaces.
+  local cmdline_path="${PROC_CMDLINE_PATH:-/proc/cmdline}"
+  [ -r "$cmdline_path" ] || return 0
+  local s="" len i=0 tok ch in_quote whole_quoted has_eq key val mod_part param_part
+  IFS= read -r s < "$cmdline_path" || [ -n "$s" ] || return 0
+  s=${s%$'\r'}
+  len=${#s}
+  while [ "$i" -lt "$len" ]; do
+    while [ "$i" -lt "$len" ]; do
+      ch=${s:i:1}
+      case "$ch" in
+        ' '|$'\t') i=$((i + 1)) ;;
+        *) break ;;
+      esac
+    done
+    [ "$i" -lt "$len" ] || break
+
+    tok=""
+    in_quote=0
+    whole_quoted=0
+    if [ "${s:i:1}" = '"' ]; then
+      whole_quoted=1
+      in_quote=1
+      i=$((i + 1))
+    fi
+    while [ "$i" -lt "$len" ]; do
+      ch=${s:i:1}
+      if [ "$in_quote" = "0" ]; then
+        case "$ch" in
+          ' '|$'\t') break ;;
+        esac
+      fi
+      if [ "$ch" = '"' ]; then
+        if [ "$in_quote" = "1" ]; then
+          in_quote=0
         else
-          val_lower=${val,,}
-          case "$val_lower" in
-            0|n|no|f|false|off) opt_runtime_engines=0 ;;
-            1|y|yes|t|true|on) opt_runtime_engines=1 ;;
-          esac
+          in_quote=1
         fi
-        ;;
-      bringup)
-        if [ "$has_eq" = "1" ]; then
-          if [[ "$val" =~ ^(0[xX][0-9a-fA-F]{1,8}|0[0-7]{0,10}|[1-9][0-9]{0,9})$ ]]; then
-            opt_bringup=$((val))
-          fi
-        fi
-        ;;
-    esac
+      fi
+      tok+="$ch"
+      i=$((i + 1))
+    done
+
+    if [ "$whole_quoted" = "1" ] && [ "${tok%\"}" != "$tok" ]; then
+      tok=${tok%\"}
+    fi
+
+    has_eq=0
+    if [[ "$tok" == *=* ]]; then
+      has_eq=1
+      key=${tok%%=*}
+      val=${tok#*=}
+    else
+      key=$tok
+      val=""
+    fi
+    if [[ "$key" != *.* ]]; then
+      continue
+    fi
+    mod_part=${key%%.*}
+    param_part=${key#*.}
+    if [ "${mod_part//-/_}" != "nvidia_rs" ] || [ -z "$param_part" ]; then
+      continue
+    fi
+    apply_nvidia_rs_kv "$param_part" "$has_eq" "$val"
   done
 }
 
 resolve_nvidia_rs_options() {
-  # Match Linux modprobe.d(5) + modprobe command-line precedence for `nvidia_rs`
-  # (`pci_target`, `runtime_engines`, `bringup`):
+  # Match Linux kmod modprobe.d(5) + /proc/cmdline + modprobe command-line precedence for
+  # `nvidia_rs` (`pci_target`, `runtime_engines`, `bringup`):
   # 1. Deduplicate *.conf basenames across kmod search directories (first dir wins)
   #    and apply `options nvidia_rs` / `options nvidia-rs` in lexicographic basename
   #    order. When CONFIGURE_MODPROBE=1, /etc/modprobe.d/nvdriver.conf is rewritten
   #    with `options nvidia_rs $MODPROBE_ARGS` before module load, so substitute that
   #    generated content in place of any stale pre-existing nvdriver.conf.
-  # 2. Apply MODPROBE_ARGS last (command-line options follow modprobe.d).
-  # 3. Module defaults match `pci_driver.c` (`pci_target="*"`) and `gpu_owner.c`
-  #    (`runtime_engines=1`, `bringup=0`). Kernel command-line module parameters
-  #    (`nvidia_rs.*` in /proc/cmdline) are not visible to install.sh.
+  # 2. Apply `nvidia_rs.*` / `nvidia-rs.*` options from /proc/cmdline (kmod appends
+  #    kernel command-line options after modprobe.d).
+  # 3. Apply MODPROBE_ARGS last (explicit `modprobe nvidia_rs $MODPROBE_ARGS` arguments
+  #    follow both modprobe.d and /proc/cmdline).
+  # 4. Module defaults match `pci_driver.c` (`pci_target="*"`) and `gpu_owner.c`
+  #    (`runtime_engines=1`, `bringup=0`).
   local opt_pci_target="*" opt_pci_target_set=0
   local opt_runtime_engines=1 opt_bringup=0 noglob_was_set=0
   local dir file base name line full_line kw mod rest
@@ -232,6 +311,7 @@ resolve_nvidia_rs_options() {
     done
   fi
 
+  apply_kcmdline_nvidia_rs_options
   apply_nvidia_rs_options_str "$MODPROBE_ARGS"
   if [ "$noglob_was_set" = "0" ]; then
     set +f
@@ -243,12 +323,13 @@ resolve_nvidia_rs_options() {
   EFFECTIVE_RUNTIME_ENGINES=$opt_runtime_engines
   EFFECTIVE_BRINGUP=$opt_bringup
   # Matches `resolve_bringup_mode()` + `boot_maxwell_pascal_pre_gsp_inner()` in
-  # `src/nvidia/kernel/adapter_start.rs`: GM20x loads ACR whenever `bringup > 0`
-  # or `runtime_engines != 0`; when both are 0, legacy engine init exits at level 0.
+  # `src/nvidia/kernel/adapter_start.rs`: pre-GSP firmware (GM107 netlist and GM20x ACR)
+  # is loaded whenever `bringup > 0` or `runtime_engines != 0`; when both are 0, legacy
+  # engine init returns at level 0 before requesting firmware.
   if [ "$opt_bringup" -gt 0 ] || [ "$opt_runtime_engines" != "0" ]; then
-    EFFECTIVE_LOADS_GM20X_ACR=1
+    EFFECTIVE_LOADS_PRE_GSP_FW=1
   else
-    EFFECTIVE_LOADS_GM20X_ACR=0
+    EFFECTIVE_LOADS_PRE_GSP_FW=0
   fi
 }
 
@@ -461,26 +542,29 @@ fi
 
 echo "== prepare firmware =="
 # Extract/refresh packed pre-GSP firmware (GV100 / Maxwell / Pascal) BEFORE unbinding or
-# unloading the running driver so a missing or stale GM107 pack fails cleanly without
+# unloading the running driver so a missing or stale GM107/GM20x pack fails cleanly without
 # disrupting the live GPU driver.
 # Effective `nvidia_rs` options (`pci_target`, `runtime_engines`, `bringup`) are derived
-# from modprobe.d and MODPROBE_ARGS; kernel command-line module parameters (`nvidia_rs.*`)
-# are not visible to install.sh.
+# from modprobe.d, /proc/cmdline (`nvidia_rs.*`), and MODPROBE_ARGS.
 SELECTED_PCI_TARGET="*"
 EFFECTIVE_RUNTIME_ENGINES=1
 EFFECTIVE_BRINGUP=0
-EFFECTIVE_LOADS_GM20X_ACR=1
+EFFECTIVE_LOADS_PRE_GSP_FW=1
 resolve_nvidia_rs_options
 NEED_GM107_FW=0
 NEED_GM20X_ACR_FW=0
 if has_gm107_gpu "$SELECTED_PCI_TARGET"; then
-  NEED_GM107_FW=1
+  if [ "$EFFECTIVE_LOADS_PRE_GSP_FW" = "1" ]; then
+    NEED_GM107_FW=1
+  else
+    echo "NOTE: GM107 netlist requirement skipped because effective options (runtime_engines=$EFFECTIVE_RUNTIME_ENGINES bringup=$EFFECTIVE_BRINGUP) exit at level 0 before loading firmware." >&2
+  fi
 fi
 if has_gm20x_acr_gpu "$SELECTED_PCI_TARGET"; then
-  if [ "$EFFECTIVE_LOADS_GM20X_ACR" = "1" ]; then
+  if [ "$EFFECTIVE_LOADS_PRE_GSP_FW" = "1" ]; then
     NEED_GM20X_ACR_FW=1
   else
-    echo "NOTE: GM20x ACR requirement skipped because effective modprobe.d/MODPROBE_ARGS options (runtime_engines=$EFFECTIVE_RUNTIME_ENGINES bringup=$EFFECTIVE_BRINGUP) do not load ACR (kernel command-line nvidia_rs.* module parameters are not visible to install.sh)." >&2
+    echo "NOTE: GM20x ACR requirement skipped because effective options (runtime_engines=$EFFECTIVE_RUNTIME_ENGINES bringup=$EFFECTIVE_BRINGUP) exit at level 0 before loading ACR." >&2
   fi
 fi
 SKIP_STALE_GM20X_COPY=0
@@ -509,7 +593,7 @@ if [ "$NEED_GM107_FW" = "1" ] && [ "$NEED_GM20X_ACR_FW" = "1" ]; then
       echo "WARN: staged $GM20X_STAGE_FW does not satisfy both GM107 netlist $GM107_NETLIST_DESC and GM20x ACR; preserving valid $GM20X_SYS_FW." >&2
     fi
   else
-    echo "ABORT: both GM107 and GM20x GPUs are selected (pci_target=$SELECTED_PCI_TARGET, runtime_engines=$EFFECTIVE_RUNTIME_ENGINES, bringup=$EFFECTIVE_BRINGUP; kernel command-line nvidia_rs.* module parameters are not visible to install.sh), but no single gm20x.fw pack contains both a valid GM107 nonsecure FECS/GPCCS netlist ($GM107_NETLIST_DESC) and valid GM20x ACR records." >&2
+    echo "ABORT: both GM107 and GM20x GPUs are selected (pci_target=$SELECTED_PCI_TARGET, runtime_engines=$EFFECTIVE_RUNTIME_ENGINES, bringup=$EFFECTIVE_BRINGUP), but no single gm20x.fw pack contains both a valid GM107 nonsecure FECS/GPCCS netlist ($GM107_NETLIST_DESC) and valid GM20x ACR records." >&2
     echo "       Existing driver was left untouched. Provide the 580.178.04 nv-kernel.o_binary and run:" >&2
     echo "       python3 tools/extract_gv100_firmware.py --rm-object /path/to/580.178.04/nv-kernel.o_binary --family gm20x" >&2
     echo "       (or place it under /usr/src/nvidia-580.178.04/nvidia/nv-kernel.o_binary and rerun ./install.sh)." >&2

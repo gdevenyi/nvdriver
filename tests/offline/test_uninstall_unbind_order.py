@@ -336,9 +336,10 @@ class InstallGm107FirmwareOrder(unittest.TestCase):
     def exercise(self, pci_device_id='0x1380', stage_gm20x=None, sys_gm20x=None,
                  stage_gv100=True, has_source=False, refresh_ok=True,
                  modprobe_args=None, extra_devices=(), modprobe_confs=None,
-                 configure_modprobe='0'):
+                 configure_modprobe='0', proc_cmdline=''):
         with tempfile.TemporaryDirectory() as td:
             work = Path(td)
+            (work / 'proc_cmdline').write_text(proc_cmdline)
             # Fake sysfs PCI devices + bound nvidia_rs driver + loaded module srcversion.
             drv_dir = work / 'sys/bus/pci/drivers/nvidia_rs'
             drv_dir.mkdir(parents=True)
@@ -432,6 +433,7 @@ class InstallGm107FirmwareOrder(unittest.TestCase):
                 '--setenv', 'UNLOAD_STOCK', '0',
                 '--setenv', 'SKIP_VOLTA_FOREVER', '1',
                 '--setenv', 'REFRESH_OK', '1' if refresh_ok else '0',
+                '--setenv', 'PROC_CMDLINE_PATH', '/work/proc_cmdline',
                 *extra_env,
                 '/bin/bash', '/work/install.sh',
             ]
@@ -893,14 +895,23 @@ class InstallGm107FirmwareOrder(unittest.TestCase):
     def test_mixed_gm107_gm204_acr_preflight_respects_runtime_engines_and_bringup(self):
         gm107_only = _make_fw_pack(True, has_gm20x_acr=False)
 
-        # With runtime_engines=0 and bringup=0 (default), GM20x ACR is not loaded, so a mixed
-        # GM107 + GM204 host with a valid GM107-only installed pack must NOT abort.
-        for label, args, confs in (
-            ('modprobe_args_runtime_0', 'runtime_engines=0', None),
+        # With runtime_engines=0 and bringup=0 (default), pre-GSP firmware (GM107 netlist
+        # and GM20x ACR) is not loaded (level 0 early return), so neither mixed GM107+GM204
+        # with GM107-only firmware nor GM107-only with no firmware pack aborts.
+        for label, args, confs, cmdline in (
+            ('modprobe_args_runtime_0', 'runtime_engines=0', None, ''),
             (
                 'modprobe_conf_runtime_0',
                 'pci_target=*',
                 {'nvdriver.conf': 'options nvidia_rs runtime-engines=0\n'},
+                '',
+            ),
+            ('kcmdline_runtime_0', 'pci_target=*', None, 'quiet nvidia_rs.runtime_engines=0'),
+            (
+                'modprobe_args_overrides_kcmdline_bringup',
+                'runtime_engines=0 bringup=0',
+                None,
+                'nvidia_rs.bringup=1',
             ),
         ):
             with self.subTest(case=label):
@@ -913,16 +924,49 @@ class InstallGm107FirmwareOrder(unittest.TestCase):
                     modprobe_args=args,
                     modprobe_confs=confs,
                     configure_modprobe='0',
+                    proc_cmdline=cmdline,
                 )
                 self.assertEqual(rc, 0, stderr)
-                self.assertIn('nvidia_rs.*', stderr)
+                self.assertIn('exit at level 0', stderr)
                 self.assertIn('rmmod:nvidia_rs', events)
 
-        # With runtime_engines=1 (default) or bringup >= 1, GM20x ACR IS loaded, so mixed
-        # GM107 + GM204 with only a GM107 netlist must abort before unbind.
-        for label, args in (
-            ('runtime_1', 'runtime_engines=1'),
-            ('runtime_0_bringup_1', 'runtime_engines=0 bringup=1'),
+        # Level-0 install on a GM107-only host with no firmware pack also succeeds.
+        rc, events, stderr = self.exercise(
+            pci_device_id='0x1380',
+            stage_gm20x=None,
+            sys_gm20x=None,
+            has_source=False,
+            modprobe_args='runtime_engines=0 bringup=+0',
+        )
+        self.assertEqual(rc, 0, stderr)
+        self.assertIn('rmmod:nvidia_rs', events)
+
+        # With runtime_engines=1 (default) or bringup >= 1 (including leading '+' or
+        # /proc/cmdline nvidia_rs.bringup=1), GM20x ACR IS loaded, so mixed GM107 + GM204
+        # with only a GM107 netlist must abort before unbind.
+        for label, args, confs, cmdline in (
+            ('runtime_1', 'runtime_engines=1', None, ''),
+            ('runtime_0_bringup_1', 'runtime_engines=0 bringup=1', None, ''),
+            ('runtime_0_bringup_plus_1', 'runtime_engines=0 bringup=+1', None, ''),
+            ('kcmdline_bringup_1', 'runtime_engines=0', None, 'root=/dev/sda1 nvidia_rs.bringup=1'),
+            (
+                'kcmdline_hyphen_bringup_plus_1',
+                'runtime_engines=0',
+                None,
+                'nvidia-rs.bringup=+1',
+            ),
+            (
+                'kcmdline_overrides_modprobe_conf',
+                'pci_target=*',
+                {'nvdriver.conf': 'options nvidia_rs runtime_engines=0\n'},
+                'nvidia_rs.runtime-engines=1',
+            ),
+            (
+                'kcmdline_quoted_pci_target_with_spaces',
+                'runtime_engines=1',
+                None,
+                '"nvidia_rs.pci_target=0000:02:00.0, 0000:03:00.0,0000:01:00.0"',
+            ),
         ):
             with self.subTest(case=label):
                 rc, events, stderr = self.exercise(
@@ -932,9 +976,11 @@ class InstallGm107FirmwareOrder(unittest.TestCase):
                     sys_gm20x=gm107_only,
                     has_source=False,
                     modprobe_args=args,
+                    modprobe_confs=confs,
+                    configure_modprobe='0',
+                    proc_cmdline=cmdline,
                 )
                 self.assertNotEqual(rc, 0)
-                self.assertIn('nvidia_rs.*', stderr)
                 self.assertIn('Existing driver was left untouched', stderr)
                 self.assertFalse(
                     [e for e in events if e.startswith(('unbind:', 'rmmod:', 'install:'))],

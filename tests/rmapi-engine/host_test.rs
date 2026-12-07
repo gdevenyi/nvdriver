@@ -665,4 +665,91 @@ mod mock_hw_tests {
             assert_eq!(nv_rs_test_mock_vram_read32(phys + 0x40), 0x1234_5678);
         }
     }
+
+    #[test]
+    fn v2_set_page_dir_rejects_live_gpfifo_overlap_without_overwriting_ptes() {
+        unsafe { nv_rs_test_mock_reset() };
+        let mut eng = make_active_v2_engine();
+        let root_dst = 0x10_0000;
+        let root_src = 0x10_1000;
+        let inst = 0x12_0000;
+
+        // Establish confirmed globals on root_dst first.
+        assert_eq!(eng.uvm_map_global_ctx_in_pde3(root_dst), UvmMapOutcome::Ok);
+        assert!(eng.has_mapped_global_root(root_dst));
+
+        // Prewire unconfirmed root_src with a live 4K translation at 0x1_0000_6000
+        // (the start of BUNDLE_CB, e.g. a colliding GPFIFO ring).
+        let src_pde2 = 0x20_0000;
+        let src_pde1 = 0x20_1000;
+        let src_pde0 = 0x20_2000;
+        let src_pt4k = 0x20_3000;
+        prewire_v2_unpopulated_root(root_src, src_pde2, src_pde1, src_pde0);
+        let live_pte: u64 = 0x1 | (0x33_4400u64 >> 12 << 8);
+        unsafe {
+            let e0_small = 0x2u64 | ((src_pt4k >> 12) << 8);
+            nv_rs_test_mock_vram_write32(src_pde0 + 8, e0_small as u32);
+            nv_rs_test_mock_vram_write32(src_pde0 + 12, (e0_small >> 32) as u32);
+            // VA 0x1_0000_6000 -> ip = 6
+            nv_rs_test_mock_vram_write32(src_pt4k + 6 * 8, live_pte as u32);
+            nv_rs_test_mock_vram_write32(src_pt4k + 6 * 8 + 4, (live_pte >> 32) as u32);
+        }
+
+        // Switching root_src -> root_dst MUST fail cleanly BEFORE writing any source PTEs.
+        assert_eq!(
+            eng.uvm_set_page_directory(root_src, true, root_src, false, root_dst, true, &[inst]),
+            SetPageDirOutcome::FailedRolledBack
+        );
+        assert_eq!(read_v2_pte(root_src, 0x1_0000_6000), live_pte);
+        assert!(!eng.has_mapped_global_root(root_src));
+        assert!(eng.has_mapped_global_root(root_dst));
+    }
+
+    #[test]
+    fn v2_set_page_dir_rollback_preserves_source_globals_when_dst_pde_restore_fails() {
+        unsafe { nv_rs_test_mock_reset() };
+        let mut eng = make_active_v2_engine();
+        let root_dst = 0x10_0000;
+        let root_src = 0x10_1000;
+        let inst = 0x12_0000;
+
+        // 1. Confirmed destination root_dst + unpopulated prewired source root_src.
+        assert_eq!(eng.uvm_map_global_ctx_in_pde3(root_dst), UvmMapOutcome::Ok);
+        prewire_v2_unpopulated_root(root_src, 0x20_4000, 0x20_5000, 0x20_6000);
+
+        // Fail instance write (inst + 0x200) to trigger SET rollback, AND fail restoring
+        // root_dst's PDE3[0] during rollback (skip the initial copy write at count=1).
+        unsafe {
+            nv_rs_test_mock_fail_vram_write(inst + 0x200, 0, 1);
+        }
+        // First check normal rollback when destination PDE restore succeeds: source globals are
+        // cleaned up cleanly.
+        assert_eq!(
+            eng.uvm_set_page_directory(root_src, true, root_src, false, root_dst, true, &[inst]),
+            SetPageDirOutcome::FailedRolledBack
+        );
+        assert_eq!(read_v2_pte(root_src, 0x1_0000_6000), 0);
+        assert!(!eng.has_mapped_global_root(root_src));
+        unsafe { nv_rs_test_mock_fail_vram_write(u64::MAX, 0, 0) };
+
+        // 2. Now fail both the copy and rollback restore of root_dst + 4 (count=2):
+        //    uvm_map_global_ctx_in_pde3(root_src) succeeds, copy writes root_dst + 0 then fails
+        //    on root_dst + 4 (triggering rollback), and rollback fails restoring root_dst + 4.
+        unsafe {
+            nv_rs_test_mock_fail_vram_write(root_dst + 4, 0, 2);
+        }
+        assert_eq!(
+            eng.uvm_set_page_directory(root_src, true, root_src, false, root_dst, true, &[inst]),
+            SetPageDirOutcome::FailedUnconfirmed
+        );
+        unsafe {
+            nv_rs_test_mock_fail_vram_write(u64::MAX, 0, 0);
+        }
+        // Because restoring root_dst's PDE3[0] failed, root_dst may still reference root_src's
+        // branch, so root_src's global leaf PTEs MUST remain intact and tracked.
+        assert_ne!(read_v2_pte(root_src, 0x1_0000_6000) & 1, 0);
+        assert_ne!(read_v2_pte(root_src, 0x1_0020_0000) & 1, 0);
+        assert_ne!(read_v2_pte(root_src, 0x1_0100_0000) & 1, 0);
+        assert!(eng.has_mapped_global_root(root_src));
+    }
 }

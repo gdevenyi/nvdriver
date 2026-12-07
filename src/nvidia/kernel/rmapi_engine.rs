@@ -2785,10 +2785,13 @@ impl LiveEngine {
             if dst_was_confirmed && src_confirmed_key.is_none() {
                 // `new_pde3` already has confirmed global GR buffer mappings that live channels
                 // rely on, while `copy_src_vram_pde3` is not confirmed populated (e.g. a fresh
-                // MMU v2 VA space with a prewired `PDE3[0]` and no leaf PTEs yet). Reinstall
-                // all 3 global mappings into the source branch BEFORE writing `new_pde3` so
-                // `new_pde3` never loses them and an unpopulated branch is never falsely marked
-                // confirmed.
+                // MMU v2 VA space with a prewired `PDE3[0]` and no leaf PTEs yet). First verify
+                // that none of the 3 global buffer VA ranges already hold valid translations in
+                // `copy_src_vram_pde3` (so live GPFIFO/data translations are never overwritten),
+                // then install all 3 global mappings BEFORE writing `new_pde3`.
+                if self.source_global_ptes_are_clear(copy_src_vram_pde3) != Ok(true) {
+                    return SetPageDirOutcome::FailedRolledBack;
+                }
                 match self.uvm_map_global_ctx_in_pde3(copy_src_vram_pde3) {
                     UvmMapOutcome::Ok => {
                         mapped_src_for_dst = self.has_mapped_global_root(copy_src_vram_pde3);
@@ -2923,12 +2926,14 @@ impl LiveEngine {
                     rollback_ok = false;
                 }
             }
+            let mut dst_pde_restored = true;
             for idx in 0..written_pdes {
                 let (off, _, _, prev_lo, prev_hi) = saved_pdes[idx];
                 let lo_ok = self.pramin_write32_checked(new_pde3 + off, prev_lo);
                 let hi_ok = self.pramin_write32_checked(new_pde3 + off + 4, prev_hi);
                 if !(lo_ok && hi_ok) {
                     rollback_ok = false;
+                    dst_pde_restored = false;
                 }
             }
             let bus_ok = if self.arch_mode.is_maxwell() {
@@ -2944,8 +2949,17 @@ impl LiveEngine {
             if !(old_tlb_ok && new_tlb_ok) {
                 rollback_ok = false;
             }
-            if mapped_src_for_dst && !self.uvm_unmap_global_ctx_in_pde3(copy_src_vram_pde3) {
-                rollback_ok = false;
+            // Only unmap the temporarily populated source global mappings when the destination
+            // PDE restore, bus flush, and destination TLB invalidation all succeeded; otherwise
+            // `new_pde3` (or cached TLB entries) may still reference the source branch.
+            if mapped_src_for_dst {
+                if dst_pde_restored && bus_ok && new_tlb_ok {
+                    if !self.uvm_unmap_global_ctx_in_pde3(copy_src_vram_pde3) {
+                        rollback_ok = false;
+                    }
+                } else {
+                    rollback_ok = false;
+                }
             }
             return if rollback_ok {
                 SetPageDirOutcome::FailedRolledBack
@@ -3024,6 +3038,150 @@ impl LiveEngine {
             }
         }
         all_ok
+    }
+
+    /// Verifies that no valid leaf PTE currently exists in `pde3` across any of the 3 global
+    /// GR circular-buffer VA ranges (`BUNDLE_CB`, `PAGEPOOL`, `ATTRIBUTE_CB`) before populating
+    /// an unconfirmed copy source, so live translations (such as GPFIFO rings) are never
+    /// overwritten. Returns `Ok(true)` if all leaf slots are clear, `Ok(false)` if any
+    /// overlapping translation is valid, or `Err(())` if PRAMIN readback fails.
+    #[inline(never)]
+    fn source_global_ptes_are_clear(&self, pde3: u64) -> Result<bool, ()> {
+        use nv_rs_core::uvm::mmu_v2;
+        if pde3 == 0 || self.pci.is_null() {
+            return Err(());
+        }
+        let globals = self.global_ctx_buffers_phys();
+        let read64 = |addr: u64| -> Result<u64, ()> {
+            let lo = self.pramin_read32_checked(addr).ok_or(())?;
+            let hi = self.pramin_read32_checked(addr + 4).ok_or(())?;
+            Ok(u64::from(lo) | (u64::from(hi) << 32))
+        };
+        if self.arch_mode.is_maxwell() {
+            let Some(big_shift) = self.maxwell_v1_big_page_shift() else {
+                return Err(());
+            };
+            let big_page = 1u64 << big_shift;
+            for &(va_base, phys_base, size) in &globals {
+                if va_base == 0 || phys_base == 0 || size == 0 {
+                    continue;
+                }
+                let mut cur_pde = None;
+                let pages = size.div_ceil(mmu_v2::PAGE_4K);
+                for p in 0..pages {
+                    let va = va_base + p * mmu_v2::PAGE_4K;
+                    let Ok(walk) = mmu_v1::walk_va(va, big_shift) else {
+                        return Err(());
+                    };
+                    let dec = match cur_pde {
+                        Some((idx, d)) if idx == walk.pde_index => d,
+                        _ => {
+                            let raw_pde = read64(pde3 + u64::from(walk.pde_index) * 8)?;
+                            let d = mmu_v1::decode_pde_multi(raw_pde);
+                            cur_pde = Some((walk.pde_index, d));
+                            d
+                        }
+                    };
+                    if dec.aperture_small != mmu_v1::PdeAperture::Invalid && dec.addr_small != 0 {
+                        if dec.aperture_small != mmu_v1::PdeAperture::VideoMemory {
+                            return Ok(false);
+                        }
+                        let pte = read64(dec.addr_small + u64::from(walk.small_pte_index) * 8)?;
+                        if (pte & 1) != 0 {
+                            return Ok(false);
+                        }
+                    }
+                    if dec.aperture_big != mmu_v1::PdeAperture::Invalid
+                        && dec.addr_big != 0
+                        && (va % big_page == 0 || p == 0)
+                    {
+                        if dec.aperture_big != mmu_v1::PdeAperture::VideoMemory {
+                            return Ok(false);
+                        }
+                        let pte = read64(dec.addr_big + u64::from(walk.big_pte_index) * 8)?;
+                        if (pte & 1) != 0 {
+                            return Ok(false);
+                        }
+                    }
+                }
+            }
+            return Ok(true);
+        }
+
+        for &(va_base, phys_base, size) in &globals {
+            if va_base == 0 || phys_base == 0 || size == 0 {
+                continue;
+            }
+            let pages = size.div_ceil(mmu_v2::PAGE_4K);
+            let mut cached_pde0: Option<((u16, u16, u16), Option<u64>)> = None;
+            let mut cached_pt: Option<(u16, Option<u64>)> = None;
+            for p in 0..pages {
+                let va = va_base + p * mmu_v2::PAGE_4K;
+                let (i3, i2, i1, i0, ip) = mmu_v2::va_indices_4k(va);
+                let pde0_opt = match cached_pde0 {
+                    Some((k, v)) if k == (i3, i2, i1) => v,
+                    _ => {
+                        cached_pt = None;
+                        let e3 = read64(pde3 + u64::from(i3) * 8)?;
+                        let v = if (e3 & 0x6) == 0 {
+                            None
+                        } else if (e3 & 0x6) != 0x2 {
+                            return Ok(false);
+                        } else {
+                            let pde2 = ((e3 >> 8) & 0x01ff_ffff) << 12;
+                            let e2 = read64(pde2 + u64::from(i2) * 8)?;
+                            if (e2 & 0x6) == 0 {
+                                None
+                            } else if (e2 & 0x6) != 0x2 {
+                                return Ok(false);
+                            } else {
+                                let pde1 = ((e2 >> 8) & 0x01ff_ffff) << 12;
+                                let e1 = read64(pde1 + u64::from(i1) * 8)?;
+                                if (e1 & 0x6) == 0 {
+                                    None
+                                } else if (e1 & 0x6) != 0x2 {
+                                    return Ok(false);
+                                } else {
+                                    Some(((e1 >> 8) & 0x01ff_ffff) << 12)
+                                }
+                            }
+                        };
+                        cached_pde0 = Some(((i3, i2, i1), v));
+                        v
+                    }
+                };
+                let Some(pde0) = pde0_opt else {
+                    continue;
+                };
+                let pt_opt = match cached_pt {
+                    Some((k, v)) if k == i0 => v,
+                    _ => {
+                        let e0_big = read64(pde0 + u64::from(i0) * 16)?;
+                        if (e0_big & 0x1) != 0 || (e0_big & 0x6) != 0 {
+                            return Ok(false);
+                        }
+                        let e0_small = read64(pde0 + u64::from(i0) * 16 + 8)?;
+                        let v = if (e0_small & 0x6) == 0 {
+                            None
+                        } else if (e0_small & 0x6) != 0x2 {
+                            return Ok(false);
+                        } else {
+                            Some(((e0_small >> 8) & 0x01ff_ffff) << 12)
+                        };
+                        cached_pt = Some((i0, v));
+                        v
+                    }
+                };
+                let Some(pt) = pt_opt else {
+                    continue;
+                };
+                let pte = read64(pt + u64::from(ip) * 8)?;
+                if (pte & 1) != 0 {
+                    return Ok(false);
+                }
+            }
+        }
+        Ok(true)
     }
 
     /// Reads the deepest shared page-table directory backing the 3 global GR circular buffers

@@ -796,7 +796,9 @@ struct CslContextSlot {
     bytes_encrypted: u64,
 }
 
-const GPFIFO_VA_BASE: u64 = 0x1_0000_0000;
+// Keep internal GPFIFO rings strictly disjoint from the golden global GR circular buffers
+// (`SCRUB_*`, `BUNDLE_CB`, `PAGEPOOL`, `GOLDEN_CTX`, `ATTRIBUTE_CB`) in `[0x1_0000_0000, 0x1_0200_0000)`.
+const GPFIFO_VA_BASE: u64 = 0x1_0200_0000;
 const GPFIFO_VA_LIMIT: u64 = 0x1_2000_0000;
 const GPFIFO_WINDOW_BYTES: u32 = (GPFIFO_VA_LIMIT - GPFIFO_VA_BASE) as u32;
 const MAX_UNCONFIRMED_GPFIFO_VAS: usize = MAX_UVM_CHANNELS;
@@ -808,9 +810,9 @@ pub const MAX_PENDING_ENGINE_VAS_DESTROYS: usize = MAX_UVM_ADDRESS_SPACES * 2;
 /// Isolated per-GPU GPFIFO internal VA allocator and unconfirmed-teardown ledger.
 ///
 /// Storing relative `(start_off, end_off)` / `(start_off, len)` offsets inside the
-/// 512 MiB `[GPFIFO_VA_BASE, GPFIFO_VA_LIMIT)` window keeps each per-GPU pool compact
-/// while guaranteeing that saturating unconfirmed reservations on GPU A can never
-/// deny GPFIFO VA allocation or channel creation on GPU B.
+/// 480 MiB `[GPFIFO_VA_BASE, GPFIFO_VA_LIMIT)` window (disjoint from `[0x1_0000_0000, 0x1_0200_0000)`
+/// global GR buffers) keeps each per-GPU pool compact while guaranteeing that saturating
+/// unconfirmed reservations on GPU A can never deny GPFIFO VA allocation or channel creation on GPU B.
 #[derive(Clone, Copy)]
 struct GpfifoVaPool {
     in_use: bool,
@@ -3540,7 +3542,7 @@ impl UvmInterfaceRegistry {
         Some((off, aligned_bytes as u32))
     }
 
-    /// Allocates an aligned internal GPU VA inside `[0x1_0000_0000, 0x1_2000_0000)` for GPFIFO
+    /// Allocates an aligned internal GPU VA inside `[0x1_0200_0000, 0x1_2000_0000)` for GPFIFO
     /// on `gpu_id`, reusing coalesced extents freed after confirmed channel retirement before
     /// advancing `gpu_id`'s dedicated cursor (isolated per GPU so unconfirmed reservations on
     /// GPU A can never block GPFIFO VA allocation or channel creation on GPU B).
