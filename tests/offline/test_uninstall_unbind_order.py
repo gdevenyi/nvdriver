@@ -198,11 +198,22 @@ sudo() {
             local data; data=$(cat)
             case "$2" in
                 /sys/bus/pci/drivers/nvidia_rs/unbind)
-                    printf 'unbind:%s\n' "$data" >> /work/events ;;
+                    printf 'unbind:%s\n' "$data" >> /work/events
+                    if [ "${FAIL_UNBIND:-}" = "1" ] || [ "${FAIL_UNBIND:-}" = "$data" ]; then
+                        return 1
+                    fi ;;
+                /sys/bus/pci/drivers/nvidia_rs/bind)
+                    printf 'bind:%s\n' "$data" >> /work/events
+                    if [ "${FAIL_BIND:-}" = "1" ] || [ "${FAIL_BIND:-}" = "$data" ]; then
+                        return 1
+                    fi ;;
                 *) printf 'tee:%s\n' "$2" >> /work/events ;;
             esac ;;
         rmmod)
             printf 'rmmod:%s\n' "$2" >> /work/events
+            if [ "${FAIL_RMMOD:-}" = "$2" ]; then
+                return 1
+            fi
             grep -v "^$2 " /work/modules > /work/modules.next || true
             mv /work/modules.next /work/modules ;;
         install)
@@ -336,7 +347,9 @@ class InstallGm107FirmwareOrder(unittest.TestCase):
     def exercise(self, pci_device_id='0x1380', stage_gm20x=None, sys_gm20x=None,
                  stage_gv100=True, has_source=False, refresh_ok=True,
                  modprobe_args=None, extra_devices=(), modprobe_confs=None,
-                 configure_modprobe='0', proc_cmdline=''):
+                 configure_modprobe='0', proc_cmdline='',
+                 loaded_modules=('nvidia_rs',), fail_rmmod='',
+                 fail_unbind='', fail_bind=''):
         with tempfile.TemporaryDirectory() as td:
             work = Path(td)
             (work / 'proc_cmdline').write_text(proc_cmdline)
@@ -381,7 +394,7 @@ class InstallGm107FirmwareOrder(unittest.TestCase):
                 (cand_dir / 'nv-kernel.o_binary').write_bytes(b'stub-rm-object')
 
             (work / 'valid_gm20x.fw').write_bytes(_make_fw_pack(True, compressed=True))
-            (work / 'modules').write_text('nvidia_rs 4096 0\n')
+            (work / 'modules').write_text(''.join(f'{m} 4096 0\n' for m in loaded_modules))
             (work / 'hooks.sh').write_text(INSTALL_HOOKS)
             (work / 'events').touch()
             shutil.copyfile(ROOT / 'install.sh', work / 'install.sh')
@@ -434,6 +447,9 @@ class InstallGm107FirmwareOrder(unittest.TestCase):
                 '--setenv', 'SKIP_VOLTA_FOREVER', '1',
                 '--setenv', 'REFRESH_OK', '1' if refresh_ok else '0',
                 '--setenv', 'PROC_CMDLINE_PATH', '/work/proc_cmdline',
+                '--setenv', 'FAIL_RMMOD', fail_rmmod,
+                '--setenv', 'FAIL_UNBIND', fail_unbind,
+                '--setenv', 'FAIL_BIND', fail_bind,
                 *extra_env,
                 '/bin/bash', '/work/install.sh',
             ]
@@ -1008,6 +1024,73 @@ class InstallGm107FirmwareOrder(unittest.TestCase):
         self.assertFalse(
             any('gm20x.fw' in e and e.startswith('install:') for e in events),
             events,
+        )
+
+    def test_failed_nvidia_rs_rmmod_rebinds_unbound_gpus_and_reloads_children(self):
+        # Simulate detached teardown pinning nvidia_rs after unbind: install.sh must
+        # request rollback bind for every GPU it unbound, reload dependent modules in
+        # reverse order, avoid installing new files, and exit non-zero.
+        rc, events, stderr = self.exercise(
+            pci_device_id='0x1380',
+            extra_devices=[('0000:02:00.0', '0x1db5')],
+            stage_gm20x=_make_fw_pack(True),
+            loaded_modules=('nvidia_rs_drm', 'nvidia_rs_uvm_bridge', 'nvidia_rs'),
+            fail_rmmod='nvidia_rs',
+        )
+        self.assertNotEqual(rc, 0)
+        self.assertIn('cat /sys/module/nvidia_rs/refcnt', stderr)
+        self.assertFalse([e for e in events if e.startswith('install:')], events)
+        unload_ops = [
+            e for e in events
+            if e.startswith(('rmmod:', 'unbind:', 'bind:', 'cmd:modprobe '))
+        ]
+        self.assertEqual(
+            unload_ops,
+            [
+                'rmmod:nvidia_rs_drm',
+                'rmmod:nvidia_rs_uvm_bridge',
+                'unbind:0000:01:00.0',
+                'unbind:0000:02:00.0',
+                'rmmod:nvidia_rs',
+                'bind:0000:01:00.0',
+                'bind:0000:02:00.0',
+                'cmd:modprobe nvidia_rs_uvm_bridge',
+                'cmd:modprobe nvidia_rs_drm',
+            ],
+        )
+
+    def test_failed_nvidia_rs_rmmod_rebinds_only_gpus_actually_unbound_and_tolerates_deferred_bind(self):
+        # Partial unbind + bind returning non-zero (e.g. -EPROBE_DEFER while detached
+        # teardown is still active) must still attempt every unbound GPU and warn clearly.
+        rc, events, stderr = self.exercise(
+            pci_device_id='0x1380',
+            extra_devices=[('0000:02:00.0', '0x1db5'), ('0000:03:00.0', '0x1db5')],
+            stage_gm20x=_make_fw_pack(True),
+            fail_unbind='0000:02:00.0',
+            fail_rmmod='nvidia_rs',
+            fail_bind='1',
+        )
+        self.assertNotEqual(rc, 0)
+        bind_ops = [e for e in events if e.startswith('bind:')]
+        self.assertEqual(bind_ops, ['bind:0000:01:00.0', 'bind:0000:03:00.0'])
+        self.assertIn('echo 0000:01:00.0 | sudo tee /sys/bus/pci/drivers/nvidia_rs/bind', stderr)
+        self.assertIn('echo 0000:03:00.0 | sudo tee /sys/bus/pci/drivers/nvidia_rs/bind', stderr)
+
+    def test_failed_child_module_rmmod_aborts_before_unbinding_gpus_and_reloads_earlier_children(self):
+        # A busy dependent module must abort before unbinding nvidia_rs GPUs and reload
+        # any dependent modules already removed earlier in the loop.
+        rc, events, stderr = self.exercise(
+            pci_device_id='0x1380',
+            stage_gm20x=_make_fw_pack(True),
+            loaded_modules=('nvidia_rs_drm', 'nvidia_rs_uvm_bridge', 'nvidia_rs'),
+            fail_rmmod='nvidia_rs_uvm_bridge',
+        )
+        self.assertNotEqual(rc, 0)
+        self.assertIn('failed to unload nvidia_rs_uvm_bridge', stderr)
+        self.assertFalse([e for e in events if e.startswith(('unbind:', 'bind:', 'install:'))], events)
+        self.assertEqual(
+            [e for e in events if e.startswith(('rmmod:', 'cmd:modprobe '))],
+            ['rmmod:nvidia_rs_drm', 'rmmod:nvidia_rs_uvm_bridge', 'cmd:modprobe nvidia_rs_drm'],
         )
 
 

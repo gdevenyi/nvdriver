@@ -669,15 +669,14 @@ if systemctl is-active --quiet nvidia-persistenced 2>/dev/null; then
   PERSISTENCED_WAS_ACTIVE=1
 fi
 sudo systemctl stop nvidia-persistenced 2>/dev/null || true
+UNMOUNTED_DEV_NODES=0
 for f in /dev/nvidia[0-9]* /dev/nvidiactl /dev/nvidia-uvm /dev/nvidia-modeset; do
-  if mountpoint -q "$f" 2>/dev/null; then sudo umount "$f" 2>/dev/null || true; fi
+  if mountpoint -q "$f" 2>/dev/null; then
+    if sudo umount "$f" 2>/dev/null; then
+      UNMOUNTED_DEV_NODES=1
+    fi
+  fi
 done
-if [ -d /sys/bus/pci/drivers/nvidia_rs ]; then
-  for dev in /sys/bus/pci/drivers/nvidia_rs/[0-9a-f][0-9a-f][0-9a-f][0-9a-f]:*; do
-    [ -e "$dev" ] || continue
-    echo "$(basename "$dev")" | sudo tee /sys/bus/pci/drivers/nvidia_rs/unbind >/dev/null 2>&1 || true
-  done
-fi
 if [ "$UNLOAD_STOCK" = "1" ]; then
   for m in nvidia_drm nvidia_modeset nvidia_uvm nvidia; do
     # Stock DRM/modeset modules can remain pinned by fbdev/DRM registration with no /dev/nvidia* holders (#178);
@@ -694,15 +693,71 @@ if [ "$UNLOAD_STOCK" = "1" ]; then
 else
   echo "Keeping stock NVIDIA modules loaded (UNLOAD_STOCK=0 / side-by-side mode)."
 fi
-for m in nvidia_rs_drm nvidia_rs_modeset nvidia_rs_peermem nvidia_rs_modeset_bridge nvidia_rs_uvm_bridge nvidia_rs; do
+
+UNBOUND_NVRS_BDFS=()
+UNLOADED_NVRS_MODS=()
+rollback_nvidia_rs_unload() {
+  local bdf i mod
+  for bdf in ${UNBOUND_NVRS_BDFS[@]+"${UNBOUND_NVRS_BDFS[@]}"}; do
+    # Writing to nvidia_rs/bind either immediately rebinds the device or—if a
+    # retained detached-teardown lease is still pinning nvidia_rs—registers the
+    # deferred reattach request so retained-lease release restores it once safe.
+    if ! echo "$bdf" | sudo tee /sys/bus/pci/drivers/nvidia_rs/bind >/dev/null 2>&1; then
+      echo "WARN: rollback bind for $bdf returned non-zero (if detached teardown is still active, reattachment was queued automatically); otherwise rebind with: echo $bdf | sudo tee /sys/bus/pci/drivers/nvidia_rs/bind" >&2
+    fi
+  done
+  for ((i = ${#UNLOADED_NVRS_MODS[@]} - 1; i >= 0; i--)); do
+    mod=${UNLOADED_NVRS_MODS[i]}
+    sudo modprobe "$mod" 2>/dev/null || true
+  done
+  if [ "$UNMOUNTED_DEV_NODES" = "1" ]; then
+    if ! { [ -d /sys/module/nvidia ] && [ ! -L /sys/module/nvidia ]; }; then
+      sudo bash tools/bind_dev_nodes.sh --bind >/dev/null 2>&1 || true
+    fi
+  fi
+  if [ "$PERSISTENCED_WAS_ACTIVE" = "1" ]; then
+    sudo systemctl start nvidia-persistenced 2>/dev/null || true
+  fi
+}
+
+# Unload dependent nvidia_rs_* modules before unbinding nvidia_rs so a busy child
+# module fails cleanly without unbinding active GPUs.
+for m in nvidia_rs_drm nvidia_rs_modeset nvidia_rs_peermem nvidia_rs_modeset_bridge nvidia_rs_uvm_bridge; do
   # A short-circuiting grep can give lsmod SIGPIPE under pipefail.
   module_list=$(lsmod)
-  if grep -q "^$m " <<<"$module_list"; then sudo rmmod "$m"; fi
+  if grep -q "^$m " <<<"$module_list"; then
+    if ! sudo rmmod "$m"; then
+      rollback_nvidia_rs_unload
+      echo "ABORT: failed to unload $m (something still holds it). Stop GPU users and rerun." >&2
+      echo "       sudo fuser -v /dev/nvidia*; cat /sys/module/$m/refcnt" >&2
+      exit 1
+    fi
+    UNLOADED_NVRS_MODS+=("$m")
+  fi
 done
+if [ -d /sys/bus/pci/drivers/nvidia_rs ]; then
+  for dev in /sys/bus/pci/drivers/nvidia_rs/[0-9a-f][0-9a-f][0-9a-f][0-9a-f]:*; do
+    [ -e "$dev" ] || continue
+    bdf=$(basename "$dev")
+    if echo "$bdf" | sudo tee /sys/bus/pci/drivers/nvidia_rs/unbind >/dev/null 2>&1; then
+      UNBOUND_NVRS_BDFS+=("$bdf")
+    fi
+  done
+fi
 module_list=$(lsmod)
 if grep -q '^nvidia_rs ' <<<"$module_list"; then
-  echo "ABORT: nvidia_rs is still loaded (something holds /dev/nvidia*). Stop GPU users and rerun." >&2
-  echo "       sudo fuser -v /dev/nvidia*" >&2
+  if ! sudo rmmod nvidia_rs; then
+    rollback_nvidia_rs_unload
+    echo "ABORT: failed to unload nvidia_rs (something holds /dev/nvidia* or detached teardown is still pinning it). Stop GPU users / wait for cleanup and rerun." >&2
+    echo "       sudo fuser -v /dev/nvidia*; cat /sys/module/nvidia_rs/refcnt" >&2
+    exit 1
+  fi
+fi
+module_list=$(lsmod)
+if grep -q '^nvidia_rs ' <<<"$module_list"; then
+  rollback_nvidia_rs_unload
+  echo "ABORT: nvidia_rs is still loaded (something holds /dev/nvidia* or detached teardown is still pinning it). Stop GPU users / wait for cleanup and rerun." >&2
+  echo "       sudo fuser -v /dev/nvidia*; cat /sys/module/nvidia_rs/refcnt" >&2
   exit 1
 fi
 
