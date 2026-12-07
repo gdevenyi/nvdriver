@@ -19,12 +19,15 @@ extern u32 nv_rs_uvm_iface_register_uvm_callbacks(size_t ops_cookie);
 extern void nv_rs_uvm_iface_deregister_uvm_ops(void);
 extern u32 nv_rs_uvm_iface_register_gpu(const u8 *uuid, void *out_info);
 extern void nv_rs_uvm_iface_unregister_gpu(const u8 *uuid);
-extern bool nv_rs_uvm_bridge_gpu_is_quiesced(const u8 *uuid);
-extern bool nv_rs_uvm_bridge_purge_quiesced_channels(const u8 *uuid);
+extern u64 nv_rs_uvm_bridge_gpu_incarnation(const u8 *uuid);
+extern bool nv_rs_uvm_bridge_gpu_is_quiesced(const u8 *uuid, u64 incarnation);
+extern bool nv_rs_uvm_bridge_purge_quiesced_channels(const u8 *uuid, u64 incarnation);
 extern bool nv_rs_uvm_bridge_channel_is_retained(u64 channel);
 extern bool nv_rs_uvm_bridge_channel_is_live(u64 channel, u64 tsg);
 extern u64 nv_rs_uvm_bridge_pop_reclaimed_vas(void);
 extern u64 nv_rs_uvm_bridge_pop_unconfirmed_vas(void);
+extern bool nv_rs_uvm_bridge_vas_gpu_identity(u64 va_space, u8 *uuid_out, u64 *incarnation_out);
+extern bool nv_rs_uvm_bridge_tsg_gpu_identity(u64 tsg, u8 *uuid_out, u64 *incarnation_out);
 extern bool nv_rs_uvm_bridge_vas_gpu_uuid(u64 va_space, u8 *uuid_out);
 extern bool nv_rs_uvm_bridge_tsg_gpu_uuid(u64 tsg, u8 *uuid_out);
 extern u32 nv_rs_uvm_iface_session_create(u64 *session_out, void *platform_out);
@@ -114,12 +117,15 @@ EXPORT_SYMBOL(nv_rs_uvm_iface_register_uvm_callbacks);
 EXPORT_SYMBOL(nv_rs_uvm_iface_deregister_uvm_ops);
 EXPORT_SYMBOL(nv_rs_uvm_iface_register_gpu);
 EXPORT_SYMBOL(nv_rs_uvm_iface_unregister_gpu);
+EXPORT_SYMBOL(nv_rs_uvm_bridge_gpu_incarnation);
 EXPORT_SYMBOL(nv_rs_uvm_bridge_gpu_is_quiesced);
 EXPORT_SYMBOL(nv_rs_uvm_bridge_purge_quiesced_channels);
 EXPORT_SYMBOL(nv_rs_uvm_bridge_channel_is_retained);
 EXPORT_SYMBOL(nv_rs_uvm_bridge_channel_is_live);
 EXPORT_SYMBOL(nv_rs_uvm_bridge_pop_reclaimed_vas);
 EXPORT_SYMBOL(nv_rs_uvm_bridge_pop_unconfirmed_vas);
+EXPORT_SYMBOL(nv_rs_uvm_bridge_vas_gpu_identity);
+EXPORT_SYMBOL(nv_rs_uvm_bridge_tsg_gpu_identity);
 EXPORT_SYMBOL(nv_rs_uvm_bridge_vas_gpu_uuid);
 EXPORT_SYMBOL(nv_rs_uvm_bridge_tsg_gpu_uuid);
 EXPORT_SYMBOL(nv_rs_uvm_iface_session_create);
@@ -204,28 +210,118 @@ EXPORT_SYMBOL(nv_rs_uvm_iface_deregister_uvm_events);
 /* Quarantine handoff owner that survives nvidia_rs_uvm_bridge.ko unload: records are
  * pre-allocated via nv_rs_uvm_retain_alloc() BEFORE host backing becomes GPU-visible,
  * so nv_rs_uvm_retain_commit() performs zero allocation during unload and can never lose
- * ownership under memory pressure. */
+ * ownership under memory pressure. Each record preserves the owning PCI attachment
+ * `incarnation` so a later attachment reusing the same GPU UUID can never release a
+ * frozen or unconfirmed prior attachment's backing. */
 struct nv_rs_retained_uvm_backing {
 	struct list_head node;
 	u8 uuid[16];
 	bool has_uuid;
 	bool permanently_frozen;
+	u64 incarnation;
 	void *cpu_ptr;
 	size_t alloc_size;
 	bool pages_exact;
 };
 
-typedef void (*nv_rs_uvm_quiesce_cb_t)(const u8 *uuid);
+#define NV_RS_MAX_FROZEN_UVM_UUIDS 64
+
+struct nv_rs_frozen_uvm_uuid {
+	bool used;
+	bool freeze_unspecified;
+	u8 uuid[16];
+	u64 max_frozen_incarnation;
+};
+
+typedef void (*nv_rs_uvm_remove_cb_t)(const u8 *uuid);
+typedef void (*nv_rs_uvm_incarnation_cb_t)(const u8 *uuid, u64 incarnation);
 
 static DEFINE_MUTEX(nv_rs_retained_uvm_lock);
 static LIST_HEAD(nv_rs_retained_uvm_list);
+static struct nv_rs_frozen_uvm_uuid nv_rs_frozen_uvm_uuids[NV_RS_MAX_FROZEN_UVM_UUIDS];
+static u64 nv_rs_uvm_global_frozen_floor;
+static bool nv_rs_uvm_global_freeze_unspecified;
 static DEFINE_MUTEX(nv_rs_quiesce_cb_lock);
-static nv_rs_uvm_quiesce_cb_t nv_rs_uvm_quiesce_cb;
-static nv_rs_uvm_quiesce_cb_t nv_rs_uvm_remove_cb;
-static nv_rs_uvm_quiesce_cb_t nv_rs_uvm_freeze_cb;
+static nv_rs_uvm_incarnation_cb_t nv_rs_uvm_quiesce_cb;
+static nv_rs_uvm_remove_cb_t nv_rs_uvm_remove_cb;
+static nv_rs_uvm_incarnation_cb_t nv_rs_uvm_freeze_cb;
 
-void nv_rs_uvm_bridge_register_quiesce_cb(nv_rs_uvm_quiesce_cb_t cb);
-void nv_rs_uvm_bridge_register_quiesce_cb(nv_rs_uvm_quiesce_cb_t cb)
+static void nv_rs_uvm_record_frozen_locked(const u8 *uuid, u64 incarnation)
+{
+	int i, free_slot = -1;
+
+	if (!uuid)
+		return;
+	for (i = 0; i < NV_RS_MAX_FROZEN_UVM_UUIDS; i++) {
+		struct nv_rs_frozen_uvm_uuid *slot = &nv_rs_frozen_uvm_uuids[i];
+
+		if (slot->used && memcmp(slot->uuid, uuid, sizeof(slot->uuid)) == 0) {
+			if (incarnation == 0)
+				slot->freeze_unspecified = true;
+			else if (incarnation > slot->max_frozen_incarnation)
+				slot->max_frozen_incarnation = incarnation;
+			return;
+		}
+		if (free_slot < 0 && !slot->used)
+			free_slot = i;
+	}
+	if (free_slot >= 0) {
+		struct nv_rs_frozen_uvm_uuid *slot = &nv_rs_frozen_uvm_uuids[free_slot];
+
+		slot->used = true;
+		slot->freeze_unspecified = (incarnation == 0);
+		memcpy(slot->uuid, uuid, sizeof(slot->uuid));
+		slot->max_frozen_incarnation = incarnation;
+		return;
+	}
+	/* Overflow fallback: fail closed for all incarnations <= incarnation (and
+	 * unspecified incarnations) so table saturation can never unfreeze old backing. */
+	if (incarnation == 0)
+		nv_rs_uvm_global_freeze_unspecified = true;
+	else if (incarnation > nv_rs_uvm_global_frozen_floor)
+		nv_rs_uvm_global_frozen_floor = incarnation;
+}
+
+static bool nv_rs_uvm_backing_is_frozen_locked(const u8 *uuid, u64 incarnation)
+{
+	int i;
+
+	if (!uuid)
+		return false;
+	if (incarnation == 0) {
+		if (nv_rs_uvm_global_freeze_unspecified || nv_rs_uvm_global_frozen_floor != 0)
+			return true;
+	} else if (incarnation <= nv_rs_uvm_global_frozen_floor) {
+		return true;
+	}
+	for (i = 0; i < NV_RS_MAX_FROZEN_UVM_UUIDS; i++) {
+		const struct nv_rs_frozen_uvm_uuid *slot = &nv_rs_frozen_uvm_uuids[i];
+
+		if (!slot->used || memcmp(slot->uuid, uuid, sizeof(slot->uuid)) != 0)
+			continue;
+		if (incarnation == 0)
+			return slot->freeze_unspecified || slot->max_frozen_incarnation != 0;
+		return incarnation <= slot->max_frozen_incarnation;
+	}
+	return false;
+}
+
+bool nv_rs_uvm_backing_is_frozen(const u8 *uuid, u64 incarnation);
+bool nv_rs_uvm_backing_is_frozen(const u8 *uuid, u64 incarnation)
+{
+	bool frozen;
+
+	if (!uuid)
+		return false;
+	mutex_lock(&nv_rs_retained_uvm_lock);
+	frozen = nv_rs_uvm_backing_is_frozen_locked(uuid, incarnation);
+	mutex_unlock(&nv_rs_retained_uvm_lock);
+	return frozen;
+}
+EXPORT_SYMBOL(nv_rs_uvm_backing_is_frozen);
+
+void nv_rs_uvm_bridge_register_quiesce_cb(nv_rs_uvm_incarnation_cb_t cb);
+void nv_rs_uvm_bridge_register_quiesce_cb(nv_rs_uvm_incarnation_cb_t cb)
 {
 	mutex_lock(&nv_rs_quiesce_cb_lock);
 	nv_rs_uvm_quiesce_cb = cb;
@@ -233,8 +329,8 @@ void nv_rs_uvm_bridge_register_quiesce_cb(nv_rs_uvm_quiesce_cb_t cb)
 }
 EXPORT_SYMBOL(nv_rs_uvm_bridge_register_quiesce_cb);
 
-void nv_rs_uvm_bridge_register_remove_cb(nv_rs_uvm_quiesce_cb_t cb);
-void nv_rs_uvm_bridge_register_remove_cb(nv_rs_uvm_quiesce_cb_t cb)
+void nv_rs_uvm_bridge_register_remove_cb(nv_rs_uvm_remove_cb_t cb);
+void nv_rs_uvm_bridge_register_remove_cb(nv_rs_uvm_remove_cb_t cb)
 {
 	mutex_lock(&nv_rs_quiesce_cb_lock);
 	nv_rs_uvm_remove_cb = cb;
@@ -242,8 +338,8 @@ void nv_rs_uvm_bridge_register_remove_cb(nv_rs_uvm_quiesce_cb_t cb)
 }
 EXPORT_SYMBOL(nv_rs_uvm_bridge_register_remove_cb);
 
-void nv_rs_uvm_bridge_register_freeze_cb(nv_rs_uvm_quiesce_cb_t cb);
-void nv_rs_uvm_bridge_register_freeze_cb(nv_rs_uvm_quiesce_cb_t cb)
+void nv_rs_uvm_bridge_register_freeze_cb(nv_rs_uvm_incarnation_cb_t cb);
+void nv_rs_uvm_bridge_register_freeze_cb(nv_rs_uvm_incarnation_cb_t cb)
 {
 	mutex_lock(&nv_rs_quiesce_cb_lock);
 	nv_rs_uvm_freeze_cb = cb;
@@ -276,22 +372,39 @@ void nv_rs_uvm_retain_free(void *handle)
 }
 EXPORT_SYMBOL(nv_rs_uvm_retain_free);
 
-static void nv_rs_uvm_release_retained_list_uuid(const u8 *uuid)
+static void nv_rs_uvm_release_retained_list_uuid(const u8 *uuid, u64 incarnation)
 {
 	LIST_HEAD(to_free);
 	struct nv_rs_retained_uvm_backing *entry, *tmp;
 
 	if (!uuid)
 		return;
-	/* Hold nv_rs_retained_uvm_lock continuously across the atomic quiescence check,
-	 * stale teardown-failed channel purge, and list detach so no newly activated
-	 * runtime's record can be detached by an earlier quiescence notification, while
-	 * skipping any entry permanently frozen by an unconfirmed prior incarnation. */
+	/* Hold nv_rs_retained_uvm_lock continuously across the incarnation-scoped quiescence
+	 * check, stale teardown-failed channel purge, and list detach so a newer attachment
+	 * reusing the same UUID can never detach an unconfirmed or frozen older attachment's
+	 * retained backing. */
 	mutex_lock(&nv_rs_retained_uvm_lock);
-	if (nv_rs_uvm_bridge_purge_quiesced_channels(uuid)) {
+	if (nv_rs_uvm_bridge_purge_quiesced_channels(uuid, incarnation)) {
 		list_for_each_entry_safe(entry, tmp, &nv_rs_retained_uvm_list, node) {
-			if (!entry->permanently_frozen && entry->has_uuid &&
-			    memcmp(entry->uuid, uuid, sizeof(entry->uuid)) == 0)
+			bool inc_ok;
+
+			if (entry->permanently_frozen || !entry->has_uuid ||
+			    memcmp(entry->uuid, uuid, sizeof(entry->uuid)) != 0)
+				continue;
+			if (nv_rs_uvm_backing_is_frozen_locked(entry->uuid, entry->incarnation)) {
+				entry->permanently_frozen = true;
+				continue;
+			}
+			if (incarnation == 0 || entry->incarnation == 0 ||
+			    entry->incarnation == incarnation) {
+				inc_ok = true;
+			} else {
+				/* Allow release of an earlier incarnation ONLY if RM verified
+				 * same-PCI-device adoption or independent quiescence for it. */
+				inc_ok = nv_rs_uvm_bridge_gpu_is_quiesced(entry->uuid,
+									  entry->incarnation);
+			}
+			if (inc_ok)
 				list_move_tail(&entry->node, &to_free);
 		}
 	}
@@ -313,46 +426,61 @@ static void nv_rs_uvm_release_retained_list_uuid(const u8 *uuid)
 	}
 }
 
-void nv_rs_uvm_freeze_retained_backing_uuid(const u8 *uuid);
-void nv_rs_uvm_freeze_retained_backing_uuid(const u8 *uuid)
+void nv_rs_uvm_freeze_retained_backing_uuid(const u8 *uuid, u64 incarnation);
+void nv_rs_uvm_freeze_retained_backing_uuid(const u8 *uuid, u64 incarnation)
 {
 	struct nv_rs_retained_uvm_backing *entry;
 
 	if (!uuid)
 		return;
-	/* Notify the bridge FIRST (under nv_rs_quiesce_cb_lock) before freezing
-	 * nv_rs_retained_uvm_list so any record handed off during concurrent bridge
-	 * unload (which holds g_bridge_lock across retain_commit and unregisters
-	 * freeze_cb only after draining) is guaranteed to be seen as frozen. */
+	/* Record the frozen incarnation cutoff FIRST under nv_rs_retained_uvm_lock so any
+	 * concurrent retain_commit or bridge quarantine/free check immediately sees this
+	 * attachment as frozen, then notify the bridge under nv_rs_quiesce_cb_lock (strict
+	 * lock order: never hold nv_rs_retained_uvm_lock across nv_rs_quiesce_cb_lock), then
+	 * re-scan nv_rs_retained_uvm_list for any concurrent handoffs. */
+	mutex_lock(&nv_rs_retained_uvm_lock);
+	nv_rs_uvm_record_frozen_locked(uuid, incarnation);
+	list_for_each_entry(entry, &nv_rs_retained_uvm_list, node) {
+		if (entry->has_uuid &&
+		    memcmp(entry->uuid, uuid, sizeof(entry->uuid)) == 0 &&
+		    (incarnation == 0 || entry->incarnation == 0 ||
+		     entry->incarnation <= incarnation))
+			entry->permanently_frozen = true;
+	}
+	mutex_unlock(&nv_rs_retained_uvm_lock);
+
 	mutex_lock(&nv_rs_quiesce_cb_lock);
 	if (nv_rs_uvm_freeze_cb)
-		nv_rs_uvm_freeze_cb(uuid);
+		nv_rs_uvm_freeze_cb(uuid, incarnation);
 	mutex_unlock(&nv_rs_quiesce_cb_lock);
 
 	mutex_lock(&nv_rs_retained_uvm_lock);
 	list_for_each_entry(entry, &nv_rs_retained_uvm_list, node) {
-		if (entry->has_uuid && memcmp(entry->uuid, uuid, sizeof(entry->uuid)) == 0)
+		if (entry->has_uuid &&
+		    memcmp(entry->uuid, uuid, sizeof(entry->uuid)) == 0 &&
+		    (incarnation == 0 || entry->incarnation == 0 ||
+		     entry->incarnation <= incarnation))
 			entry->permanently_frozen = true;
 	}
 	mutex_unlock(&nv_rs_retained_uvm_lock);
 }
 
-void nv_rs_uvm_release_retained_backing_uuid(const u8 *uuid);
-void nv_rs_uvm_release_retained_backing_uuid(const u8 *uuid)
+void nv_rs_uvm_release_retained_backing_uuid(const u8 *uuid, u64 incarnation);
+void nv_rs_uvm_release_retained_backing_uuid(const u8 *uuid, u64 incarnation)
 {
 	if (!uuid)
 		return;
-	nv_rs_uvm_release_retained_list_uuid(uuid);
+	nv_rs_uvm_release_retained_list_uuid(uuid, incarnation);
 	mutex_lock(&nv_rs_quiesce_cb_lock);
 	if (nv_rs_uvm_quiesce_cb)
-		nv_rs_uvm_quiesce_cb(uuid);
+		nv_rs_uvm_quiesce_cb(uuid, incarnation);
 	mutex_unlock(&nv_rs_quiesce_cb_lock);
 }
 
-void nv_rs_uvm_retain_commit(void *handle, const u8 *uuid, void *cpu_ptr, size_t alloc_size,
-			     bool pages_exact);
-void nv_rs_uvm_retain_commit(void *handle, const u8 *uuid, void *cpu_ptr, size_t alloc_size,
-			     bool pages_exact)
+void nv_rs_uvm_retain_commit(void *handle, const u8 *uuid, u64 incarnation, void *cpu_ptr,
+			     size_t alloc_size, bool pages_exact);
+void nv_rs_uvm_retain_commit(void *handle, const u8 *uuid, u64 incarnation, void *cpu_ptr,
+			     size_t alloc_size, bool pages_exact)
 {
 	struct nv_rs_retained_uvm_backing *entry = handle;
 	bool quiesced = false;
@@ -362,9 +490,12 @@ void nv_rs_uvm_retain_commit(void *handle, const u8 *uuid, void *cpu_ptr, size_t
 		return;
 	}
 	mutex_lock(&nv_rs_retained_uvm_lock);
-	if (uuid && nv_rs_uvm_bridge_purge_quiesced_channels(uuid)) {
+	if (uuid && !nv_rs_uvm_backing_is_frozen_locked(uuid, incarnation) &&
+	    nv_rs_uvm_bridge_purge_quiesced_channels(uuid, incarnation)) {
 		quiesced = true;
 	} else if (entry) {
+		bool is_frozen = uuid && nv_rs_uvm_backing_is_frozen_locked(uuid, incarnation);
+
 		if (uuid) {
 			memcpy(entry->uuid, uuid, sizeof(entry->uuid));
 			entry->has_uuid = true;
@@ -372,7 +503,8 @@ void nv_rs_uvm_retain_commit(void *handle, const u8 *uuid, void *cpu_ptr, size_t
 			memset(entry->uuid, 0, sizeof(entry->uuid));
 			entry->has_uuid = false;
 		}
-		entry->permanently_frozen = false;
+		entry->incarnation = incarnation;
+		entry->permanently_frozen = is_frozen;
 		entry->cpu_ptr = cpu_ptr;
 		entry->alloc_size = alloc_size;
 		entry->pages_exact = pages_exact;
@@ -393,10 +525,10 @@ void nv_rs_uvm_retain_commit(void *handle, const u8 *uuid, void *cpu_ptr, size_t
 }
 EXPORT_SYMBOL(nv_rs_uvm_retain_commit);
 
-void nv_rs_uvm_retain_commit_frozen(void *handle, const u8 *uuid, void *cpu_ptr, size_t alloc_size,
-				    bool pages_exact);
-void nv_rs_uvm_retain_commit_frozen(void *handle, const u8 *uuid, void *cpu_ptr, size_t alloc_size,
-				    bool pages_exact)
+void nv_rs_uvm_retain_commit_frozen(void *handle, const u8 *uuid, u64 incarnation, void *cpu_ptr,
+				    size_t alloc_size, bool pages_exact);
+void nv_rs_uvm_retain_commit_frozen(void *handle, const u8 *uuid, u64 incarnation, void *cpu_ptr,
+				    size_t alloc_size, bool pages_exact)
 {
 	struct nv_rs_retained_uvm_backing *entry = handle;
 
@@ -413,6 +545,7 @@ void nv_rs_uvm_retain_commit_frozen(void *handle, const u8 *uuid, void *cpu_ptr,
 			memset(entry->uuid, 0, sizeof(entry->uuid));
 			entry->has_uuid = false;
 		}
+		entry->incarnation = incarnation;
 		entry->permanently_frozen = true;
 		entry->cpu_ptr = cpu_ptr;
 		entry->alloc_size = alloc_size;

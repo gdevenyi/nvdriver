@@ -5189,12 +5189,17 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
     /// Allocates a dynamic DMA VA range checking reservations across all handles sharing the
     /// same hardware root / `space_id` as well as all live and pending-cleanup `dma_maps` records
     /// on the same `(gpu, space_pdb, space_id)` root (aligning with [`Self::reserve_dma_map`]).
+    /// Like [`Self::alloc_dma_va`], recording the caller's exact canonical `(device, gpu, root)`
+    /// in `memory.dma_mappings` so dynamic and fixed-VA maps for an explicit or device-default
+    /// split-RM VA space share one ledger identity.
     #[allow(clippy::too_many_arguments)]
     #[inline(never)]
-    pub fn alloc_dma_va(
+    pub fn alloc_dma_va_for_root(
         &mut self,
         client: u32,
+        device: u32,
         space: u32,
+        root: memory::DmaRoot,
         dma: u32,
         memory: u32,
         gpu: u32,
@@ -5250,9 +5255,12 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
             dma_maps,
             ..
         } = self;
-        mem_table.alloc_dma_va_in_space_with_extra(
+        mem_table.alloc_dma_va_in_space_for_root_with_extra(
             client,
+            device,
             space,
+            gpu,
+            root,
             dma,
             memory,
             size,
@@ -5301,6 +5309,36 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
                 }
                 true
             },
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[inline(never)]
+    pub fn alloc_dma_va(
+        &mut self,
+        client: u32,
+        space: u32,
+        dma: u32,
+        memory: u32,
+        gpu: u32,
+        space_pdb: u64,
+        space_id: u64,
+        size: u64,
+        mapped_size: u64,
+    ) -> Option<(u64, usize)> {
+        let root = memory::DmaRoot::SharedPdb(space_pdb);
+        self.alloc_dma_va_for_root(
+            client,
+            0,
+            space,
+            root,
+            dma,
+            memory,
+            gpu,
+            space_pdb,
+            space_id,
+            size,
+            mapped_size,
         )
     }
 
@@ -5786,10 +5824,12 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
             })
     }
     /// Computes the effective hardware DMA root identity for `(uses_gsp_rm, client, device, space)`.
-    /// Pre-GSP GPUs install all RM DMA mappings into the GPU's single `rm_default_pdb`
-    /// (`DmaRoot::SharedPdb(0)`). Split-RM / GSP-RM GPUs install mappings into either an explicit
-    /// kernel-managed `0x90f1` VA space (`DmaRoot::ExplicitSpace`) or the originating `Device`
-    /// handle's implicit default VA space (`DmaRoot::DeviceDefault`).
+    /// Pre-GSP GPUs install RM DMA mappings into the GPU's `rm_default_pdb` (`DmaRoot::SharedPdb(0)`)
+    /// or an explicit VA space's non-zero page directory (`DmaRoot::SharedPdb(pdb)`). Split-RM /
+    /// GSP-RM GPUs install mappings into either an explicit kernel-managed `0x90f1` VA space
+    /// (`DmaRoot::ExplicitSpace(space_id)`) or the Device's shared default VA-space identity
+    /// (`DmaRoot::DeviceDefaultSpace(default_space_id)` so `hClientShare`-aliased Devices resolve
+    /// to one ledger key while independent Devices remain distinct).
     pub fn effective_dma_root(
         &self,
         uses_gsp_rm: bool,
@@ -5802,7 +5842,20 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         }
         match self.explicit_kernel_space_id(client, space) {
             Some(space_id) => memory::DmaRoot::ExplicitSpace(space_id),
-            None => memory::DmaRoot::DeviceDefault { client, device },
+            None => {
+                let sid = self.device_default_space_id(client, device);
+                let sid = if sid != 0 {
+                    sid
+                } else {
+                    self.ancestor_device(client, device)
+                        .map_or(0, |d| d.default_space_id)
+                };
+                if sid != 0 {
+                    memory::DmaRoot::DeviceDefaultSpace(sid)
+                } else {
+                    memory::DmaRoot::DeviceDefault { client, device }
+                }
+            }
         }
     }
     /// Whether the RUSD poll slab can accept another `UserSharedDataPoll` entry.
@@ -6534,7 +6587,11 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
                         && existing.space_id == rec.space_id
                     {
                         let prev = *existing;
-                        *existing = rec;
+                        *existing = DmaMapRecord {
+                            permanently_frozen: existing.permanently_frozen
+                                || rec.permanently_frozen,
+                            ..rec
+                        };
                         return Ok(Some(prev));
                     }
                 }
@@ -6564,6 +6621,8 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
                             *existing = DmaMapRecord {
                                 va: merged_va,
                                 size: merged_size,
+                                permanently_frozen: existing.permanently_frozen
+                                    || rec.permanently_frozen,
                                 ..rec
                             };
                             return Ok(Some(prev));
@@ -6651,15 +6710,16 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
             .flatten()
             .any(|r| r.pending_cleanup && r.gpu == gpu && r.va == va && r.size >= min_size)
     }
-    /// Permanently freezes all currently `pending_cleanup` DMA mapping records for `gpu` so a
-    /// replacement PCI incarnation's quiesce notification cannot release backing still referenced
-    /// by an unconfirmed prior incarnation, while leaving future incarnations' records free to
-    /// clean up normally. Returns `true` iff any `pending_cleanup` record for `gpu` is frozen.
+    /// Permanently freezes all existing DMA mapping records (both `pending_cleanup` AND still-live
+    /// records that may be demoted to `pending_cleanup` during later client teardown) for `gpu` so
+    /// a replacement PCI incarnation's quiesce notification cannot release backing still referenced
+    /// by an unconfirmed prior incarnation, while leaving records created after the freeze free to
+    /// clean up normally. Returns `true` iff any record for `gpu` is frozen.
     pub fn freeze_pending_dma_for_gpu(&mut self, gpu: u32) -> bool {
         let mut any_frozen = false;
         for slot in self.dma_maps.iter_mut() {
             if let Some(rec) = slot.as_mut() {
-                if rec.pending_cleanup && rec.gpu == gpu {
+                if rec.gpu == gpu {
                     rec.permanently_frozen = true;
                     any_frozen = true;
                 }
@@ -9568,7 +9628,11 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             {
                 let restore_sparse =
                     rec.dma_sparse && (rec.dma != object.handle || sparse_has_other_ref);
-                let can_release = if !self.engine.has_engine() && !rec.hw_mapped {
+                let can_release = if rec.permanently_frozen {
+                    // Frozen live mapping from an unconfirmed prior incarnation: never touch a
+                    // replacement GPU's BAR0 or release its backing; demote to frozen pending.
+                    false
+                } else if !self.engine.has_engine() && !rec.hw_mapped {
                     true
                 } else {
                     let st = self.unmap_range_for_space(

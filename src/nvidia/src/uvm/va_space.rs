@@ -255,6 +255,32 @@ pub fn map_external_host_pages(
     Ok(())
 }
 
+/// Outcome of [`Backend::map_channel_resource`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ChannelMapOutcome {
+    /// PTEs were installed cleanly at `va` with confirmed TLB invalidation.
+    Mapped,
+    /// Mapping failed and any partial PTE writes were rolled back with confirmed TLB
+    /// invalidation (or no PTEs were installed); the VA reservation may be released.
+    FailedRolledBack(NvStatus),
+    /// Mapping failed after writing PTEs whose rollback could not confirm TLB invalidation;
+    /// the VA must stay reserved and excluded from TSG reuse until GPU VA-space teardown.
+    FailedRollbackUnconfirmed(NvStatus),
+}
+
+/// Outcome of [`Backend::bind_channel`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ChannelBindOutcome {
+    /// Channel was bound cleanly with confirmed TLB invalidation.
+    Bound,
+    /// Bind failed and the channel is confirmed not running / not bound (either never bound
+    /// or stopped cleanly on rollback); callers may release safe resource mappings.
+    FailedStopped(NvStatus),
+    /// Bind failed after installing hardware state whose stop could not be confirmed;
+    /// resource mappings for this channel must stay intact until GPU VA-space teardown.
+    FailedUnstopped(NvStatus),
+}
+
 /// Outcome of [`Backend::unmap_channel_resource`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ChannelUnmapOutcome {
@@ -355,7 +381,7 @@ pub trait Backend {
         gpu_va_space: u64,
         resource: &ChannelResource,
         va: u64,
-    ) -> Result<NvStatus, Unavailable>;
+    ) -> Result<ChannelMapOutcome, Unavailable>;
     /// Teardown of a channel resource mapping whose last user left.
     /// Returns [`ChannelUnmapOutcome::Cleared`] only when PTEs are cleared and TLB invalidation
     /// is confirmed, [`ChannelUnmapOutcome::RetainedMapped`] when unmap was skipped and PTEs
@@ -381,7 +407,7 @@ pub trait Backend {
         gpu_va_space: u64,
         channel: u64,
         bindings: &[(u32, u64)],
-    ) -> Result<NvStatus, Unavailable>;
+    ) -> Result<ChannelBindOutcome, Unavailable>;
     /// `uvm_user_channel_stop`: `StopChannel` with `immediate` =
     /// `va_space->user_channel_stops_are_immediate` (`uvm_user_channel.c:787-788`), and
     /// whether anything confirms that the channel stopped.
@@ -664,12 +690,18 @@ pub struct VaSpace<const R: usize, const C: usize> {
     /// (`uvm_test.c:86-92`). This module does not route that ioctl, so it stays false.
     user_channel_stops_are_immediate: bool,
     /// One bit per GPU id: its GPU VA space has a channel whose stop was not confirmed
-    /// ([`ChannelStop::Unconfirmed`]). Until that GPU VA space goes, its channels stay
-    /// registered and mapped and the backend holds the memory it may map
-    /// (`Backend::hold_gpu_va_space`), and then it is kept whole
+    /// ([`ChannelStop::Unconfirmed`] or [`ChannelBindOutcome::FailedUnstopped`]). Until that
+    /// GPU VA space goes, its channels stay registered and mapped and the backend holds the
+    /// memory it may map (`Backend::hold_gpu_va_space`), and then it is kept whole
     /// (`Backend::keep_gpu_va_space`) instead of unmapped. Not in stock, which unmaps after
     /// any stop (`channel_stop`).
     unstopped_gpus: u32,
+    /// One bit per GPU id: its GPU VA space has at least one retained channel-resource
+    /// mapping whose PTE/TLB cleanup could not be confirmed (`UnconfirmedClear`,
+    /// `RetainedMapped`, or `FailedRollbackUnconfirmed`). Keeps backing held and keeps the
+    /// page tree whole on `remove_gpu_va_space`, without blocking `unregister_channel` from
+    /// detaching other channels that stopped cleanly.
+    uncertain_cleanup_gpus: u32,
 }
 
 /// `uvm_api_range_invalid_aligned`.
@@ -844,6 +876,7 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
             tools_queue_active: [false; 8],
             user_channel_stops_are_immediate: false,
             unstopped_gpus: 0,
+            uncertain_cleanup_gpus: 0,
         }
     }
 
@@ -1411,17 +1444,17 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
                 self.hold_unstopped(backend, gpu)?;
             }
         }
-        let mut keep = self.unstopped_gpus >> gpu & 1 != 0;
+        let mut keep = ((self.unstopped_gpus | self.uncertain_cleanup_gpus) >> gpu) & 1 != 0;
         for index in 0..C {
             if self.channels[index]
                 .as_ref()
                 .is_some_and(|channel| channel.gpu == gpu)
             {
                 self.detach_channel(backend, index, keep)?;
-                keep = self.unstopped_gpus >> gpu & 1 != 0;
+                keep = ((self.unstopped_gpus | self.uncertain_cleanup_gpus) >> gpu) & 1 != 0;
             }
         }
-        keep = self.unstopped_gpus >> gpu & 1 != 0;
+        keep = ((self.unstopped_gpus | self.uncertain_cleanup_gpus) >> gpu) & 1 != 0;
         self.release_retained_unstopped_channel_ranges(gpu);
         self.unmap_maps_within(backend, gpu, (!keep).then_some(token), 0, u64::MAX)?;
         for range in self.ranges[..self.range_count].iter_mut().flatten() {
@@ -1441,6 +1474,7 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
         }
         if keep {
             self.unstopped_gpus &= !(1 << gpu);
+            self.uncertain_cleanup_gpus &= !(1 << gpu);
             backend.keep_gpu_va_space(token)?;
         } else {
             backend.destroy_gpu_va_space(token)?;
@@ -1507,6 +1541,7 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
         }
         let mut mapped = 0u32;
         let mut result = status::OK;
+        let mut backend_err: Option<Unavailable> = None;
         for index in 0..count as usize {
             let attributes = MappingAttributes::read(block, 0x18 + ioctl::ATTRIBUTES_SIZE * index);
             if mapping_type_invalid(attributes.mapping_type)
@@ -1531,7 +1566,17 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
             }
             // uvm_unmap_external_in_range: unmap or split any existing mappings of this GPU
             // overlapping [base, end] (matches `uvm_ext_gpu_map_split` in `uvm_map_external.c`).
-            let split_status = self.unmap_external_in_range(backend, gpu.id, token, base, end)?;
+            // Route backend errors through the multi-GPU rollback loop below rather than
+            // returning early via `?` so mappings already installed on earlier GPUs are rolled
+            // back cleanly.
+            let split_status = match self.unmap_external_in_range(backend, gpu.id, token, base, end)
+            {
+                Ok(st) => st,
+                Err(err) => {
+                    backend_err = Some(err);
+                    break;
+                }
+            };
             if split_status != status::OK {
                 if split_status == status::NO_MEMORY {
                     backend.external_map_table_full(gpu.id);
@@ -1544,7 +1589,13 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
                 result = status::NO_MEMORY;
                 break;
             }
-            result = backend.map_external(token, &memory, base, length, offset, &attributes)?;
+            result = match backend.map_external(token, &memory, base, length, offset, &attributes) {
+                Ok(st) => st,
+                Err(err) => {
+                    backend_err = Some(err);
+                    break;
+                }
+            };
             if result != status::OK {
                 break;
             }
@@ -1563,13 +1614,23 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
             );
             mapped |= 1 << gpu.id;
         }
-        if result != status::OK {
-            // Tear down only the mappings this call created.
+        if result != status::OK || backend_err.is_some() {
+            // Tear down only the mappings this call created. Keep rolling back remaining GPUs
+            // even if one GPU's rollback unmap fails (`unmap_maps_within` preserves any
+            // unconfirmed entry in `self.maps`).
+            let mut rollback_err: Option<Unavailable> = None;
             for gpu in 0..MAX_GPUS as u8 {
                 if mapped >> gpu & 1 != 0 {
                     let token = self.gpu_va_space(gpu);
-                    self.unmap_maps_within(backend, gpu, token, base, end)?;
+                    if let Err(err) = self.unmap_maps_within(backend, gpu, token, base, end) {
+                        if rollback_err.is_none() {
+                            rollback_err = Some(err);
+                        }
+                    }
                 }
+            }
+            if let Some(err) = backend_err.or(rollback_err) {
+                return Err(err);
             }
         }
         Ok(result)
@@ -1981,10 +2042,11 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
                 }
             }
         }
-        let mut reached_bind = false;
-        let mut mapped = [false; MAX_CHANNEL_RESOURCES];
+        let mut bind_outcome: Option<ChannelBindOutcome> = None;
+        let mut mapped_mask = 0u32;
+        let mut rollback_unconfirmed_mask = 0u32;
         if result == status::OK {
-            let (st, did_bind, did_map) = Self::map_and_bind_channel(
+            let (st, outcome, did_map, did_unconfirmed) = Self::map_and_bind_channel(
                 backend,
                 token,
                 &info,
@@ -1992,8 +2054,9 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
                 &created[..count],
             )?;
             result = st;
-            reached_bind = did_bind;
-            mapped = did_map;
+            bind_outcome = outcome;
+            mapped_mask = did_map;
+            rollback_unconfirmed_mask = did_unconfirmed;
         }
         if let (true, Some(slot)) = (result == status::OK, slot) {
             self.channels[slot] = Some(Channel {
@@ -2011,23 +2074,30 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
             }
             return Ok(status::OK);
         }
-        // Error paths: retain ranges ONLY when THIS attempt reached `bind_channel` (so all
-        // created resources were mapped and the attempted bind may still reference them) AND
-        // the backend kept mappings for an unstopped channel. When this attempt failed before
-        // bind, release reservations for resources that were never mapped so a retry cannot
-        // observe `created == false` and skip a required map.
-        if reached_bind && backend.gpu_va_space_keeps_channel_mappings(token) {
+        // Error paths: retain ranges as unstopped ONLY when THIS attempt's `bind_channel`
+        // left the channel bound or its stop unconfirmed (`ChannelBindOutcome::FailedUnstopped`).
+        // All other failures (including `FailedStopped` even if an earlier channel left the
+        // GPU VA space holding channel mappings) route through `release_channel_ranges_filtered`
+        // so `RetainedMapped`, `UnconfirmedClear`, and `FailedRollbackUnconfirmed` are preserved
+        // while safe reservations and the failed channel handle are released cleanly.
+        if matches!(bind_outcome, Some(ChannelBindOutcome::FailedUnstopped(_))) {
             self.retain_unstopped_channel_ranges(&channel);
             self.hold_unstopped(backend, channel.gpu)?;
         } else {
-            self.release_channel_ranges_filtered(backend, &channel, &created, &mapped)?;
+            self.release_channel_ranges_filtered(
+                backend,
+                &channel,
+                &created,
+                mapped_mask,
+                rollback_unconfirmed_mask,
+            )?;
             backend.release_channel(info.token)?;
         }
         Ok(result)
     }
 
     /// Out-of-line helper keeping `bindings` off `register_channel`'s stack frame.
-    /// Returns `(status, reached_bind, mapped_by_this_attempt)`.
+    /// Returns `(status, bind_outcome, mapped_mask, rollback_unconfirmed_mask)`.
     #[inline(never)]
     fn map_and_bind_channel(
         backend: &mut impl Backend,
@@ -2035,25 +2105,42 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
         info: &ChannelInfo,
         ranges: &[u64],
         created: &[bool],
-    ) -> Result<(NvStatus, bool, [bool; MAX_CHANNEL_RESOURCES]), Unavailable> {
+    ) -> Result<(NvStatus, Option<ChannelBindOutcome>, u32, u32), Unavailable> {
         let count = ranges.len();
         let mut result = status::OK;
         let mut bindings = [(0u32, 0u64); MAX_CHANNEL_RESOURCES];
-        let mut mapped = [false; MAX_CHANNEL_RESOURCES];
+        let mut mapped_mask = 0u32;
+        let mut rollback_unconfirmed_mask = 0u32;
         for (index, resource) in info.resources[..count].iter().enumerate() {
             bindings[index] = (resource.id, ranges[index]);
             if created[index] && result == status::OK {
-                result = backend.map_channel_resource(token, resource, ranges[index])?;
-                if result == status::OK {
-                    mapped[index] = true;
+                match backend.map_channel_resource(token, resource, ranges[index])? {
+                    ChannelMapOutcome::Mapped => {
+                        mapped_mask |= 1u32 << index;
+                    }
+                    ChannelMapOutcome::FailedRolledBack(st) => {
+                        result = st;
+                    }
+                    ChannelMapOutcome::FailedRollbackUnconfirmed(st) => {
+                        rollback_unconfirmed_mask |= 1u32 << index;
+                        result = st;
+                    }
                 }
             }
         }
-        let reached_bind = result == status::OK;
-        if reached_bind {
-            result = backend.bind_channel(token, info.token, &bindings[..count])?;
-        }
-        Ok((result, reached_bind, mapped))
+        let bind_outcome = if result == status::OK {
+            let outcome = backend.bind_channel(token, info.token, &bindings[..count])?;
+            result = match outcome {
+                ChannelBindOutcome::Bound => status::OK,
+                ChannelBindOutcome::FailedStopped(st) | ChannelBindOutcome::FailedUnstopped(st) => {
+                    st
+                }
+            };
+            Some(outcome)
+        } else {
+            None
+        };
+        Ok((result, bind_outcome, mapped_mask, rollback_unconfirmed_mask))
     }
 
     /// `create_va_range`: the range of a group's buffer is shared by its channels;
@@ -2177,15 +2264,18 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
     }
 
     /// Error-path rollback of `register_channel`: drops reservations for never-mapped
-    /// resources immediately, and for mapped ranges releases the VA reservation ONLY when
-    /// `unmap_channel_resource` confirms PTE removal and TLB invalidation; otherwise retains
-    /// the VA reservation until the GPU VA space is detached.
+    /// resources immediately, preserves failed mappings whose rollback could not confirm TLB
+    /// invalidation (`rollback_unconfirmed_mask`) with `pte_uncertain = true`, and for mapped
+    /// ranges releases the VA reservation ONLY when `unmap_channel_resource` confirms PTE
+    /// removal and TLB invalidation; otherwise retains the VA reservation until the GPU VA
+    /// space is detached.
     fn release_channel_ranges_filtered(
         &mut self,
         backend: &mut impl Backend,
         channel: &Channel,
         created: &[bool; MAX_CHANNEL_RESOURCES],
-        mapped: &[bool; MAX_CHANNEL_RESOURCES],
+        mapped_mask: u32,
+        rollback_unconfirmed_mask: u32,
     ) -> Result<(), Unavailable> {
         let mut retained_any = false;
         for index in 0..channel.resource_count {
@@ -2205,8 +2295,18 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
             else {
                 continue;
             };
+            let unconfirmed_rollback = (rollback_unconfirmed_mask >> index) & 1 != 0;
             if *ref_count == 1 {
-                if !created[index] || mapped[index] {
+                if unconfirmed_rollback || *pte_uncertain {
+                    // Partial PTE writes could not confirm rollback TLB invalidation: keep VA
+                    // reserved until GPU VA-space teardown and exclude it from TSG reuse.
+                    *retained_unstopped_refs = retained_unstopped_refs.saturating_add(1);
+                    *pte_uncertain = true;
+                    self.ranges[range_idx] = Some(range);
+                    retained_any = true;
+                    continue;
+                }
+                if !created[index] || ((mapped_mask >> index) & 1 != 0) {
                     let outcome = match self.gpu_va_space(channel.gpu) {
                         Some(token) => backend.unmap_channel_resource(
                             token,
@@ -2238,24 +2338,45 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
                 }
                 self.remove_range(range_idx);
             } else {
+                if unconfirmed_rollback {
+                    *pte_uncertain = true;
+                }
                 *ref_count -= 1;
                 self.ranges[range_idx] = Some(range);
             }
         }
         if retained_any {
-            self.hold_unstopped(backend, channel.gpu)?;
+            self.hold_uncertain_cleanup(backend, channel.gpu)?;
         }
         Ok(())
     }
 
     /// Records that a channel in the GPU VA space of `gpu` was not confirmed stopped
-    /// ([`ChannelStop::Unconfirmed`]), as soon as the stop returns: from then on the channels
-    /// of that GPU VA space stay registered and mapped (`unregister_channel`), the backend
-    /// frees no memory a mapping in it may reach (`Backend::hold_gpu_va_space`), and when it
-    /// goes it is kept whole (`remove_gpu_va_space`). A channel is registered only in a
-    /// registered GPU VA space and is detached before that goes, so there is one.
+    /// ([`ChannelStop::Unconfirmed`] or [`ChannelBindOutcome::FailedUnstopped`]), as soon as
+    /// the stop returns: from then on the channels of that GPU VA space stay registered and
+    /// mapped (`unregister_channel`), the backend frees no memory a mapping in it may reach
+    /// (`Backend::hold_gpu_va_space`), and when it goes it is kept whole
+    /// (`remove_gpu_va_space`). A channel is registered only in a registered GPU VA space and
+    /// is detached before that goes, so there is one.
     fn hold_unstopped(&mut self, backend: &mut impl Backend, gpu: u8) -> Result<(), Unavailable> {
         self.unstopped_gpus |= 1 << gpu;
+        match self.gpu_va_space(gpu) {
+            Some(token) => backend.hold_gpu_va_space(token),
+            None => Ok(()),
+        }
+    }
+
+    /// Records that a GPU VA space has a retained channel-resource mapping whose PTE/TLB
+    /// cleanup could not be confirmed (`UnconfirmedClear`, `RetainedMapped`, or
+    /// `FailedRollbackUnconfirmed`). Holds backing (`Backend::hold_gpu_va_space`) and keeps
+    /// the GPU VA space whole on `remove_gpu_va_space`, without setting `unstopped_gpus` so
+    /// other channels that stop cleanly may still detach in `unregister_channel`.
+    fn hold_uncertain_cleanup(
+        &mut self,
+        backend: &mut impl Backend,
+        gpu: u8,
+    ) -> Result<(), Unavailable> {
+        self.uncertain_cleanup_gpus |= 1 << gpu;
         match self.gpu_va_space(gpu) {
             Some(token) => backend.hold_gpu_va_space(token),
             None => Ok(()),
@@ -2328,7 +2449,7 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
             }
         }
         if retained_any {
-            self.hold_unstopped(backend, gpu)?;
+            self.hold_uncertain_cleanup(backend, gpu)?;
         }
         self.channels[index] = None;
         if keep {
@@ -2844,6 +2965,7 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
         }
         self.flags = 0;
         self.unstopped_gpus = 0;
+        self.uncertain_cleanup_gpus = 0;
         self.mm_state = MmState::Uninitialized;
         self.range_group_counter = 0;
         self.mps_server_id = 0;

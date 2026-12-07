@@ -3312,10 +3312,25 @@ fn pre_unmap_memory_dma(node: &Node, owner: u64, top: &[u8]) -> Option<u32> {
     let g = ga10x::get(gpu)?;
     let page_off = raw_va & 0xfff;
     let va_aligned = raw_va & !0xfff;
-    // Look up the live `DmaMapping` before `Node` removes it so `req_sz == 0` uses the exact
-    // recorded `mapped_size` and interior partial unmaps (which `Node` rejects) do not touch PTEs.
+    let req_device = match dev_mirror {
+        Some(dev) if dev.class == 0x2080 => dev.parent,
+        _ => node
+            .classes
+            .ancestor_device(client, raw_dev)
+            .map_or(raw_dev, |d| d.handle),
+    };
+    let explicit_space = match dma_obj.map(|m| m.backing) {
+        Some(nv_rs_core::rmapi::memory::Backing::Virtual { space, .. }) => space,
+        _ => 0,
+    };
+    let req_root = node.dma_root(gpu, client, req_device, explicit_space);
+    // Look up the live `DmaMapping` belonging to the request's `(gpu, req_root)` before `Node`
+    // removes it so a request naming device B cannot clear device B's PTEs using mapping A's
+    // handles, while matching requests still use the exact recorded `mapped_size`.
     let Some(dm) = node.classes.memory.dma_mappings.iter().flatten().find(|m| {
         !m.quarantined
+            && m.gpu == gpu
+            && m.root == req_root
             && m.client == client
             && m.dma == h_dma
             && m.memory == h_mem
@@ -3348,10 +3363,23 @@ fn pre_unmap_memory_dma(node: &Node, owner: u64, top: &[u8]) -> Option<u32> {
     {
         return None;
     }
-    let space_id = node
+    let dma_rec = node
         .classes
         .find_dma_map(client, h_dma, h_mem, va_aligned)
-        .map_or(0, |r| r.space_id);
+        .filter(|r| {
+            r.gpu == gpu
+                && match req_root {
+                    nv_rs_core::rmapi::memory::DmaRoot::ExplicitSpace(sid)
+                    | nv_rs_core::rmapi::memory::DmaRoot::DeviceDefaultSpace(sid) => {
+                        r.space_id == 0 || r.space_id == sid
+                    }
+                    _ => true,
+                }
+        });
+    let space_id = dma_rec.map_or(0, |r| r.space_id);
+    if dma_rec.is_some_and(|r| r.permanently_frozen) {
+        return None;
+    }
     match unmap_dma_ga10x_no_flush(
         node,
         g,

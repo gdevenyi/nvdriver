@@ -1754,9 +1754,11 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             // Dynamic `0x70` (`NV01_MEMORY_VIRTUAL`) or un-ranged DMA handle without
             // `NVOS46_FLAGS_DMA_OFFSET_FIXED`: `dmaOffset` is output-only (may contain
             // uninitialized stack bytes), so always allocate a fresh non-overlapping VA.
-            if let Some((alloc_va, slot)) = self.classes.alloc_dma_va(
+            if let Some((alloc_va, slot)) = self.classes.alloc_dma_va_for_root(
                 client,
+                h_device,
                 va_space_handle,
+                hw_root,
                 dma,
                 handle,
                 gpu,
@@ -2182,6 +2184,8 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             resolved_mem: 0,
             size: existing_live.map_or(rec.size, |o| o.size.max(rec.size)),
             pending_cleanup: true,
+            permanently_frozen: rec.permanently_frozen
+                || existing_live.is_some_and(|o| o.permanently_frozen),
             ..rec
         };
         match self.classes.record_dma_map(pending_rec) {

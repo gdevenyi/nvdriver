@@ -32,7 +32,7 @@ unsafe extern "C" {
     #[cfg(not(nv_rs_edu_guest))]
     fn nv_rs_rmapi_os_page_dma(gpu_id: u32, token: u64, page_index: u64, dma_out: *mut u64) -> u32;
     #[cfg(not(nv_rs_edu_guest))]
-    fn nv_rs_uvm_release_retained_backing_uuid(uuid: *const u8);
+    fn nv_rs_uvm_release_retained_backing_uuid(uuid: *const u8, incarnation: u64);
 }
 
 type KernelUvmRegistry = UvmInterfaceRegistry<crate::rmapi_node::kernel_alloc::KernelAlloc>;
@@ -88,6 +88,7 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_release_storage() {
 #[allow(clippy::too_many_arguments)]
 pub(crate) unsafe fn register_live_gv100(
     gpu_id: u32,
+    incarnation: u64,
     uuid: [u8; 16],
     pci_device_id: u32,
     fb_size_bytes: u64,
@@ -99,6 +100,7 @@ pub(crate) unsafe fn register_live_gv100(
     unsafe {
         let mut desc = UvmGpuDescriptor::tesla_v100(uuid, pci_device_id, fb_size_bytes);
         desc.gpu_id = gpu_id;
+        desc.incarnation = incarnation;
         desc.live_probe = true;
         desc.pci_dev_cookie = pci_dev_cookie;
         desc.bar0_vaddr = bar0_vaddr;
@@ -124,6 +126,7 @@ pub(crate) unsafe fn register_live_gv100(
 #[allow(dead_code, clippy::too_many_arguments)]
 pub(crate) unsafe fn register_live_legacy(
     gpu_id: u32,
+    incarnation: u64,
     uuid: [u8; 16],
     pci_device_id: u32,
     fb_size_bytes: u64,
@@ -135,6 +138,7 @@ pub(crate) unsafe fn register_live_legacy(
         let mut desc =
             UvmGpuDescriptor::for_legacy_chip(uuid, pci_device_id, fb_size_bytes, profile, geom);
         desc.gpu_id = gpu_id;
+        desc.incarnation = incarnation;
         desc.live_probe = true;
         desc.pci_dev_cookie = pci_dev_cookie;
         if let Some(limit) = dma_addressable_limit_for_bits(nv_rs_rmapi_gpu_dma_bits(gpu_id)) {
@@ -241,19 +245,36 @@ pub(crate) unsafe fn gpu_uuid_for_pci(gpu_id: u32, pci_dev_cookie: usize) -> Opt
     }
 }
 
-/// Returns `true` ONLY when `uuid` maps to a known GPU whose latest `deactivate_runtime`
-/// or PCI disconnect/drain confirmed full hardware quiescence. Acquires `nv_rs_rm_api_lock`
-/// before `nv_rs_rmapi_node_lock` (strict lock order) so no concurrent activation can interleave.
+/// Returns the monotonic PCI attachment incarnation token currently registered for `uuid`,
+/// or `0` if `uuid` is unknown.
 #[unsafe(no_mangle)]
 #[inline(never)]
-pub unsafe extern "C" fn nv_rs_uvm_bridge_gpu_is_quiesced(uuid: *const [u8; 16]) -> bool {
+pub unsafe extern "C" fn nv_rs_uvm_bridge_gpu_incarnation(uuid: *const [u8; 16]) -> u64 {
+    unsafe {
+        if uuid.is_null() {
+            return 0;
+        }
+        let _guard = LockGuard::acquire();
+        iface_mut().gpu_incarnation_for_uuid(&*uuid)
+    }
+}
+
+/// Returns `true` ONLY when `(uuid, incarnation)` maps to a known GPU whose matching
+/// attachment (or verified same-PCI-device adopted successor) confirmed hardware quiescence.
+/// Acquires `nv_rs_rm_api_lock` before `nv_rs_rmapi_node_lock` (strict lock order).
+#[unsafe(no_mangle)]
+#[inline(never)]
+pub unsafe extern "C" fn nv_rs_uvm_bridge_gpu_is_quiesced(
+    uuid: *const [u8; 16],
+    incarnation: u64,
+) -> bool {
     unsafe {
         if uuid.is_null() {
             return false;
         }
         let _guard = LockGuard::acquire();
         match iface_mut().gpu_id_for_uuid(&*uuid) {
-            Some(gid) => crate::rmapi_node::is_gpu_confirmed_quiesced(gid),
+            Some(gid) => crate::rmapi_node::is_gpu_confirmed_quiesced(gid, incarnation),
             None => false,
         }
     }
@@ -285,12 +306,15 @@ pub unsafe extern "C" fn nv_rs_uvm_bridge_gpu_uuid_by_id(
     }
 }
 
-/// Atomically verifies confirmed quiescence under `nv_rs_rm_api_lock`, purges stale
-/// `teardown_failed` channels and GPU-scoped quarantined allocs BEFORE quarantined
-/// USERD/GPFIFO/sysmem backing is freed.
+/// Atomically verifies confirmed quiescence for `(uuid, incarnation)` under `nv_rs_rm_api_lock`,
+/// purges non-frozen `teardown_failed` channels and GPU-scoped quarantined allocs BEFORE
+/// quarantined USERD/GPFIFO/sysmem backing is freed.
 #[unsafe(no_mangle)]
 #[inline(never)]
-pub unsafe extern "C" fn nv_rs_uvm_bridge_purge_quiesced_channels(uuid: *const [u8; 16]) -> bool {
+pub unsafe extern "C" fn nv_rs_uvm_bridge_purge_quiesced_channels(
+    uuid: *const [u8; 16],
+    incarnation: u64,
+) -> bool {
     unsafe {
         if uuid.is_null() {
             return false;
@@ -299,7 +323,7 @@ pub unsafe extern "C" fn nv_rs_uvm_bridge_purge_quiesced_channels(uuid: *const [
         let Some(gid) = iface_mut().gpu_id_for_uuid(&*uuid) else {
             return false;
         };
-        if !crate::rmapi_node::is_gpu_confirmed_quiesced(gid) {
+        if !crate::rmapi_node::is_gpu_confirmed_quiesced(gid, incarnation) {
             return false;
         }
         let iface = iface_mut();
@@ -351,18 +375,22 @@ pub unsafe extern "C" fn nv_rs_uvm_bridge_pop_unconfirmed_vas() -> u64 {
 
 #[unsafe(no_mangle)]
 #[inline(never)]
-pub unsafe extern "C" fn nv_rs_uvm_bridge_vas_gpu_uuid(
+pub unsafe extern "C" fn nv_rs_uvm_bridge_vas_gpu_identity(
     va_space: u64,
     uuid_out: *mut [u8; 16],
+    incarnation_out: *mut u64,
 ) -> bool {
     unsafe {
         if uuid_out.is_null() {
             return false;
         }
         let _guard = LockGuard::acquire();
-        match iface_mut().vas_gpu_uuid(va_space) {
-            Some(uuid) => {
+        match iface_mut().vas_gpu_identity(va_space) {
+            Some((uuid, inc)) => {
                 *uuid_out = uuid;
+                if !incarnation_out.is_null() {
+                    *incarnation_out = inc;
+                }
                 true
             }
             None => false,
@@ -372,20 +400,42 @@ pub unsafe extern "C" fn nv_rs_uvm_bridge_vas_gpu_uuid(
 
 #[unsafe(no_mangle)]
 #[inline(never)]
-pub unsafe extern "C" fn nv_rs_uvm_bridge_tsg_gpu_uuid(tsg: u64, uuid_out: *mut [u8; 16]) -> bool {
+pub unsafe extern "C" fn nv_rs_uvm_bridge_tsg_gpu_identity(
+    tsg: u64,
+    uuid_out: *mut [u8; 16],
+    incarnation_out: *mut u64,
+) -> bool {
     unsafe {
         if uuid_out.is_null() {
             return false;
         }
         let _guard = LockGuard::acquire();
-        match iface_mut().tsg_gpu_uuid(tsg) {
-            Some(uuid) => {
+        match iface_mut().tsg_gpu_identity(tsg) {
+            Some((uuid, inc)) => {
                 *uuid_out = uuid;
+                if !incarnation_out.is_null() {
+                    *incarnation_out = inc;
+                }
                 true
             }
             None => false,
         }
     }
+}
+
+#[unsafe(no_mangle)]
+#[inline(never)]
+pub unsafe extern "C" fn nv_rs_uvm_bridge_vas_gpu_uuid(
+    va_space: u64,
+    uuid_out: *mut [u8; 16],
+) -> bool {
+    unsafe { nv_rs_uvm_bridge_vas_gpu_identity(va_space, uuid_out, ptr::null_mut()) }
+}
+
+#[unsafe(no_mangle)]
+#[inline(never)]
+pub unsafe extern "C" fn nv_rs_uvm_bridge_tsg_gpu_uuid(tsg: u64, uuid_out: *mut [u8; 16]) -> bool {
+    unsafe { nv_rs_uvm_bridge_tsg_gpu_identity(tsg, uuid_out, ptr::null_mut()) }
 }
 
 #[inline(never)]
@@ -397,6 +447,14 @@ unsafe fn unmap_and_free_alloc(
     if let Some((gpu_id, pde3, pde0, length, hw_mapped)) =
         iface.live_alloc_hw_info(va_space, gpu_va)
     {
+        if iface.is_live_alloc_frozen(va_space, gpu_va) {
+            // Live allocation frozen by an unconfirmed prior PCI incarnation: never touch
+            // replacement BAR0 or release its internal GPU VA / host backing.
+            if !iface.quarantine_memory_alloc(va_space, gpu_va, gpu_id, false) {
+                iface.mark_vas_quarantine_overflow(va_space);
+            }
+            return NvStatus(0x65).0;
+        }
         if hw_mapped && pde3 != 0 && pde0 != 0 {
             match unsafe {
                 crate::rmapi_node::uvm_hw_unmap_range(gpu_id, pde3, pde0, gpu_va, length)

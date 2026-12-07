@@ -87,6 +87,9 @@ pub struct UvmGpuDescriptor {
     pub fault_ring_cpu: usize,
     pub fault_ring_size: u32,
     pub gpu_id: u32,
+    /// Monotonic PCI attachment incarnation (`nv_rs_pci_incarnation`), distinguishing
+    /// separate physical attachments that reuse the same BDF or GPU UUID.
+    pub incarnation: u64,
     /// `true` when populated from a live kernel GPU probe (distinguishing a live legacy GPU
     /// numbered `0` with `bar0_vaddr == 0` from an unprobed synthetic descriptor).
     pub live_probe: bool,
@@ -167,6 +170,7 @@ impl UvmGpuDescriptor {
             fault_ring_cpu: 0,
             fault_ring_size: 0,
             gpu_id: 0,
+            incarnation: 0,
             live_probe: false,
         }
     }
@@ -200,6 +204,7 @@ impl UvmGpuDescriptor {
             fault_ring_cpu: 0,
             fault_ring_size: 0,
             gpu_id: 0,
+            incarnation: 0,
             live_probe: false,
         }
     }
@@ -309,6 +314,7 @@ impl UvmGpuDescriptor {
             fault_ring_cpu: 0,
             fault_ring_size: 0,
             gpu_id: 0,
+            incarnation: 0,
             live_probe: false,
         }
     }
@@ -349,6 +355,10 @@ struct DeviceSlot {
     handle: u64,
     session_handle: u64,
     gpu_index: usize,
+    /// Attachment incarnation captured at `device_create` time so VA spaces, TSGs, channels,
+    /// and allocations owned by an earlier attachment keep their original incarnation even if
+    /// the same GPU UUID is later re-registered by a replacement attachment.
+    gpu_incarnation: u64,
     owns_page_fault_intr: bool,
     prefetch_faults_enabled: bool,
 }
@@ -631,10 +641,11 @@ pub struct UvmInterfaceRegistry<A: RmAlloc = DefaultAlloc> {
     pma_free_extents: [PmaExtentPool<A>; MAX_UVM_GPUS],
     /// Per-GPU PMA ranges withheld from the reusable pool by quarantine until GPU quiescence.
     pma_quarantined_extents: [PmaQuarantinePool<A>; MAX_UVM_GPUS],
-    /// Reusable off-stack scratch buffers for atomic PMA alloc/free transactions.
-    pma_scratch_extents: PmaExtentPool<A>,
-    pma_scratch_merged: PmaExtentPool<A>,
-    pma_scratch_quarantined: PmaQuarantinePool<A>,
+    /// Per-GPU reusable off-stack scratch buffers for atomic PMA alloc/free transactions so one
+    /// GPU's small allocation swap can never shrink another GPU's pre-reserved free scratch.
+    pma_scratch_extents: [PmaExtentPool<A>; MAX_UVM_GPUS],
+    pma_scratch_merged: [PmaExtentPool<A>; MAX_UVM_GPUS],
+    pma_scratch_quarantined: [PmaQuarantinePool<A>; MAX_UVM_GPUS],
     pma_scratch_pages: DynVec<u64, A>,
     free_internal_vas: [Option<(u64, u64)>; MAX_FREE_INTERNAL_VAS],
     active_internal_va_allocs: usize,
@@ -685,9 +696,9 @@ impl<A: RmAlloc> UvmInterfaceRegistry<A> {
             quarantined_pdbs: [None; MAX_UVM_QUARANTINED_PDBS],
             pma_free_extents: [const { PmaExtentPool::new() }; MAX_UVM_GPUS],
             pma_quarantined_extents: [const { PmaQuarantinePool::new() }; MAX_UVM_GPUS],
-            pma_scratch_extents: PmaExtentPool::new(),
-            pma_scratch_merged: PmaExtentPool::new(),
-            pma_scratch_quarantined: PmaQuarantinePool::new(),
+            pma_scratch_extents: [const { PmaExtentPool::new() }; MAX_UVM_GPUS],
+            pma_scratch_merged: [const { PmaExtentPool::new() }; MAX_UVM_GPUS],
+            pma_scratch_quarantined: [const { PmaQuarantinePool::new() }; MAX_UVM_GPUS],
             pma_scratch_pages: DynVec::new(),
             free_internal_vas: [None; MAX_FREE_INTERNAL_VAS],
             active_internal_va_allocs: 0,
@@ -720,9 +731,15 @@ impl<A: RmAlloc> UvmInterfaceRegistry<A> {
         for pool in self.pma_quarantined_extents.iter_mut() {
             pool.release_storage();
         }
-        self.pma_scratch_extents.release_storage();
-        self.pma_scratch_merged.release_storage();
-        self.pma_scratch_quarantined.release_storage();
+        for pool in self.pma_scratch_extents.iter_mut() {
+            pool.release_storage();
+        }
+        for pool in self.pma_scratch_merged.iter_mut() {
+            pool.release_storage();
+        }
+        for pool in self.pma_scratch_quarantined.iter_mut() {
+            pool.release_storage();
+        }
         self.pma_scratch_pages = DynVec::new();
     }
 
@@ -765,6 +782,7 @@ impl<A: RmAlloc> UvmInterfaceRegistry<A> {
             dst.fault_ring_cpu = core::hint::black_box(src.fault_ring_cpu);
             dst.fault_ring_size = core::hint::black_box(src.fault_ring_size);
             dst.gpu_id = core::hint::black_box(src.gpu_id);
+            dst.incarnation = core::hint::black_box(src.incarnation);
             dst.live_probe = core::hint::black_box(src.live_probe);
         }
         self.next_probe_epoch = self.next_probe_epoch.saturating_add(1);
@@ -803,6 +821,7 @@ impl<A: RmAlloc> UvmInterfaceRegistry<A> {
                         fault_ring_cpu: 0,
                         fault_ring_size: 0,
                         gpu_id: 0,
+                        incarnation: 0,
                         live_probe: false,
                     },
                     refcount: 0,
@@ -940,6 +959,9 @@ impl<A: RmAlloc> UvmInterfaceRegistry<A> {
             return Err(NV_ERR_INVALID_OBJECT_HANDLE);
         }
         let gpu_index = self.find_gpu_index(uuid).ok_or(NV_ERR_GPU_UUID_NOT_FOUND)?;
+        let gpu_incarnation = self.gpus[gpu_index]
+            .as_ref()
+            .map_or(0, |g| g.desc.incarnation);
         let handle = self.alloc_handle();
         for slot in &mut self.devices {
             if slot.is_none() {
@@ -947,6 +969,7 @@ impl<A: RmAlloc> UvmInterfaceRegistry<A> {
                     handle,
                     session_handle: session,
                     gpu_index,
+                    gpu_incarnation,
                     owns_page_fault_intr: false,
                     prefetch_faults_enabled: false,
                 });
@@ -1995,20 +2018,45 @@ impl<A: RmAlloc> UvmInterfaceRegistry<A> {
         self.device_gpu(device).ok().map(|g| g.uuid)
     }
 
+    /// Returns the authoritative 16-byte GPU UUID and attachment incarnation for a live UVM
+    /// device handle.
+    pub fn device_gpu_identity(&self, device: u64) -> Option<([u8; 16], u64)> {
+        let dev = self.devices.iter().flatten().find(|d| d.handle == device)?;
+        let g = self.gpus.get(dev.gpu_index)?.as_ref()?;
+        Some((g.desc.uuid, dev.gpu_incarnation))
+    }
+
     /// Returns the authoritative 16-byte GPU UUID for a live UVM VA space handle.
     pub fn vas_gpu_uuid(&self, va_space: u64) -> Option<[u8; 16]> {
+        self.vas_gpu_identity(va_space).map(|(uuid, _)| uuid)
+    }
+
+    /// Returns the authoritative `(gpu_uuid, attachment_incarnation)` for a live UVM VA space.
+    pub fn vas_gpu_identity(&self, va_space: u64) -> Option<([u8; 16], u64)> {
         let vas = self
             .address_spaces
             .iter()
             .flatten()
             .find(|s| s.handle == va_space)?;
-        self.device_uuid(vas.device_handle)
+        self.device_gpu_identity(vas.device_handle)
     }
 
     /// Returns the authoritative 16-byte GPU UUID for a live UVM TSG handle.
     pub fn tsg_gpu_uuid(&self, tsg: u64) -> Option<[u8; 16]> {
+        self.tsg_gpu_identity(tsg).map(|(uuid, _)| uuid)
+    }
+
+    /// Returns the authoritative `(gpu_uuid, attachment_incarnation)` for a live UVM TSG.
+    pub fn tsg_gpu_identity(&self, tsg: u64) -> Option<([u8; 16], u64)> {
         let t = self.tsgs.iter().flatten().find(|t| t.handle == tsg)?;
-        self.vas_gpu_uuid(t.va_space_handle)
+        self.vas_gpu_identity(t.va_space_handle)
+    }
+
+    /// Returns the currently registered attachment incarnation for `uuid` (0 if unprobed/unknown).
+    pub fn gpu_incarnation_for_uuid(&self, uuid: &[u8; 16]) -> u64 {
+        self.find_gpu_index(uuid)
+            .and_then(|i| self.gpus[i].as_ref())
+            .map_or(0, |g| g.desc.incarnation)
     }
 
     /// Returns the 16-byte GPU UUID for the most recently probed GPU at `gpu_id`,
@@ -2383,16 +2431,16 @@ impl<A: RmAlloc> UvmInterfaceRegistry<A> {
         });
         let q_idx = self.quarantined_allocs.iter().position(Option::is_none);
         if let Some(qi) = q_idx {
-            let length = alloc_idx
+            let (length, permanently_frozen) = alloc_idx
                 .and_then(|ai| self.allocs[ai].take())
-                .map_or(0, |a| a.length);
+                .map_or((0, false), |a| (a.length, a.permanently_frozen));
             self.quarantined_allocs[qi] = Some(QuarantinedAllocSlot {
                 va_space_handle: va_space,
                 gpu_id,
                 gpu_va,
                 length,
                 ptes_cleared,
-                permanently_frozen: false,
+                permanently_frozen,
             });
             return true;
         }
@@ -2617,13 +2665,24 @@ impl<A: RmAlloc> UvmInterfaceRegistry<A> {
             .iter()
             .flatten()
             .filter(|q| q.va_space_handle == va_space)
-            .all(|q| q.ptes_cleared)
+            .all(|q| q.ptes_cleared && !q.permanently_frozen)
             && self
                 .allocs
                 .iter()
                 .flatten()
                 .filter(|a| a.quarantined && a.va_space_handle == va_space)
-                .all(|a| a.ptes_cleared)
+                .all(|a| a.ptes_cleared && !a.permanently_frozen)
+    }
+
+    /// Returns `true` when the live allocation `(va_space, gpu_va)` belongs to a frozen prior
+    /// PCI incarnation and must never touch replacement hardware or release backing.
+    pub fn is_live_alloc_frozen(&self, va_space: u64, gpu_va: u64) -> bool {
+        self.allocs.iter().flatten().any(|a| {
+            !a.quarantined
+                && a.va_space_handle == va_space
+                && a.gpu_va == gpu_va
+                && a.permanently_frozen
+        })
     }
 
     /// Marks a live allocation as having installed hardware PTEs in its VA space.
@@ -2801,8 +2860,29 @@ impl<A: RmAlloc> UvmInterfaceRegistry<A> {
                 any_frozen = true;
             }
         }
+        // Freeze BOTH already-quarantined and still-live allocations/channels belonging to
+        // `gpu_id` so records that enter quarantine after freeze retain `permanently_frozen`.
+        let devices = &self.devices;
+        let gpus = &self.gpus;
+        let address_spaces = &self.address_spaces;
+        let tsgs = &self.tsgs;
+        let vas_on_gpu = |vas_h: u64| -> bool {
+            vas_h != 0
+                && address_spaces
+                    .iter()
+                    .flatten()
+                    .find(|v| v.handle == vas_h)
+                    .and_then(|v| {
+                        devices
+                            .iter()
+                            .flatten()
+                            .find(|d| d.handle == v.device_handle)
+                    })
+                    .and_then(|d| gpus.get(d.gpu_index).and_then(Option::as_ref))
+                    .is_some_and(|g| g.desc.gpu_id == gpu_id)
+        };
         for a in self.allocs.iter_mut().flatten() {
-            if a.quarantined && a.quarantined_gpu_id == gpu_id {
+            if (a.quarantined && a.quarantined_gpu_id == gpu_id) || vas_on_gpu(a.va_space_handle) {
                 a.permanently_frozen = true;
                 any_frozen = true;
             }
@@ -2814,7 +2894,13 @@ impl<A: RmAlloc> UvmInterfaceRegistry<A> {
             }
         }
         for c in self.channels.iter_mut().flatten() {
-            if c.teardown_failed && c.hw_gpu_id == gpu_id {
+            let tsg_on_gpu = c.tsg_handle != 0
+                && tsgs
+                    .iter()
+                    .flatten()
+                    .find(|t| t.handle == c.tsg_handle)
+                    .is_some_and(|t| vas_on_gpu(t.va_space_handle));
+            if c.hw_gpu_id == gpu_id || tsg_on_gpu {
                 c.permanently_frozen = true;
                 any_frozen = true;
             }
@@ -4072,16 +4158,13 @@ impl<A: RmAlloc> UvmInterfaceRegistry<A> {
         let fb_size_bytes = gpu.desc.fb_size_bytes;
         let prev_alloc_pages = gpu.pma_allocated_pages;
         let mut cursor = gpu.pma_next_phys;
-        if !self
-            .pma_scratch_extents
-            .copy_from(&self.pma_free_extents[gpu_idx])
-        {
+        if !self.pma_scratch_extents[gpu_idx].copy_from(&self.pma_free_extents[gpu_idx]) {
             return NV_ERR_INSUFFICIENT_RESOURCES;
         }
         self.pma_scratch_pages.clear();
         for _ in 0..out_pages.len() {
             let page = if let Some(reused) = Self::pma_carve_page_from_extents(
-                &mut self.pma_scratch_extents,
+                &mut self.pma_scratch_extents[gpu_idx],
                 &self.quarantined_pdbs,
                 gpu_id,
                 page_size,
@@ -4104,8 +4187,7 @@ impl<A: RmAlloc> UvmInterfaceRegistry<A> {
         // Pre-reserve worst-case free, quarantined, and scratch extent capacity for every
         // allocated page BEFORE committing so the `void` C export `nvUvmInterfacePmaFreePages`
         // (and subsequent quarantine reclamation) executes with zero heap allocations.
-        let live_free = self
-            .pma_scratch_extents
+        let live_free = self.pma_scratch_extents[gpu_idx]
             .extents
             .iter()
             .filter(|&&(_, l)| l != 0)
@@ -4133,19 +4215,25 @@ impl<A: RmAlloc> UvmInterfaceRegistry<A> {
             raw_quar_cap
         };
         if !self.pma_free_extents[gpu_idx].extents.try_reserve(free_cap)
-            || !self.pma_scratch_extents.extents.try_reserve(free_cap)
-            || !self.pma_scratch_merged.extents.try_reserve(free_cap)
+            || !self.pma_scratch_extents[gpu_idx]
+                .extents
+                .try_reserve(free_cap)
+            || !self.pma_scratch_merged[gpu_idx]
+                .extents
+                .try_reserve(free_cap)
             || !self.pma_quarantined_extents[gpu_idx]
                 .extents
                 .try_reserve(quar_cap)
-            || !self.pma_scratch_quarantined.extents.try_reserve(quar_cap)
+            || !self.pma_scratch_quarantined[gpu_idx]
+                .extents
+                .try_reserve(quar_cap)
             || !self.pma_scratch_pages.try_reserve(new_alloc_pages)
         {
             return NV_ERR_INSUFFICIENT_RESOURCES;
         }
         core::mem::swap(
             &mut self.pma_free_extents[gpu_idx],
-            &mut self.pma_scratch_extents,
+            &mut self.pma_scratch_extents[gpu_idx],
         );
         if let Some(gpu) = self.gpus[gpu_idx].as_mut() {
             gpu.pma_next_phys = cursor;
@@ -4230,31 +4318,33 @@ impl<A: RmAlloc> UvmInterfaceRegistry<A> {
         if !self.pma_scratch_pages.is_empty() {
             touched_quarantined = true;
             Self::heapsort_u64(self.pma_scratch_pages.as_mut_slice());
-            self.pma_scratch_quarantined.clear();
-            self.pma_scratch_quarantined.max_slots =
+            self.pma_scratch_quarantined[gpu_idx].clear();
+            self.pma_scratch_quarantined[gpu_idx].max_slots =
                 self.pma_quarantined_extents[gpu_idx].max_slots;
-            self.pma_scratch_extents.clear();
-            self.pma_scratch_extents.max_slots = 0;
+            self.pma_scratch_extents[gpu_idx].clear();
+            self.pma_scratch_extents[gpu_idx].max_slots = 0;
             for &(s, l, frozen) in self.pma_quarantined_extents[gpu_idx].extents.iter() {
                 if l == 0 {
                     continue;
                 }
                 if frozen {
-                    if !self.pma_scratch_quarantined.can_push()
-                        || !self.pma_scratch_quarantined.extents.try_push((s, l, true))
+                    if !self.pma_scratch_quarantined[gpu_idx].can_push()
+                        || !self.pma_scratch_quarantined[gpu_idx]
+                            .extents
+                            .try_push((s, l, true))
                     {
                         return NV_ERR_INSUFFICIENT_RESOURCES;
                     }
-                } else if !self.pma_scratch_extents.extents.try_push((s, l)) {
+                } else if !self.pma_scratch_extents[gpu_idx].extents.try_push((s, l)) {
                     return NV_ERR_INSUFFICIENT_RESOURCES;
                 }
             }
-            Self::heapsort_extents(self.pma_scratch_extents.extents.as_mut_slice());
+            Self::heapsort_extents(self.pma_scratch_extents[gpu_idx].extents.as_mut_slice());
             if !Self::pma_merge_quarantined_sorted(
-                self.pma_scratch_extents.extents.as_slice(),
+                self.pma_scratch_extents[gpu_idx].extents.as_slice(),
                 self.pma_scratch_pages.as_slice(),
                 page_size,
-                &mut self.pma_scratch_quarantined,
+                &mut self.pma_scratch_quarantined[gpu_idx],
             ) {
                 return NV_ERR_INSUFFICIENT_RESOURCES;
             }
@@ -4282,22 +4372,22 @@ impl<A: RmAlloc> UvmInterfaceRegistry<A> {
         if !self.pma_scratch_pages.is_empty() {
             touched_free = true;
             Self::heapsort_u64(self.pma_scratch_pages.as_mut_slice());
-            self.pma_scratch_extents.clear();
-            self.pma_scratch_extents.max_slots = 0;
+            self.pma_scratch_extents[gpu_idx].clear();
+            self.pma_scratch_extents[gpu_idx].max_slots = 0;
             for &(s, l) in self.pma_free_extents[gpu_idx].extents.iter() {
-                if l != 0 && !self.pma_scratch_extents.extents.try_push((s, l)) {
+                if l != 0 && !self.pma_scratch_extents[gpu_idx].extents.try_push((s, l)) {
                     return NV_ERR_INSUFFICIENT_RESOURCES;
                 }
             }
-            Self::heapsort_extents(self.pma_scratch_extents.extents.as_mut_slice());
-            self.pma_scratch_merged.clear();
-            self.pma_scratch_merged.max_slots = self.pma_free_extents[gpu_idx].max_slots;
+            Self::heapsort_extents(self.pma_scratch_extents[gpu_idx].extents.as_mut_slice());
+            self.pma_scratch_merged[gpu_idx].clear();
+            self.pma_scratch_merged[gpu_idx].max_slots = self.pma_free_extents[gpu_idx].max_slots;
             if !Self::pma_merge_free_sorted(
-                self.pma_scratch_extents.extents.as_slice(),
+                self.pma_scratch_extents[gpu_idx].extents.as_slice(),
                 self.pma_scratch_pages.as_slice(),
                 page_size,
                 &mut pma_next_phys,
-                &mut self.pma_scratch_merged,
+                &mut self.pma_scratch_merged[gpu_idx],
             ) {
                 return NV_ERR_INSUFFICIENT_RESOURCES;
             }
@@ -4306,13 +4396,13 @@ impl<A: RmAlloc> UvmInterfaceRegistry<A> {
         if touched_free {
             core::mem::swap(
                 &mut self.pma_free_extents[gpu_idx],
-                &mut self.pma_scratch_merged,
+                &mut self.pma_scratch_merged[gpu_idx],
             );
         }
         if touched_quarantined {
             core::mem::swap(
                 &mut self.pma_quarantined_extents[gpu_idx],
-                &mut self.pma_scratch_quarantined,
+                &mut self.pma_scratch_quarantined[gpu_idx],
             );
         }
         if let Some(gpu) = self.gpus[gpu_idx].as_mut() {
@@ -6803,20 +6893,23 @@ mod tests {
         // `pma_free_pages` requires zero heap allocations under arbitrary fragmentation.
         assert!(reg.pma_free_extents[0].extents.capacity() >= 8192);
         assert!(reg.pma_quarantined_extents[0].extents.capacity() >= 8192);
-        assert!(reg.pma_scratch_extents.extents.capacity() >= 8192);
-        assert!(reg.pma_scratch_merged.extents.capacity() >= 8192);
-        assert!(reg.pma_scratch_quarantined.extents.capacity() >= 8192);
+        assert!(reg.pma_scratch_extents[0].extents.capacity() >= 8192);
+        assert!(reg.pma_scratch_merged[0].extents.capacity() >= 8192);
+        assert!(reg.pma_scratch_quarantined[0].extents.capacity() >= 8192);
         assert!(reg.pma_scratch_pages.capacity() >= 8192);
 
         let cap_free_before = reg.pma_free_extents[0].extents.capacity();
-        let cap_merged_before = reg.pma_scratch_merged.extents.capacity();
+        let cap_merged_before = reg.pma_scratch_merged[0].extents.capacity();
         let cap_pages_before = reg.pma_scratch_pages.capacity();
 
         let mut even: std::vec::Vec<u64> = (0..4096).rev().map(|i| pages[i * 2]).collect();
         assert_eq!(reg.pma_free_pages(d, &even, 0x1_0000), NvStatus::OK);
         assert_eq!(reg.pma_free_extents[0].extents.len(), 4096);
         assert_eq!(reg.pma_free_extents[0].extents.capacity(), cap_free_before);
-        assert_eq!(reg.pma_scratch_merged.extents.capacity(), cap_merged_before);
+        assert_eq!(
+            reg.pma_scratch_merged[0].extents.capacity(),
+            cap_merged_before
+        );
         assert_eq!(reg.pma_scratch_pages.capacity(), cap_pages_before);
 
         // Free all 4,096 odd pages too: all 8,192 pages must coalesce back and rewind cursor!
@@ -6889,5 +6982,129 @@ mod tests {
                 .any(|q| q.gpu_id == 21 && q.phys_address == p[2]),
             "replacement incarnation's non-frozen PDB quarantine must reclaim cleanly"
         );
+    }
+
+    #[test]
+    fn pma_free_preserves_gpu_a_scratch_capacity_after_gpu_b_alloc() {
+        extern crate std;
+        use crate::rmapi::slab::{RmAlloc, SlotStorage, VecStorage};
+        use core::cell::Cell;
+        use std::thread_local;
+        use std::vec::Vec;
+
+        thread_local! {
+            static ALLOW_GROW: Cell<bool> = const { Cell::new(true) };
+        }
+
+        struct GatedSlots<T>(Vec<Option<T>>);
+        impl<T> SlotStorage<T> for GatedSlots<T> {
+            const EMPTY: Self = Self(Vec::new());
+            fn as_slice(&self) -> &[Option<T>] {
+                self.0.as_slice()
+            }
+            fn as_mut_slice(&mut self) -> &mut [Option<T>] {
+                self.0.as_mut_slice()
+            }
+            fn push_none(&mut self) -> Option<usize> {
+                if self.0.len() == self.0.capacity() && !ALLOW_GROW.with(|c| c.get()) {
+                    return None;
+                }
+                let idx = self.0.len();
+                self.0.push(None);
+                Some(idx)
+            }
+        }
+
+        struct GatedVec<T>(Vec<T>);
+        impl<T> VecStorage<T> for GatedVec<T> {
+            const EMPTY: Self = Self(Vec::new());
+            fn as_slice(&self) -> &[T] {
+                self.0.as_slice()
+            }
+            fn as_mut_slice(&mut self) -> &mut [T] {
+                self.0.as_mut_slice()
+            }
+            fn capacity(&self) -> usize {
+                self.0.capacity()
+            }
+            fn clear(&mut self) {
+                self.0.clear();
+            }
+            fn try_reserve(&mut self, min_cap: usize) -> bool {
+                if self.0.capacity() >= min_cap {
+                    return true;
+                }
+                if !ALLOW_GROW.with(|c| c.get()) {
+                    return false;
+                }
+                self.0.try_reserve(min_cap - self.0.len()).is_ok()
+            }
+            fn try_push(&mut self, value: T) -> bool {
+                if self.0.len() == self.0.capacity() && !ALLOW_GROW.with(|c| c.get()) {
+                    return false;
+                }
+                self.0.push(value);
+                true
+            }
+        }
+
+        struct GatedAlloc;
+        impl RmAlloc for GatedAlloc {
+            type Slots<T> = GatedSlots<T>;
+            type Vec<T> = GatedVec<T>;
+        }
+
+        ALLOW_GROW.with(|c| c.set(true));
+        let mut reg = UvmInterfaceRegistry::<GatedAlloc>::new_in(false, false);
+
+        let uuid_a = [0xA1; 16];
+        let mut desc_a = UvmGpuDescriptor::tesla_v100(uuid_a, 0x1db5, 0x2000_0000);
+        desc_a.gpu_id = 31;
+        desc_a.live_probe = true;
+        reg.add_probed_gpu(desc_a).unwrap();
+        reg.set_gpu_pma_base(&uuid_a, 0x100_0000);
+
+        let uuid_b = [0xB2; 16];
+        let mut desc_b = UvmGpuDescriptor::tesla_v100(uuid_b, 0x1db5, 0x2000_0000);
+        desc_b.gpu_id = 32;
+        desc_b.live_probe = true;
+        reg.add_probed_gpu(desc_b).unwrap();
+        reg.set_gpu_pma_base(&uuid_b, 0x100_0000);
+
+        let (s, _) = reg.session_create().unwrap();
+        let dev_a = reg.device_create(s, &uuid_a).unwrap();
+        let dev_b = reg.device_create(s, &uuid_b).unwrap();
+
+        // GPU A allocates 64 pages and frees 16 non-adjacent interior pages so it holds
+        // 16 reusable extents alongside 48 outstanding pages.
+        let mut pages_a = [0u64; 64];
+        assert_eq!(
+            reg.pma_alloc_pages(dev_a, 0x1_0000, &mut pages_a),
+            NvStatus::OK
+        );
+        let free_first: Vec<u64> = (0..16).map(|i| pages_a[i * 2]).collect();
+        assert_eq!(
+            reg.pma_free_pages(dev_a, &free_first, 0x1_0000),
+            NvStatus::OK
+        );
+        assert_eq!(reg.pma_free_extents[0].extents.len(), 16);
+
+        // GPU B performs a small 1-page allocation. Previously this swapped GPU B's smaller
+        // free-extent buffer into a shared `pma_scratch_extents`, shrinking scratch capacity
+        // below GPU A's needs.
+        let mut pages_b = [0u64; 1];
+        assert_eq!(
+            reg.pma_alloc_pages(dev_b, 0x1_0000, &mut pages_b),
+            NvStatus::OK
+        );
+
+        // Disable heap growth completely and verify GPU A's subsequent free of non-adjacent
+        // pages still succeeds using GPU A's pre-reserved per-GPU scratch storage.
+        ALLOW_GROW.with(|c| c.set(false));
+        let free_more: Vec<u64> = (16..31).map(|i| pages_a[i * 2]).collect();
+        let status = reg.pma_free_pages(dev_a, &free_more, 0x1_0000);
+        ALLOW_GROW.with(|c| c.set(true));
+        assert_eq!(status, NvStatus::OK);
+        assert_eq!(reg.pma_free_extents[0].extents.len(), 31);
     }
 }

@@ -6415,24 +6415,41 @@ fn tsg_with_pending_ce_preempt_rejects_video_reclassification() {
     assert_eq!(world.free(CH_CE), 0);
 
     let client = world.client;
+    let grp = world.node.classes.channels.group(client, TSG_H).unwrap();
     assert!(
-        world
-            .node
-            .classes
-            .channels
-            .group(client, TSG_H)
-            .unwrap()
-            .runlist_assigned,
-        "group must retain runlist_assigned while a retired CE channel still awaits preemption"
+        !grp.runlist_assigned && grp.retiring_runlist.is_some(),
+        "group must clear runlist_assigned and hold retiring_runlist while a retired CE channel still awaits preemption"
     );
 
-    // Joining a new channel to the same TSG and attempting NVDEC allocation must be rejected
-    // with `IN_USE` without invoking `video_object_alloc`.
+    // Joining an already-scheduled retiring TSG without `flag_3b0` must be rejected with a
+    // retryable status (`NV_ERR_BUSY_RETRY` / `0x0c`) instead of copying the retiring reservation.
     assert_eq!(
         world
             .alloc(TSG_H, CH_VID, channel::CLASS_CHANNEL, &ch_params.bytes())
             .0,
+        0x0c
+    );
+    // Allocating a `flag_3b0` channel on the same TSG succeeds with `runlist_set == false`,
+    // and attempting NVDEC allocation must still be rejected with `IN_USE` without invoking
+    // `video_object_alloc`.
+    let mut deferred_ch_bytes = ch_params.bytes();
+    let orig_flags = u32::from_le_bytes(deferred_ch_bytes[0x14..0x18].try_into().unwrap());
+    deferred_ch_bytes[0x14..0x18].copy_from_slice(&(orig_flags | (1 << 6)).to_le_bytes());
+    assert_eq!(
+        world
+            .alloc(TSG_H, CH_VID, channel::CLASS_CHANNEL, &deferred_ch_bytes)
+            .0,
         0
+    );
+    assert!(
+        !world
+            .node
+            .classes
+            .channels
+            .channel(client, CH_VID)
+            .unwrap()
+            .runlist_set,
+        "replacement channel must not inherit runlist_set from a temporary retiring reservation"
     );
     world.engine.take();
     assert_eq!(

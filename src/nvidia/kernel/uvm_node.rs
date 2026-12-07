@@ -11,9 +11,9 @@ use nv_rs_core::uvm::ioctl::{self, MappingAttributes};
 use nv_rs_core::uvm::replayable_faults::{CoalescedFault, FaultMapResult, FaultPageMapper};
 use nv_rs_core::uvm::status;
 use nv_rs_core::uvm::va_space::{
-    map_external_host_pages, Backend, ChannelInfo, ChannelResource, ChannelStop,
-    ChannelUnmapOutcome, Environment, GpuProperties, KernelFile, Protection, RmUserObject,
-    TreeHold, Vma, FILE_CHANNELS, FILE_RANGES,
+    map_external_host_pages, Backend, ChannelBindOutcome, ChannelInfo, ChannelMapOutcome,
+    ChannelResource, ChannelStop, ChannelUnmapOutcome, Environment, GpuProperties, KernelFile,
+    Protection, RmUserObject, TreeHold, Vma, FILE_CHANNELS, FILE_RANGES,
 };
 use nv_rs_core::gpu::legacy_hal::mmu_v1;
 use nv_rs_core::uvm::{mmu_v1 as uvm_mmu_v1, mmu_v2, mmu_v3};
@@ -115,6 +115,9 @@ struct SysmemPageTree {
     token: u64,
     owner: usize,
     gpu_id: u32,
+    /// PCI incarnation token captured when this page tree was bound to `gpu_id`, so a
+    /// replacement GPU's TLB flush never confirms deferred frees owned by a frozen incarnation.
+    gpu_incarnation: u64,
     /// True when `gpu_id` is a resolved RM GPU ID (including `gpu_id == 0`); false only for
     /// software-only fallback trees without a known GPU ID.
     has_gpu_id: bool,
@@ -139,6 +142,7 @@ impl SysmemPageTree {
             token: 0,
             owner: 0,
             gpu_id: 0,
+            gpu_incarnation: 0,
             has_gpu_id: false,
             pending_tlb_flush: false,
             dev: ptr::null_mut(),
@@ -215,6 +219,11 @@ impl SysmemPageTree {
             self.token = token;
             self.owner = unsafe { *ptr::addr_of!(CURRENT_UVM_FILE) };
             self.gpu_id = raw_gpu_id;
+            self.gpu_incarnation = if gpu_id.is_some() {
+                unsafe { rmapi_node::current_gpu_incarnation(raw_gpu_id) }
+            } else {
+                0
+            };
             self.has_gpu_id = gpu_id.is_some();
             self.pending_tlb_flush = false;
             self.root_phys = self.pages.as_slice()[root].phys;
@@ -293,6 +302,7 @@ impl SysmemPageTree {
         }
         self.token = 0;
         self.gpu_id = 0;
+        self.gpu_incarnation = 0;
         self.has_gpu_id = false;
         self.pending_tlb_flush = false;
         self.root_phys = 0;
@@ -786,7 +796,13 @@ fn find_tree(token: u64) -> Option<&'static SysmemPageTree> {
 #[inline(never)]
 unsafe fn flush_tree_tlb(tree: &SysmemPageTree) -> bool {
     if tree.has_gpu_id {
-        unsafe { rmapi_node::flush_gpu_tlb(tree.gpu_id, tree.root_phys) }
+        unsafe {
+            rmapi_node::flush_gpu_tlb_for_incarnation(
+                tree.gpu_id,
+                tree.gpu_incarnation,
+                tree.root_phys,
+            )
+        }
     } else {
         unsafe { rmapi_node::flush_all_gpu_tlbs(tree.root_phys) }
     }
@@ -795,7 +811,13 @@ unsafe fn flush_tree_tlb(tree: &SysmemPageTree) -> bool {
 #[inline(never)]
 unsafe fn flush_tree_tlb_trylock(tree: &SysmemPageTree) -> bool {
     if tree.has_gpu_id {
-        unsafe { rmapi_node::flush_gpu_tlb_trylock(tree.gpu_id, tree.root_phys) }
+        unsafe {
+            rmapi_node::flush_gpu_tlb_for_incarnation_trylock(
+                tree.gpu_id,
+                tree.gpu_incarnation,
+                tree.root_phys,
+            )
+        }
     } else {
         unsafe { rmapi_node::flush_all_gpu_tlbs_trylock(tree.root_phys) }
     }
@@ -1231,6 +1253,10 @@ impl Backend for KernelUvmBackend {
         // `vma_closed` drains may still rely on this tree to flush pending translations
         // before freeing host backing pages — keep the tree (leak, never UAF/reuse).
         if st != status::OK {
+            if let Some(tree) = find_tree_mut(gpu_va_space) {
+                tree.token = 0;
+                tree.hold = TreeHold::Kept;
+            }
             return Ok(());
         }
         let trees = unsafe { &mut *ptr::addr_of_mut!(PAGE_TREES) };
@@ -1632,9 +1658,12 @@ impl Backend for KernelUvmBackend {
             if !unsafe { flush_tree_tlb(tree) } {
                 if let Some(res) = pin_res {
                     unsafe {
-                        rmapi_node::commit_uvm_quarantine_pin(
+                        rmapi_node::commit_uvm_quarantine_pin_for_range(
                             res,
                             tree.gpu_id,
+                            gpu_va_space,
+                            base,
+                            length,
                             memory_client,
                             memory_object,
                         );
@@ -1648,6 +1677,17 @@ impl Backend for KernelUvmBackend {
             }
             if let Some(res) = pin_res {
                 unsafe { rmapi_node::release_uvm_quarantine_pin(res) };
+            }
+            // Confirming this range's unmap + TLB invalidation releases ONLY quarantine pins
+            // previously committed for this exact `(gpu_id, gpu_va_space, base, length)` range,
+            // without disturbing pins held by sibling ranges sharing the same backing.
+            unsafe {
+                rmapi_node::release_uvm_quarantine_pins_for_range(
+                    tree.gpu_id,
+                    gpu_va_space,
+                    base,
+                    length,
+                );
             }
         }
         Ok(())
@@ -1743,12 +1783,12 @@ impl Backend for KernelUvmBackend {
         gpu_va_space: u64,
         resource: &ChannelResource,
         va: u64,
-    ) -> Result<NvStatus, Unavailable> {
+    ) -> Result<ChannelMapOutcome, Unavailable> {
         let Some(tree) = find_tree_mut(gpu_va_space) else {
-            return Ok(status::OK);
+            return Ok(ChannelMapOutcome::Mapped);
         };
         if resource.descriptor == 0 || resource.size == 0 {
-            return Ok(status::OK);
+            return Ok(ChannelMapOutcome::Mapped);
         }
         // bit 63 of a GA10x resource address marks system memory (the FECS event buffer)
         let (descriptor, video) = (
@@ -1772,24 +1812,25 @@ impl Backend for KernelUvmBackend {
                         if tree.hold == TreeHold::Normal {
                             tree.hold = TreeHold::Unstopped;
                         }
-                        return Ok(NvStatus(0x65));
+                        return Ok(ChannelMapOutcome::FailedRollbackUnconfirmed(NvStatus(0x65)));
                     }
                 }
-                return Ok(status::NO_MEMORY);
+                return Ok(ChannelMapOutcome::FailedRolledBack(status::NO_MEMORY));
             }
         }
         if !unsafe { flush_tree_tlb(tree) } {
             for j in 0..pages {
                 tree.unmap_page_4k(va + j * PAGE_4K);
             }
-            if !unsafe { flush_tree_tlb(tree) }
-                && tree.hold == TreeHold::Normal
-            {
-                tree.hold = TreeHold::Unstopped;
+            if !unsafe { flush_tree_tlb(tree) } {
+                if tree.hold == TreeHold::Normal {
+                    tree.hold = TreeHold::Unstopped;
+                }
+                return Ok(ChannelMapOutcome::FailedRollbackUnconfirmed(NvStatus(0x65)));
             }
-            return Ok(NvStatus(0x65));
+            return Ok(ChannelMapOutcome::FailedRolledBack(NvStatus(0x65)));
         }
-        Ok(status::OK)
+        Ok(ChannelMapOutcome::Mapped)
     }
 
     fn unmap_channel_resource(
@@ -1825,17 +1866,21 @@ impl Backend for KernelUvmBackend {
         gpu_va_space: u64,
         channel: u64,
         resources: &[(u32, u64)],
-    ) -> Result<NvStatus, Unavailable> {
+    ) -> Result<ChannelBindOutcome, Unavailable> {
         let client = (channel >> 32) as u32;
         let handle = channel as u32;
         // GA10x: GSP-RM binds the buffers at UVM's VAs (PROMOTE_CTX); the mappings are in place
         #[cfg(not(nv_rs_edu_guest))]
         if let Some(st) = crate::gsp_route::ga10x_bind(client, handle, resources) {
-            return Ok(NvStatus(st));
+            return Ok(if st == 0 {
+                ChannelBindOutcome::Bound
+            } else {
+                ChannelBindOutcome::FailedStopped(NvStatus(st))
+            });
         }
         let gpu_id = match unsafe { rmapi_node::channel_gpu_id(client, handle) } {
             Ok(id) => id,
-            Err(st) => return Ok(st),
+            Err(st) => return Ok(ChannelBindOutcome::FailedStopped(st)),
         };
         let vas_client = (gpu_va_space >> 32) as u32;
         let vas_handle = gpu_va_space as u32;
@@ -1843,12 +1888,12 @@ impl Backend for KernelUvmBackend {
             rmapi_node::channel_matches_gpu_va_space(client, handle, vas_client, vas_handle)
         } {
             Ok(true) => {}
-            Ok(false) => return Ok(status::INVALID_CHANNEL),
-            Err(st) => return Ok(st),
+            Ok(false) => return Ok(ChannelBindOutcome::FailedStopped(status::INVALID_CHANNEL)),
+            Err(st) => return Ok(ChannelBindOutcome::FailedStopped(st)),
         }
         if let Some(tree) = find_tree_mut(gpu_va_space) {
             if tree.has_gpu_id && tree.gpu_id != gpu_id {
-                return Ok(status::INVALID_DEVICE);
+                return Ok(ChannelBindOutcome::FailedStopped(status::INVALID_DEVICE));
             }
             // Map the 3 global GR circular buffers (BUNDLE_CB, PAGEPOOL, ATTRIBUTE_CB)
             // referenced by the saved golden context image once per V2 VA space, before
@@ -1861,14 +1906,14 @@ impl Backend for KernelUvmBackend {
                         if tree.hold == TreeHold::Normal {
                             tree.hold = TreeHold::Unstopped;
                         }
-                        return Ok(NvStatus(0x65));
+                        return Ok(ChannelBindOutcome::FailedStopped(NvStatus(0x65)));
                     }
-                    return Ok(status::NO_MEMORY);
+                    return Ok(ChannelBindOutcome::FailedStopped(status::NO_MEMORY));
                 }
                 tree.globals_mapped = true;
             }
         } else {
-            return Ok(status::INVALID_STATE);
+            return Ok(ChannelBindOutcome::FailedStopped(status::INVALID_STATE));
         }
         let (st, _gpu_id) = unsafe { rmapi_node::bind_channel_context(client, handle, resources) };
         if let Some(tree) = find_tree_mut(gpu_va_space) {
@@ -1876,16 +1921,17 @@ impl Backend for KernelUvmBackend {
             if st == status::OK && !flushed {
                 // Stop and evict the newly bound RM channel context BEFORE returning `0x65`
                 // so `register_channel` rollback never unmaps resources still referenced by
-                // a live channel. If stopping cannot be confirmed, keep the resource mappings
-                // intact until GPU VA space teardown.
+                // a live channel. Report `FailedUnstopped` ONLY if THIS channel's stop could
+                // not be confirmed.
                 let stop = unsafe { rmapi_node::stop_channel_context(client, handle, true) };
-                if stop == ChannelStop::Unconfirmed {
-                    tree.keep_channel_mappings = true;
-                }
                 if tree.hold == TreeHold::Normal {
                     tree.hold = TreeHold::Unstopped;
                 }
-                return Ok(NvStatus(0x65));
+                if stop == ChannelStop::Unconfirmed {
+                    tree.keep_channel_mappings = true;
+                    return Ok(ChannelBindOutcome::FailedUnstopped(NvStatus(0x65)));
+                }
+                return Ok(ChannelBindOutcome::FailedStopped(NvStatus(0x65)));
             }
         }
         if st == status::OK {
@@ -1896,17 +1942,21 @@ impl Backend for KernelUvmBackend {
             if reenable_st != status::OK {
                 let stop = unsafe { rmapi_node::stop_channel_context(client, handle, true) };
                 if let Some(tree) = find_tree_mut(gpu_va_space) {
-                    if stop == ChannelStop::Unconfirmed {
-                        tree.keep_channel_mappings = true;
-                    }
                     if tree.hold == TreeHold::Normal {
                         tree.hold = TreeHold::Unstopped;
                     }
+                    if stop == ChannelStop::Unconfirmed {
+                        tree.keep_channel_mappings = true;
+                        return Ok(ChannelBindOutcome::FailedUnstopped(reenable_st));
+                    }
+                } else if stop == ChannelStop::Unconfirmed {
+                    return Ok(ChannelBindOutcome::FailedUnstopped(reenable_st));
                 }
-                return Ok(reenable_st);
+                return Ok(ChannelBindOutcome::FailedStopped(reenable_st));
             }
+            return Ok(ChannelBindOutcome::Bound);
         }
-        Ok(st)
+        Ok(ChannelBindOutcome::FailedStopped(st))
     }
 
     fn stop_channel(&mut self, channel: u64, immediate: bool) -> Result<ChannelStop, Unavailable> {
@@ -3044,22 +3094,21 @@ pub unsafe extern "C" fn nv_rs_uvm_file_release(file: *mut UvmFile) {
         *ptr::addr_of_mut!(CURRENT_UVM_FILE) = owner;
         let mut backend = KernelUvmBackend::default();
         let _ = (&mut *file).release(&mut backend);
-        let pools = &mut *ptr::addr_of_mut!(SEM_POOLS);
-        let kept = keeps_memory(owner);
-        if kept {
-            // a held or kept page tree may still map them (`hold_gpu_va_space`, `keep_gpu_va_space`)
-            pools.disown_all_for_owner(owner);
-        } else {
-            pools.free_all_for_owner(owner);
-        }
-        // managed pages go only once unmapped from every tree of the file, a kept one included
+        // Unmap managed ranges first: managed pages go only once unmapped and TLB-flushed
+        // from every tree of the file, a kept one included.
         free_managed_ranges_for_owner(owner, true);
+        // Tear down any remaining page trees of `owner` BEFORE freeing semaphore pools so
+        // an early abort in `file.release()` (e.g. `quarantine-pin-nomem` in
+        // `remove_gpu_va_space`) never frees semaphore backing unless every remaining tree is
+        // confirmed unset and TLB-flushed.
+        let mut retain_sem_pools = keeps_memory(owner);
         let trees = &mut *ptr::addr_of_mut!(PAGE_TREES);
         for (idx, tree) in trees.iter_mut().enumerate() {
             if !tree.active || tree.owner != owner {
                 continue;
             }
             if tree.hold.keeps_memory() {
+                retain_sem_pools = true;
                 tree.token = 0;
                 tree.hold = TreeHold::Kept;
                 tree.owner = KEPT_OWNER;
@@ -3072,11 +3121,19 @@ pub unsafe extern "C" fn nv_rs_uvm_file_release(file: *mut UvmFile) {
                     tree.destroy();
                     clear_destroyed_tree_bit(idx);
                 } else {
+                    retain_sem_pools = true;
                     tree.token = 0;
                     tree.hold = TreeHold::Kept;
                     tree.owner = KEPT_OWNER;
                 }
             }
+        }
+        let pools = &mut *ptr::addr_of_mut!(SEM_POOLS);
+        if retain_sem_pools {
+            // A held, kept, or unconfirmed-teardown page tree may still map them.
+            pools.disown_all_for_owner(owner);
+        } else {
+            pools.free_all_for_owner(owner);
         }
         drain_deferred_tlb_and_frees(true);
         *ptr::addr_of_mut!(CURRENT_UVM_FILE) = 0;

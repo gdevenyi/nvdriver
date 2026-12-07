@@ -1091,6 +1091,10 @@ pub struct Group {
     pub unique_id: u32,
     pub runlist: u32,
     pub runlist_assigned: bool,
+    /// Temporary runlist reservation held ONLY while an empty group still has a retired channel
+    /// awaiting deferred hardware preemption, kept separate from `runlist_assigned` so a new
+    /// channel allocated before recovery completes does not inherit a stale `runlist_set = true`.
+    pub retiring_runlist: Option<u32>,
     pub timeslice_us: u64,
     pub interleave_level: u8,
     pub legacy: bool,
@@ -1211,6 +1215,11 @@ pub struct Channel {
     /// still pending or TSG preemption timed out; `unbind` and `instance_free` are deferred until
     /// recovery confirms both preemption and runlist removal.
     pub retire_pending: bool,
+    /// Original `(client, handle)` preserved on a `retire_pending` channel after `client` and
+    /// `handle` are zeroed so UVM `stop_channel_context` can recognize stale handles belonging
+    /// to retained, unconfirmed channels and return `ChannelStop::Unconfirmed`.
+    pub retired_client: u32,
+    pub retired_handle: u32,
     /// Hardware TSG ID whose preemption timed out during `stop_channel`; recovery must confirm
     /// `preempt_group` succeeds before calling `unbind` or `instance_free`.
     pub pending_preempt_group: Option<u32>,
@@ -1518,12 +1527,25 @@ impl<A: RmAlloc> Table<A> {
             .any(|g| g.retire_pending && g.gpu == gpu && g.id == group_id)
     }
 
+    /// Returns `true` if either a live group (`pending_preempt`) or a retired group
+    /// (`retire_pending`) on `gpu` with hardware TSG `group_id` awaits a confirmed `preempt_group`.
+    fn has_pending_preempt_group(&self, gpu: u32, group_id: u32) -> bool {
+        self.groups
+            .iter()
+            .flatten()
+            .any(|g| g.gpu == gpu && g.id == group_id && (g.retire_pending || g.pending_preempt))
+    }
+
     /// Returns `true` if any deferred-retirement channel or retired pending-preempt group on
     /// `gpu` still holds a pending `preempt_group` retry for hardware TSG `group_id`.
     fn has_deferred_preempt_group(&self, gpu: u32, group_id: u32) -> bool {
         self.has_retired_pending_preempt_group(gpu, group_id)
             || self.channels.iter().flatten().any(|ch| {
-                ch.retire_pending && ch.gpu == gpu && ch.pending_preempt_group == Some(group_id)
+                ch.retire_pending
+                    && ch.gpu == gpu
+                    && (ch.pending_preempt_group == Some(group_id)
+                        || (ch.group_id == group_id
+                            && self.has_pending_preempt_group(gpu, group_id)))
             })
     }
 
@@ -1680,6 +1702,7 @@ impl<A: RmAlloc> Table<A> {
             unique_id,
             runlist,
             runlist_assigned: false,
+            retiring_runlist: None,
             timeslice_us: DEFAULT_TIMESLICE_US,
             interleave_level: 1, // NVA06C_CTRL_INTERLEAVE_LEVEL_MEDIUM
             legacy: false,
@@ -2360,6 +2383,8 @@ impl<A: RmAlloc> Table<A> {
             flag_3b0,
             rm_group,
             retire_pending: false,
+            retired_client: 0,
+            retired_handle: 0,
             pending_preempt_group: None,
         });
         if group.in_use && !flag_3b0 {
@@ -2390,6 +2415,13 @@ impl<A: RmAlloc> Table<A> {
         let Some(channel) = self.channel(client, handle) else {
             return status::INVALID_STATE;
         };
+        if !channel.runlist_set
+            && self.group(client, channel.group).is_some_and(|g| {
+                g.retiring_runlist.is_some() && self.has_deferred_preempt_group(g.gpu, g.id)
+            })
+        {
+            return NvStatus(0x0c); // NV_ERR_BUSY_RETRY
+        }
         if Self::is_graphics(engine, &channel) != Some(false) {
             // The runlist add `_nv028159rm` refuses a channel for which `_nv040004rm` is
             // false (0x40); that predicate was not read. A graphics channel cannot be
@@ -2579,6 +2611,14 @@ impl<A: RmAlloc> Table<A> {
             .group(client, current.group)
             .is_some_and(|g| self.has_deferred_preempt_group(g.gpu, g.id));
         if let Some(group) = self.group_mut(client, current.group) {
+            if !has_deferred {
+                group.retiring_runlist = None;
+            }
+            if let Some(retiring_rl) = group.retiring_runlist {
+                if retiring_rl != runlist {
+                    return status::INVALID_STATE;
+                }
+            }
             if (members == 1 && !has_deferred) || !group.runlist_assigned {
                 group.runlist = runlist;
                 group.runlist_assigned = true;
@@ -2677,6 +2717,16 @@ impl<A: RmAlloc> Table<A> {
             && engine.engine_runlist(ch_gpu, ENGINE_GR0) != Some(runlist)
         {
             return status::INVALID_ARGUMENT;
+        }
+        if (request.class == CLASS_NVDEC || request.class == CLASS_NVENC)
+            && self
+                .group(request.client, ch_group)
+                .is_some_and(|group| self.has_deferred_preempt_group(ch_gpu, group.id))
+        {
+            // Refuse video reclassification BEFORE assigning a runlist while a retired channel
+            // on this hardware TSG ID still awaits confirmed hardware preemption, so a pending
+            // CE preemption cannot be bypassed via video-only scheduling toggles.
+            return status::IN_USE;
         }
         let Some(slot_idx) = self.objects.alloc_slot() else {
             return status::INSUFFICIENT_RESOURCES;
@@ -3350,6 +3400,15 @@ impl<A: RmAlloc> Table<A> {
                 None => return status::INVALID_STATE,
             },
         };
+        if let Some(retiring_rl) = group.retiring_runlist {
+            if self.has_deferred_preempt_group(group.gpu, group.id) {
+                if retiring_rl != runlist {
+                    return status::INVALID_STATE;
+                }
+            } else if let Some(g) = self.group_mut(client, handle) {
+                g.retiring_runlist = None;
+            }
+        }
         if let Some(group) = self.group_mut(client, handle) {
             group.runlist = runlist;
         }
@@ -4329,7 +4388,7 @@ impl<A: RmAlloc> Table<A> {
             };
             if ch.retire_pending && ch.gpu == gpu && ch.runlist == runlist {
                 let pending_gid = ch.pending_preempt_group.or_else(|| {
-                    self.has_retired_pending_preempt_group(ch.gpu, ch.group_id)
+                    self.has_pending_preempt_group(ch.gpu, ch.group_id)
                         .then_some(ch.group_id)
                 });
                 if let Some(group_id) = pending_gid {
@@ -4344,8 +4403,8 @@ impl<A: RmAlloc> Table<A> {
                     // If the owning group was already freed (or kept `retire_pending`) while
                     // preemption was pending and no remaining deferred channel references
                     // `group_id`, release engine TSG tracking and the reserved TSG ID now that
-                    // hardware preemption is confirmed. If the live group still exists and is
-                    // empty, clear its retained `runlist_assigned` lock too.
+                    // hardware preemption is confirmed. If the live group still exists, clear
+                    // its `pending_preempt` and temporary `retiring_runlist` reservation.
                     let other_ch_pending = self.channels.iter().flatten().any(|other| {
                         other.retire_pending
                             && other.gpu == ch.gpu
@@ -4361,11 +4420,7 @@ impl<A: RmAlloc> Table<A> {
                         if let Some((g_client, g_handle)) = live_group {
                             if let Some(g) = self.group_mut(g_client, g_handle) {
                                 g.pending_preempt = false;
-                            }
-                            if self.member_count(g_client, g_handle) == 0 {
-                                if let Some(g) = self.group_mut(g_client, g_handle) {
-                                    g.runlist_assigned = false;
-                                }
+                                g.retiring_runlist = None;
                             }
                         } else {
                             for g_slot in self.groups.iter_mut() {
@@ -4763,10 +4818,13 @@ impl<A: RmAlloc> Table<A> {
         if channel.bound {
             // Removal from an in-flight runlist could not be confirmed yet; defer unbind and
             // instance release until recovery waits for the pending runlist and submits an
-            // updated image without this channel.
+            // updated image without this channel. Preserve `(retired_client, retired_handle)`
+            // so UVM `stop_channel_context` can recognize stale handles and return `Unconfirmed`.
             if let Some(ch) = self.channels[index].as_mut() {
                 ch.retire_pending = true;
                 ch.on_runlist = false;
+                ch.retired_client = ch.client;
+                ch.retired_handle = ch.handle;
                 ch.client = 0;
                 ch.handle = 0;
                 ch.group = 0;
@@ -4780,15 +4838,19 @@ impl<A: RmAlloc> Table<A> {
             engine.instance_free(channel.gpu, channel.id, channel.instance);
             self.channels[index] = None;
         }
-        // kchangrpRemoveChannel: an empty group has no runlist, unless a deferred-retirement
-        // channel still awaits confirmed preemption on this hardware TSG ID.
+        // kchangrpRemoveChannel: an empty group releases `runlist_assigned` so a replacement
+        // channel never inherits a stale `runlist_set = true`. When a retired channel still
+        // awaits deferred hardware preemption on this hardware TSG ID, keep its runlist reserved
+        // separately in `retiring_runlist` until preemption completes.
         if self.member_count(client, group_handle) == 0 {
-            let group_meta = self.group(client, group_handle).map(|g| (g.gpu, g.id));
-            if let Some((gpu, group_id)) = group_meta {
-                if !self.has_deferred_preempt_group(gpu, group_id) {
-                    if let Some(group) = self.group_mut(client, group_handle) {
-                        group.runlist_assigned = false;
-                    }
+            let group_meta = self
+                .group(client, group_handle)
+                .map(|g| (g.gpu, g.id, g.retiring_runlist.unwrap_or(g.runlist)));
+            if let Some((gpu, group_id, old_runlist)) = group_meta {
+                let has_deferred = self.has_deferred_preempt_group(gpu, group_id);
+                if let Some(group) = self.group_mut(client, group_handle) {
+                    group.runlist_assigned = false;
+                    group.retiring_runlist = has_deferred.then_some(old_runlist);
                 }
             }
         }
@@ -4903,6 +4965,32 @@ impl<A: RmAlloc> Table<A> {
             }
             None => false,
         }
+    }
+
+    /// Returns `true` when `(client, channel)` matches a retained `retire_pending` channel
+    /// whose hardware unbind/preempt has not yet been confirmed.
+    pub fn has_retired_channel(&self, client: u32, channel: u32) -> bool {
+        client != 0
+            && channel != 0
+            && self.channels.iter().flatten().any(|ch| {
+                ch.retire_pending && ch.retired_client == client && ch.retired_handle == channel
+            })
+    }
+
+    /// Records that `stop_channel_context` confirmed the hardware CCSR disable for `(client,
+    /// channel)` even though the subsequent TSG preemption or WFI clear failed/timed out,
+    /// preserving `reenable_on_bind` for a later successful retry without clearing
+    /// `context_bound` or reporting the channel stopped.
+    pub fn mark_channel_ccsr_disabled_unconfirmed(&mut self, client: u32, channel: u32) -> bool {
+        let Some(ch) = self.channel_mut(client, channel) else {
+            return false;
+        };
+        if ch.enabled || ch.reenable_on_bind {
+            ch.enabled = false;
+            ch.enable_staged = false;
+            ch.reenable_on_bind = true;
+        }
+        true
     }
 
     /// Reflects a hardware channel disable+eviction performed by `stop_channel_context`
@@ -5233,6 +5321,7 @@ mod unit_tests {
                 unique_id: (idx + 1) as u32,
                 runlist: 0,
                 runlist_assigned: true,
+                retiring_runlist: None,
                 timeslice_us: DEFAULT_TIMESLICE_US,
                 interleave_level: 1,
                 legacy: false,
@@ -5287,6 +5376,8 @@ mod unit_tests {
                 context_bound: false,
                 rm_group: 0,
                 retire_pending: false,
+                retired_client: 0,
+                retired_handle: 0,
                 pending_preempt_group: None,
             });
         }
@@ -5509,6 +5600,7 @@ mod unit_tests {
             unique_id: 1,
             runlist: 0,
             runlist_assigned: true,
+            retiring_runlist: None,
             timeslice_us: DEFAULT_TIMESLICE_US,
             interleave_level: 1,
             legacy: false,
@@ -5563,6 +5655,8 @@ mod unit_tests {
             context_bound: false,
             rm_group: 0,
             retire_pending: false,
+            retired_client: 0,
+            retired_handle: 0,
             pending_preempt_group: None,
         });
     }
@@ -5749,6 +5843,8 @@ mod unit_tests {
             context_bound: false,
             rm_group: 0,
             retire_pending: false,
+            retired_client: 0,
+            retired_handle: 0,
             pending_preempt_group: None,
         });
 
@@ -5927,6 +6023,7 @@ mod unit_tests {
                 unique_id: idx + 1,
                 runlist: 0,
                 runlist_assigned: true,
+                retiring_runlist: None,
                 timeslice_us: DEFAULT_TIMESLICE_US,
                 interleave_level: if idx < 64 { 0 } else { 1 },
                 legacy: false,
@@ -5981,6 +6078,8 @@ mod unit_tests {
                 context_bound: false,
                 rm_group: 0,
                 retire_pending: false,
+                retired_client: 0,
+                retired_handle: 0,
                 pending_preempt_group: None,
             });
         }
@@ -6174,6 +6273,7 @@ mod unit_tests {
             unique_id: 1,
             runlist: 0,
             runlist_assigned: true,
+            retiring_runlist: None,
             timeslice_us: DEFAULT_TIMESLICE_US,
             interleave_level: 1,
             legacy: false,
@@ -6228,6 +6328,8 @@ mod unit_tests {
             context_bound: false,
             rm_group: 0,
             retire_pending: false,
+            retired_client: 0,
+            retired_handle: 0,
             pending_preempt_group: None,
         });
 
@@ -6306,6 +6408,8 @@ mod unit_tests {
             context_bound: false,
             rm_group: 0,
             retire_pending: false,
+            retired_client: 0,
+            retired_handle: 0,
             pending_preempt_group: None,
         });
         eng.pending_blocked = true;
@@ -6547,6 +6651,7 @@ mod unit_tests {
             unique_id: 1,
             runlist: 0,
             runlist_assigned: true,
+            retiring_runlist: None,
             timeslice_us: DEFAULT_TIMESLICE_US,
             interleave_level: 1,
             legacy: false,
@@ -6641,6 +6746,8 @@ mod unit_tests {
             context_bound: false,
             rm_group: 0,
             retire_pending: false,
+            retired_client: 0,
+            retired_handle: 0,
             pending_preempt_group: None,
         });
         let c2 = table.channels.alloc_slot().unwrap();
@@ -6684,6 +6791,8 @@ mod unit_tests {
             context_bound: false,
             rm_group: 0,
             retire_pending: false,
+            retired_client: 0,
+            retired_handle: 0,
             pending_preempt_group: None,
         });
 
@@ -7044,6 +7153,7 @@ mod unit_tests {
                     unique_id: gid,
                     runlist: 0,
                     runlist_assigned: true,
+                    retiring_runlist: None,
                     timeslice_us: DEFAULT_TIMESLICE_US,
                     interleave_level: 1,
                     legacy: false,
@@ -7098,6 +7208,8 @@ mod unit_tests {
                     flag_3b0: true,
                     rm_group: 0,
                     retire_pending: false,
+                    retired_client: 0,
+                    retired_handle: 0,
                     pending_preempt_group: None,
                 });
             };
@@ -7193,6 +7305,7 @@ mod unit_tests {
             unique_id: 1,
             runlist: 0,
             runlist_assigned: false,
+            retiring_runlist: None,
             timeslice_us: DEFAULT_TIMESLICE_US,
             interleave_level: 1,
             legacy: false,
@@ -7247,5 +7360,213 @@ mod unit_tests {
         eng3.preempt_status = status::OK;
         table3.recover_retired_channels(&mut eng3, 0);
         assert_eq!(eng3.freed_groups, vec![(0, 0)]);
+
+        // Case 4 (Major #18 + Major #10): Reaping a retired `flag_3b0` channel BEFORE
+        // `group_free` MUST honor the owning live group's `pending_preempt` state and preserve
+        // `(retired_client, retired_handle)` until preemption & unbind confirm.
+        let mut table4 = Table::new();
+        seed_flag_3b0_group(&mut table4, client, group_h, ch_h, 9);
+        let mut eng4 = PreemptTrackEngine {
+            inner: ScheduleRetryEngine::new(None),
+            preempt_status: NvStatus(0x65),
+            preempt_calls: Vec::new(),
+            freed_groups: Vec::new(),
+        };
+        assert_eq!(
+            table4.preempt(&mut eng4, client, group_h, &params),
+            NvStatus(0x65)
+        );
+        table4.channel_free(&mut eng4, client, ch_h);
+        assert!(
+            table4.has_retired_channel(client, ch_h),
+            "retired bound channel must remain recognizable by (client, handle)"
+        );
+        // Group is still LIVE (`group_free` has NOT been called). Reaping runlist 0 MUST still
+        // retry preemption on TSG 9 and refuse to unbind while preemption times out.
+        eng4.preempt_calls.clear();
+        table4.recover_retired_channels(&mut eng4, 0);
+        assert_eq!(eng4.preempt_calls, vec![(0, 9, true)]);
+        assert!(
+            table4.has_retired_channel(client, ch_h),
+            "retired channel must NOT finalize before live group's pending_preempt confirms"
+        );
+        // Once preemption confirms, reaping finalizes the retired channel and clears
+        // `pending_preempt` and `retiring_runlist` on the live group.
+        eng4.preempt_status = status::OK;
+        table4.recover_retired_channels(&mut eng4, 0);
+        assert!(!table4.has_retired_channel(client, ch_h));
+        let live_g = table4.group(client, group_h).unwrap();
+        assert!(!live_g.pending_preempt);
+        assert!(!live_g.runlist_assigned);
+        assert_eq!(live_g.retiring_runlist, None);
+
+        // Case 5 (Major #19): A retiring copy-runlist channel's temporary runlist reservation
+        // must NOT be copied into a replacement `flag_3b0` channel allocated before recovery,
+        // so after recovery completes the replacement can bind to a different runlist.
+        let mut table5 = Table::new();
+        let g_slot5 = table5.groups.alloc_slot().unwrap();
+        table5.groups[g_slot5] = Some(Group {
+            client,
+            handle: group_h,
+            gpu: 0,
+            space: None,
+            error_notifier: 0,
+            engine_param: 0,
+            id: 10,
+            unique_id: 10,
+            runlist: 2,
+            runlist_assigned: true,
+            retiring_runlist: None,
+            timeslice_us: DEFAULT_TIMESLICE_US,
+            interleave_level: 1,
+            legacy: false,
+            subcontexts: 0,
+            method_buffers: [0x2000, 0x3000],
+            context: 0,
+            graphics_context: 0,
+            legacy_shares: [0; 2],
+            in_use: true,
+            schedule_pending: false,
+            pending_preempt: false,
+            retire_pending: false,
+        });
+        let c_slot5 = table5.channels.alloc_slot().unwrap();
+        table5.channels[c_slot5] = Some(Channel {
+            client,
+            handle: ch_h,
+            gpu: 0,
+            id: 0,
+            cid: 0,
+            runlist: 2,
+            runlist_set: true,
+            runqueue: 0,
+            veid: 0,
+            group: group_h,
+            group_id: 10,
+            share: 0,
+            space: 0,
+            notifier: None,
+            token_notif_index: 1,
+            userd_memory: 0,
+            internal_userd: true,
+            pascal_bar1_userd: false,
+            userd_base: 0,
+            userd: 0,
+            userd_aperture: Aperture::Video,
+            userd_pages: 0,
+            instance: Instance {
+                address: 0x4000,
+                aperture: Aperture::Video,
+            },
+            gpfifo: 0,
+            entries: 0,
+            physical: 0x999,
+            context_bound: false,
+            disables: 0,
+            bound: true,
+            enabled: true,
+            on_runlist: true,
+            enable_staged: true,
+            reenable_on_bind: false,
+            flag_3b0: false,
+            rm_group: 0,
+            retire_pending: false,
+            retired_client: 0,
+            retired_handle: 0,
+            pending_preempt_group: None,
+        });
+        let mut eng5 = PreemptTrackEngine {
+            inner: ScheduleRetryEngine::new(None),
+            preempt_status: NvStatus(0x65),
+            preempt_calls: Vec::new(),
+            freed_groups: Vec::new(),
+        };
+        table5.channel_free(&mut eng5, client, ch_h);
+        let g5 = table5.group(client, group_h).unwrap();
+        assert!(
+            !g5.runlist_assigned,
+            "empty group must clear runlist_assigned"
+        );
+        assert_eq!(
+            g5.retiring_runlist,
+            Some(2),
+            "retiring copy runlist must be tracked separately from runlist_assigned"
+        );
+        // Simulate a replacement `flag_3b0` channel allocated on the group before recovery:
+        // it inherits `runlist_set = group.runlist_assigned` (which is false!).
+        let repl_h = ch_h + 1;
+        let repl_slot = table5.channels.alloc_slot().unwrap();
+        table5.channels[repl_slot] = Some(Channel {
+            client,
+            handle: repl_h,
+            gpu: 0,
+            id: 1,
+            cid: 1,
+            runlist: g5.runlist,
+            runlist_set: g5.runlist_assigned,
+            runqueue: 0,
+            veid: 0,
+            group: group_h,
+            group_id: 10,
+            share: 0,
+            space: 0,
+            notifier: None,
+            token_notif_index: 1,
+            userd_memory: 0,
+            internal_userd: true,
+            pascal_bar1_userd: false,
+            userd_base: 0,
+            userd: 0,
+            userd_aperture: Aperture::Video,
+            userd_pages: 0,
+            instance: Instance {
+                address: 0x5000,
+                aperture: Aperture::Video,
+            },
+            gpfifo: 0,
+            entries: 0,
+            physical: 0x99a,
+            context_bound: false,
+            disables: 0,
+            bound: false,
+            enabled: false,
+            on_runlist: false,
+            enable_staged: false,
+            reenable_on_bind: false,
+            flag_3b0: true,
+            rm_group: 0,
+            retire_pending: false,
+            retired_client: 0,
+            retired_handle: 0,
+            pending_preempt_group: None,
+        });
+        assert!(!table5.channel(client, repl_h).unwrap().runlist_set);
+        // Before recovery completes, switching the retiring TSG to a different runlist is refused.
+        assert_eq!(table5.set_runlist(client, repl_h, 0), status::INVALID_STATE);
+        // Once recovery completes, `retiring_runlist` clears while `repl_h` still has
+        // `runlist_set == false`, so binding `repl_h` to graphics runlist 0 succeeds!
+        eng5.preempt_status = status::OK;
+        table5.recover_retired_channels(&mut eng5, 0);
+        assert_eq!(
+            table5.group(client, group_h).unwrap().retiring_runlist,
+            None
+        );
+        assert_eq!(table5.set_runlist(client, repl_h, 0), status::OK);
+        assert_eq!(table5.channel(client, repl_h).unwrap().runlist, 0);
+        assert!(table5.channel(client, repl_h).unwrap().runlist_set);
+
+        // Case 6 (Major #11): `mark_channel_ccsr_disabled_unconfirmed` records re-enable intent
+        // without clearing `context_bound`.
+        if let Some(c) = table5.channel_mut(client, repl_h) {
+            c.enabled = true;
+            c.enable_staged = true;
+            c.context_bound = true;
+        }
+        assert!(table5.mark_channel_ccsr_disabled_unconfirmed(client, repl_h));
+        let c_after = table5.channel(client, repl_h).unwrap();
+        assert!(c_after.context_bound);
+        assert!(!c_after.enabled);
+        assert!(c_after.reenable_on_bind);
+        assert!(table5.channel_needs_reenable_on_bind(client, repl_h));
     }
 }

@@ -330,10 +330,6 @@ pub struct TsgTrack {
     pub pending_hw_preempt: bool,
 }
 
-/// Bounded recycling pool of Maxwell MMU v1 default-VAS small page tables so repeated
-/// single-page `NVOS46_FLAGS_DMA_OFFSET_FIXED` map/unmap cycles cannot exhaust the VRAM arena.
-const MAX_MAXWELL_DEFAULT_VAS_PTS: usize = 64;
-
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum DefaultPtState {
     /// Recycled and safe to reuse (PDE cleared and TLB invalidation confirmed).
@@ -594,7 +590,7 @@ pub struct LiveEngine {
     /// Bitmask of PTOP-discovered copy-engine runlists on Maxwell/Pascal (used to distinguish
     /// copy-engine runlists from video-engine runlists in `1..=5` during TSG preemption).
     pub legacy_ce_runlist_mask: u32,
-    /// Bounded recycling table of Maxwell default-VAS small page tables.
+    /// Dynamically grown recycling table of Maxwell default-VAS small page tables.
     pub maxwell_default_pts: KernelVec<MaxwellDefaultPtSlot>,
     pub bar1_identity_base: u64,
     pascal_userd_bar1: Option<PascalUserdBar1>,
@@ -645,6 +641,10 @@ pub struct LiveEngine {
     /// Previous `deactivate()` confirmed hardware quiescence, but recording `gpu_id` into
     /// `quiesced_gpus` failed under OOM; retains `gpu_id` so a later stop retries confirmation.
     pub quiesce_record_pending: bool,
+    /// Set when a retained inactive engine belongs to a prior unconfirmed PCI incarnation
+    /// that was NOT verified for adoption by a replacement device; replacement startup and
+    /// teardown must never retag or touch this slot.
+    pub non_adoptable: bool,
     /// Non-zero when GV100 `activate()` bound a FECS scratch instance and failed before golden
     /// context creation completed, so `deactivate()` unloads FECS and drains PGRAPH before reuse.
     pub fecs_scratch_inst: u64,
@@ -738,6 +738,7 @@ impl LiveEngine {
             tracked_channels: KernelVec::new(),
             teardown_retry_pending: false,
             quiesce_record_pending: false,
+            non_adoptable: false,
             fecs_scratch_inst: 0,
             unconfirmed_pdb_channels: KernelVec::new(),
             irq_servicer: StormGuardedServicer::new(PMC_BIT_PGRAPH),
@@ -991,6 +992,59 @@ impl LiveEngine {
             return false;
         }
         self.rd32_checked(reg).is_some_and(|after| (after & 1) == 0)
+    }
+
+    /// Disables `channel` in CCSR (with readback verification), preempts its TSG, and clears
+    /// `NV_RAMIN_ENGINE_WFI_PTR` (`instance + 0x210/0x214`). Returns `(status, ccsr_disabled)`
+    /// so callers know when CCSR disable confirmed even if TSG preemption or PRAMIN clear failed.
+    #[inline(never)]
+    pub fn evict_ctx_checked(
+        &mut self,
+        gpu: u32,
+        group: u32,
+        channel: u32,
+        instance: Instance,
+    ) -> (NvStatus, bool) {
+        if !self.disable_channel_checked(channel) {
+            return (NvStatus(0x65), false);
+        }
+        let preempt = self.preempt_group(gpu, group, true, None);
+        if preempt != status::OK && preempt != status::NOT_SUPPORTED {
+            return (preempt, true);
+        }
+        self.flush_bus();
+        if !self.pramin_write32_checked(instance.address + 0x210, 0x4)
+            || !self.pramin_write32_checked(instance.address + 0x214, 0)
+        {
+            return (status::RESOURCE_LOST, true);
+        }
+        self.flush_bus();
+        (status::OK, true)
+    }
+
+    /// Unbinds `channel` in CCSR using the architecture-appropriate write and confirms
+    /// `BIND` (bit 31) is clear via a checked readback.
+    fn unbind_ccsr_checked(&self, channel: u32) -> bool {
+        let reg = if self.arch_mode.is_legacy_8b_runlist() {
+            match legacy_fifo::ccsr_unbind_mmio(channel) {
+                MmioOp::Write32 { reg, val } => {
+                    if !self.wr32_checked(u64::from(reg), val) {
+                        return false;
+                    }
+                    u64::from(reg)
+                }
+                _ => return false,
+            }
+        } else {
+            let r = CCSR_BASE + 8 * u64::from(channel);
+            if !self.wr32_checked(r, 0) {
+                return false;
+            }
+            r
+        };
+        self.flush_bus();
+        self.rd32_checked(reg)
+            .is_some_and(|v| (v & 0x8000_0000) == 0)
     }
 
     #[inline(never)]
@@ -1734,14 +1788,6 @@ impl LiveEngine {
                 DefaultPtState::Detached | DefaultPtState::Unconfirmed
             ) && s.pde_index == pde_idx
         }) {
-            return None;
-        }
-        let occupied_count = self
-            .maxwell_default_pts
-            .iter()
-            .filter(|s| s.state != DefaultPtState::Free)
-            .count();
-        if occupied_count >= MAX_MAXWELL_DEFAULT_VAS_PTS {
             return None;
         }
         let pt_bytes = self.maxwell_v1_small_pt_bytes();
@@ -2663,7 +2709,8 @@ impl LiveEngine {
                     let pte_idx_u16 = walk.small_pte_index as u16;
                     let pte_addr = pt_small + u64::from(walk.small_pte_index) * 8;
                     let Some(prev) = self.pramin_read32_checked(pte_addr) else {
-                        self.maxwell_default_pts.as_mut_slice()[pos].uncertain = true;
+                        // Read-only PRAMIN failure: nothing was written or cleared, so keep
+                        // `active_ptes` and `uncertain` intact for a later clean retry.
                         all_ok = false;
                         continue;
                     };
@@ -3771,6 +3818,7 @@ impl LiveEngine {
             unsafe { nv_rs_pci_incarnation(pci) }
         };
         self.gpu_uuid = [0; 16];
+        self.non_adoptable = false;
         self.arch_mode = EngineArchMode::VoltaGv100;
         let mut hw_pce_key = 0u64;
         for i in 0..9u64 {
@@ -4730,12 +4778,13 @@ impl LiveEngine {
                     runlists_drained = false;
                 }
             }
-            // 4. Unbind all channels ever bound (`_nv027719rm`: `0x800000 + 8*ch = 0`) ONLY
-            //    after PFIFO runlist drain is confirmed (unbinding while PENDING is still set
-            //    can raise BIND_ERROR; keep channels disabled and retry on next teardown).
+            // 4. Unbind all channels ever bound (`_nv027719rm`: `0x800000 + 8*ch = 0`) and
+            //    confirm CCSR BIND (bit 31) cleared via readback ONLY after PFIFO runlist drain
+            //    is confirmed (unbinding while PENDING is still set can raise BIND_ERROR; keep
+            //    channels disabled and retry on next teardown).
             if runlists_drained {
                 for &ch in self.tracked_channels.as_slice() {
-                    if !self.wr32_checked(CCSR_BASE + 8 * u64::from(ch), 0) {
+                    if !self.unbind_ccsr_checked(ch) {
                         quiesced = false;
                     }
                 }
@@ -5761,6 +5810,7 @@ impl LiveEngine {
             unsafe { nv_rs_pci_incarnation(pci) }
         };
         self.gpu_uuid = [0; 16];
+        self.non_adoptable = false;
         self.arch_mode = if profile.id.is_maxwell() {
             EngineArchMode::Maxwell(profile.id)
         } else {
@@ -6783,26 +6833,9 @@ impl Engine for LiveEngine {
     fn channel_idle(&mut self, _gpu: u32, _channel: u32) {}
 
     fn unbind(&mut self, _gpu: u32, channel: u32) -> NvStatus {
-        let reg = if self.arch_mode.is_legacy_8b_runlist() {
-            match legacy_fifo::ccsr_unbind_mmio(channel) {
-                MmioOp::Write32 { reg, val } => {
-                    if !self.wr32_checked(u64::from(reg), val) {
-                        return status::RESOURCE_LOST;
-                    }
-                    u64::from(reg)
-                }
-                _ => return status::INVALID_STATE,
-            }
-        } else {
-            let r = CCSR_BASE + 8 * u64::from(channel);
-            if !self.wr32_checked(r, 0) {
-                return status::RESOURCE_LOST;
-            }
-            r
-        };
         // Confirm CCSR BIND (bit 31) is clear before dropping the PDB uncertainty marker
         // so a failed or unverified unbind preserves teardown-failed recovery state.
-        if !self.rd32_checked(reg).is_some_and(|v| (v & 0x8000_0000) == 0) {
+        if !self.unbind_ccsr_checked(channel) {
             return status::RESOURCE_LOST;
         }
         self.clear_pdb_unconfirmed(channel);
@@ -7154,9 +7187,6 @@ impl Engine for LiveEngine {
         if !self.active || self.pci.is_null() {
             return status::OK;
         }
-        // Record explicit video-engine ownership on `group` so runlists 1..=5 retain the
-        // video preemption bypass even when a copy engine shares `runlist` (e.g. GP104 RL 5).
-        self.record_video_tsg(group, runlist as u8);
         // `_nv028382rm` -> `_nv019334rm` -> `_nv028292rm`:
         // 1. Disable & preempt the channel's runlist BEFORE allocating VRAM or modifying
         //    page tables / `NV_RAMIN_ENGINE_WFI_PTR_LO/HI` (0x210/0x214) / `NV_RAMFC_TARGET`
@@ -7306,6 +7336,9 @@ impl Engine for LiveEngine {
         self.flush_bus();
         self.wr32(SCHED_DISABLE_REG, sched & !rl_bit);
         self.flush_bus();
+        // Record explicit video-engine ownership on `group` ONLY on the final OK path so a
+        // failed allocation never corrupts a copy TSG's video classification or runlist.
+        self.record_video_tsg(group, runlist as u8);
         status::OK
     }
 
@@ -7359,24 +7392,7 @@ impl Engine for LiveEngine {
     }
 
     fn evict_ctx(&mut self, gpu: u32, group: u32, channel: u32, instance: Instance) -> NvStatus {
-        // Disable channel with CCSR readback verification and preempt its TSG BEFORE
-        // clearing NV_RAMIN_ENGINE_WFI_PTR (instance + 0x210/0x214), so FECS cleanly
-        // saves/unloads any resident GR context and unconfirmed disables never proceed.
-        if !self.disable_channel_checked(channel) {
-            return NvStatus(0x65);
-        }
-        let preempt = self.preempt_group(gpu, group, true, None);
-        if preempt != status::OK && preempt != status::NOT_SUPPORTED {
-            return preempt;
-        }
-        self.flush_bus();
-        if !self.pramin_write32_checked(instance.address + 0x210, 0x4)
-            || !self.pramin_write32_checked(instance.address + 0x214, 0)
-        {
-            return status::RESOURCE_LOST;
-        }
-        self.flush_bus();
-        status::OK
+        self.evict_ctx_checked(gpu, group, channel, instance).0
     }
 
     fn scrub_video_memory(
@@ -7415,13 +7431,22 @@ const MAX_GPU_INCARNATIONS: usize = 32;
 /// `LiveEngine` instances.
 pub struct LiveEnginePool {
     engines: [LiveEngine; MAX_LIVE_GPUS],
-    /// Growable set of GPU IDs whose latest `deactivate_gpu()` (or confirmed PCI
-    /// disconnect/DMA drain) confirmed full channel/runlist/PGRAPH quiescence.
-    quiesced_gpus: KernelVec<u32>,
+    /// Growable set of `(gpu_id, incarnation)` pairs whose `deactivate_gpu()` (or confirmed
+    /// PCI disconnect/DMA drain) confirmed full channel/runlist/PGRAPH quiescence.
+    quiesced_gpus: KernelVec<(u32, u64)>,
+    /// Verified same-PCI-device adoption chain `(gpu_id, old_incarnation, cur_incarnation)`.
+    /// Populated ONLY when `bind_gpu_incarnation(..., allow_adopt = true, old_inc)` receives
+    /// an explicit PCI-identity-verified adoption decision.
+    adopted_incarnations: KernelVec<(u32, u64, u64)>,
     /// Current bound PCI incarnation `(gpu_id, incarnation)` per slot (`incarnation == 0` = empty).
     /// Binds disconnect/quiesce proofs to the specific device incarnation so a stale unbound
     /// `pci_dev` at the same BDF can never discard a replacement device's teardown state.
     gpu_incarnations: [(u32, u64); MAX_GPU_INCARNATIONS],
+    /// Maximum permanently-frozen incarnation per `gpu_id` (`max_frozen_inc == 0` = empty).
+    /// Any incarnation `<= max_frozen_inc` (or `<= frozen_incarnation_floor` on table overflow)
+    /// is permanently ineligible for quiescence confirmation or deferred UVM TLB release.
+    frozen_gpu_incarnations: [(u32, u64); MAX_GPU_INCARNATIONS],
+    frozen_incarnation_floor: u64,
 }
 
 impl LiveEnginePool {
@@ -7429,7 +7454,10 @@ impl LiveEnginePool {
         Self {
             engines: [const { LiveEngine::new() }; MAX_LIVE_GPUS],
             quiesced_gpus: KernelVec::new(),
+            adopted_incarnations: KernelVec::new(),
             gpu_incarnations: [(0, 0); MAX_GPU_INCARNATIONS],
+            frozen_gpu_incarnations: [(0, 0); MAX_GPU_INCARNATIONS],
+            frozen_incarnation_floor: 0,
         }
     }
 
@@ -7440,6 +7468,10 @@ impl LiveEnginePool {
             .map(|&(_, inc)| inc)
     }
 
+    pub fn current_incarnation_pub(&self, gpu_id: u32) -> u64 {
+        self.current_incarnation(gpu_id).unwrap_or(0)
+    }
+
     fn clear_incarnation_if(&mut self, gpu_id: u32, incarnation: u64) {
         for slot in self.gpu_incarnations.iter_mut() {
             if slot.1 == incarnation && slot.0 == gpu_id {
@@ -7448,14 +7480,73 @@ impl LiveEnginePool {
         }
     }
 
+    fn record_frozen_incarnation(&mut self, gpu_id: u32, incarnation: u64) {
+        if incarnation == 0 {
+            return;
+        }
+        if let Some(slot) = self
+            .frozen_gpu_incarnations
+            .iter_mut()
+            .find(|slot| slot.1 != 0 && slot.0 == gpu_id)
+        {
+            if incarnation > slot.1 {
+                slot.1 = incarnation;
+            }
+            return;
+        }
+        if let Some(slot) = self
+            .frozen_gpu_incarnations
+            .iter_mut()
+            .find(|slot| slot.1 == 0)
+        {
+            *slot = (gpu_id, incarnation);
+            return;
+        }
+        if incarnation > self.frozen_incarnation_floor {
+            self.frozen_incarnation_floor = incarnation;
+        }
+    }
+
+    pub fn is_incarnation_frozen(&self, gpu_id: u32, incarnation: u64) -> bool {
+        if incarnation == 0 {
+            return false;
+        }
+        if incarnation <= self.frozen_incarnation_floor {
+            return true;
+        }
+        self.frozen_gpu_incarnations
+            .iter()
+            .any(|&(id, max_inc)| max_inc != 0 && id == gpu_id && incarnation <= max_inc)
+    }
+
     /// Binds a newly probed PCI incarnation `(gpu_id, incarnation)` into RMAPI.
-    /// When `adopt_pending` is true (rebind of the exact same `pci_dev`), migrates any
-    /// retained inactive teardown/quiesce engine slots for `gpu_id` to the new lease
-    /// incarnation. Returns `0` on success or `-12` (`-ENOMEM`) if the incarnation table is full.
+    /// When `allow_adopt` is true (explicitly verified same-PCI-device rebind), migrates ONLY
+    /// adoptable retained inactive engine slots matching `adopted_old_inc` to `incarnation` and
+    /// records the verified adoption edge. When `allow_adopt` is false, never transfers retired
+    /// hardware state to the replacement device and marks any remaining inactive slots for
+    /// `gpu_id` as `non_adoptable = true`.
+    /// Returns `0` on success or `-12` (`-ENOMEM`) on table/allocation failure.
     #[inline(never)]
-    pub fn bind_gpu_incarnation(&mut self, gpu_id: u32, incarnation: u64, adopt_pending: bool) -> i32 {
+    pub fn bind_gpu_incarnation(
+        &mut self,
+        gpu_id: u32,
+        incarnation: u64,
+        allow_adopt: bool,
+        adopted_old_inc: u64,
+    ) -> i32 {
         if incarnation == 0 {
             return 0;
+        }
+        if allow_adopt
+            && adopted_old_inc != 0
+            && adopted_old_inc != incarnation
+            && !self
+                .adopted_incarnations
+                .iter()
+                .any(|&(gid, old, _)| gid == gpu_id && old == adopted_old_inc)
+            && !self.adopted_incarnations.reserve_one()
+        {
+            return -12;
         }
         if let Some(slot) = self
             .gpu_incarnations
@@ -7468,22 +7559,109 @@ impl LiveEnginePool {
         } else {
             return -12;
         }
-        if adopt_pending {
+        if allow_adopt {
             for eng in self.engines.iter_mut() {
                 if !eng.active
+                    && !eng.non_adoptable
                     && eng.gpu_id == gpu_id
                     && (eng.teardown_retry_pending
                         || eng.quiesce_record_pending
                         || eng.has_pascal_userd_bar1())
+                    && (adopted_old_inc == 0
+                        || eng.incarnation == 0
+                        || eng.incarnation == adopted_old_inc)
                 {
                     eng.incarnation = incarnation;
                 }
             }
+            if adopted_old_inc != 0 && adopted_old_inc != incarnation {
+                for entry in self.adopted_incarnations.iter_mut() {
+                    if entry.0 == gpu_id && entry.2 == adopted_old_inc {
+                        entry.2 = incarnation;
+                    }
+                }
+                if !self
+                    .adopted_incarnations
+                    .iter()
+                    .any(|&(gid, old, _)| gid == gpu_id && old == adopted_old_inc)
+                {
+                    let _ = self
+                        .adopted_incarnations
+                        .push((gpu_id, adopted_old_inc, incarnation));
+                }
+            }
         } else {
-            // A distinct new physical device at `gpu_id` starts un-quiesced.
-            self.clear_quiesced(gpu_id);
+            // Replacement PCI device is NOT authorized to inherit prior retired engine state:
+            // keep any remaining inactive engine slots separate from replacement startup/teardown.
+            for eng in self.engines.iter_mut() {
+                if !eng.active
+                    && eng.gpu_id == gpu_id
+                    && eng.incarnation != incarnation
+                    && (eng.teardown_retry_pending
+                        || eng.quiesce_record_pending
+                        || eng.has_pascal_userd_bar1())
+                {
+                    eng.non_adoptable = true;
+                }
+            }
+            self.clear_quiesced_for_incarnation(gpu_id, incarnation);
         }
         0
+    }
+
+    /// Permanently freezes `incarnation` for `gpu_id` and retires any inactive non-adoptable
+    /// engine slots owned by `(gpu_id, incarnation)` without touching replacement BAR0 or
+    /// freeing pinned DMA fault-ring backing.
+    #[inline(never)]
+    pub fn retire_non_adoptable_engines(&mut self, gpu_id: u32, incarnation: u64) -> bool {
+        if incarnation != 0 {
+            self.record_frozen_incarnation(gpu_id, incarnation);
+            self.quiesced_gpus
+                .retain(|&(id, inc)| !(id == gpu_id && inc == incarnation));
+            self.adopted_incarnations.retain(|&(id, old, cur)| {
+                !(id == gpu_id && (old <= incarnation || cur <= incarnation))
+            });
+        } else {
+            self.adopted_incarnations.retain(|&(id, _, _)| id != gpu_id);
+        }
+        let mut any_retired = false;
+        for eng in self.engines.iter_mut() {
+            if !eng.active
+                && eng.gpu_id == gpu_id
+                && (incarnation == 0 || eng.incarnation == 0 || eng.incarnation <= incarnation)
+            {
+                any_retired = true;
+                eng.pci = core::ptr::null_mut();
+                eng.incarnation = 0;
+                eng.gpu_uuid = [0; 16];
+                eng.teardown_retry_pending = false;
+                eng.quiesce_record_pending = false;
+                eng.non_adoptable = false;
+                eng.fecs_scratch_inst = 0;
+                eng.pascal_userd_bar1 = None;
+                eng.used_runlists = 0;
+                // Detach fault ring pointers without freeing DMA backing (pinned by freeze).
+                eng.fault_ring.enabled = false;
+                eng.fault_ring_phys = 0;
+                eng.fault_ring_cpu = core::ptr::null_mut();
+                eng.fault_ring_dev = core::ptr::null_mut();
+                eng.fault_ring_entries = 0;
+                eng.clear_and_free();
+                eng.gr_ctx_vram = 0;
+                eng.bundle_cb_phys = 0;
+                eng.pagepool_phys = 0;
+                eng.attrib_cb_phys = 0;
+                eng.bar1_identity_base = 0;
+                eng.rm_default_pdb = 0;
+                eng.last_map_unconfirmed = false;
+                eng.last_map_touched_ptes = false;
+                eng.gpu_id = 0;
+            }
+        }
+        if incarnation != 0 {
+            self.clear_incarnation_if(gpu_id, incarnation);
+        }
+        any_retired
     }
 
     /// Records the authoritative 16-byte GPU UUID on the active `LiveEngine` for `gpu_id`.
@@ -7511,15 +7689,19 @@ impl LiveEnginePool {
             .map(|e| e.gpu_uuid)
     }
 
-    fn clear_quiesced(&mut self, gpu_id: u32) {
-        self.quiesced_gpus.retain(|&id| id != gpu_id);
+    fn clear_quiesced_for_incarnation(&mut self, gpu_id: u32, incarnation: u64) {
+        self.quiesced_gpus
+            .retain(|&(id, inc)| !(id == gpu_id && (incarnation == 0 || inc == 0 || inc == incarnation)));
     }
 
-    fn record_quiesced(&mut self, gpu_id: u32) -> bool {
-        if self.quiesced_gpus.as_slice().contains(&gpu_id) {
+    fn record_quiesced(&mut self, gpu_id: u32, incarnation: u64) -> bool {
+        if incarnation != 0 && self.is_incarnation_frozen(gpu_id, incarnation) {
+            return false;
+        }
+        if self.quiesced_gpus.as_slice().contains(&(gpu_id, incarnation)) {
             return true;
         }
-        self.quiesced_gpus.push(gpu_id).is_some()
+        self.quiesced_gpus.push((gpu_id, incarnation)).is_some()
     }
 
     /// Returns `true` when `gpu_id` completed a confirmed hardware stop whose quiescence
@@ -7531,14 +7713,53 @@ impl LiveEnginePool {
             .any(|e| !e.active && e.gpu_id == gpu_id && e.quiesce_record_pending)
     }
 
-    /// Returns `true` ONLY when `gpu_id` is inactive, has no pending teardown retry or
-    /// unrecorded stop confirmation, and its latest `deactivate_gpu()` or confirmed PCI
-    /// disconnect/drain confirmed hardware quiescence.
-    pub fn is_gpu_confirmed_quiesced(&self, gpu_id: u32) -> bool {
-        self.by_gpu(gpu_id).is_none()
-            && !self.has_pending_teardown(gpu_id)
-            && !self.has_pending_quiesce_record(gpu_id)
-            && self.quiesced_gpus.as_slice().contains(&gpu_id)
+    /// Returns `true` ONLY when `(gpu_id, incarnation)` is inactive, not frozen, has no pending
+    /// teardown retry or unrecorded stop confirmation for that incarnation (or its verified
+    /// adopted successor), and confirmed hardware quiescence. When `incarnation == 0`, checks
+    /// the current/latest incarnation of `gpu_id`.
+    pub fn is_gpu_confirmed_quiesced(&self, gpu_id: u32, incarnation: u64) -> bool {
+        if incarnation != 0 {
+            if self.is_incarnation_frozen(gpu_id, incarnation) {
+                return false;
+            }
+            let effective_inc = self
+                .adopted_incarnations
+                .iter()
+                .find(|&&(gid, old, _)| gid == gpu_id && old == incarnation)
+                .map_or(incarnation, |&(_, _, cur)| cur);
+            if self.is_incarnation_frozen(gpu_id, effective_inc) {
+                return false;
+            }
+            let busy = self.engines.iter().any(|e| {
+                e.gpu_id == gpu_id
+                    && (e.incarnation == 0
+                        || e.incarnation == effective_inc
+                        || e.incarnation == incarnation)
+                    && (e.active
+                        || e.teardown_retry_pending
+                        || e.quiesce_record_pending
+                        || (!e.active && e.has_pascal_userd_bar1()))
+            });
+            return !busy
+                && self
+                    .quiesced_gpus
+                    .as_slice()
+                    .contains(&(gpu_id, effective_inc));
+        }
+        if self.by_gpu(gpu_id).is_some()
+            || self.has_pending_teardown(gpu_id)
+            || self.has_pending_quiesce_record(gpu_id)
+        {
+            return false;
+        }
+        if let Some(cur) = self.current_incarnation(gpu_id) {
+            !self.is_incarnation_frozen(gpu_id, cur)
+                && self.quiesced_gpus.as_slice().contains(&(gpu_id, cur))
+        } else {
+            self.quiesced_gpus
+                .iter()
+                .any(|&(id, inc)| id == gpu_id && !self.is_incarnation_frozen(gpu_id, inc))
+        }
     }
 
     /// Returns `true` when `gpu_id` retains an unconfirmed teardown or inactive BAR1 rollback
@@ -7550,14 +7771,32 @@ impl LiveEnginePool {
         })
     }
 
+    /// Returns `true` when `gpu_id` retains an adoptable (matching-incarnation, non-frozen)
+    /// pending engine teardown or quiescence-record retry authorized to run on `incarnation`'s
+    /// BAR0 MMIO. Non-adoptable retired slots from a different PCI device return `false`.
+    pub fn has_adoptable_pending_teardown(&self, gpu_id: u32, incarnation: u64) -> bool {
+        self.engines.iter().any(|e| {
+            !e.active
+                && !e.non_adoptable
+                && e.gpu_id == gpu_id
+                && (incarnation == 0 || e.incarnation == 0 || e.incarnation == incarnation)
+                && (e.teardown_retry_pending
+                    || e.quiesce_record_pending
+                    || e.has_pascal_userd_bar1())
+        })
+    }
+
     /// Marks `gpu_id` confirmed quiesced after PCI removal for the specific `incarnation`.
     /// Returns a tri-state code:
     /// - `1`: marked quiesced and inactive teardown state cleared.
-    /// - `0`: refused because an active engine exists, a newer/different incarnation owns
-    ///   `gpu_id`, or `!disconnected && has_pending_teardown(gpu_id)`.
+    /// - `0`: refused because an active engine exists, `incarnation` is frozen, a
+    ///   newer/different incarnation owns `gpu_id`, or `!disconnected && has_pending_teardown`.
     /// - `-12` (`-ENOMEM`): allocation failed while recording quiescence in `quiesced_gpus`.
     pub fn mark_pci_quiesced(&mut self, gpu_id: u32, incarnation: u64, disconnected: bool) -> i32 {
         if incarnation != 0 {
+            if self.is_incarnation_frozen(gpu_id, incarnation) {
+                return 0;
+            }
             if let Some(cur) = self.current_incarnation(gpu_id) {
                 if cur != incarnation {
                     return 0;
@@ -7565,6 +7804,7 @@ impl LiveEnginePool {
             }
             if self.engines.iter().any(|e| {
                 e.gpu_id == gpu_id
+                    && !e.non_adoptable
                     && e.incarnation != 0
                     && e.incarnation != incarnation
                     && (e.active
@@ -7578,19 +7818,36 @@ impl LiveEnginePool {
         if self.by_gpu(gpu_id).is_some() {
             return 0;
         }
-        if !disconnected && self.has_pending_teardown(gpu_id) {
+        let matching_pending = self.engines.iter().any(|e| {
+            !e.active
+                && !e.non_adoptable
+                && e.gpu_id == gpu_id
+                && (incarnation == 0 || e.incarnation == 0 || e.incarnation == incarnation)
+                && (e.teardown_retry_pending || e.has_pascal_userd_bar1())
+        });
+        if !disconnected && matching_pending {
             return 0;
         }
-        if !self.record_quiesced(gpu_id) {
+        let rec_inc = if incarnation != 0 {
+            incarnation
+        } else {
+            self.current_incarnation(gpu_id).unwrap_or(0)
+        };
+        if !self.record_quiesced(gpu_id, rec_inc) {
             return -12;
         }
         for eng in self.engines.iter_mut() {
-            if !eng.active && eng.gpu_id == gpu_id {
+            if !eng.active
+                && !eng.non_adoptable
+                && eng.gpu_id == gpu_id
+                && (incarnation == 0 || eng.incarnation == 0 || eng.incarnation == incarnation)
+            {
                 eng.pci = core::ptr::null_mut();
                 eng.incarnation = 0;
                 eng.gpu_uuid = [0; 16];
                 eng.teardown_retry_pending = false;
                 eng.quiesce_record_pending = false;
+                eng.non_adoptable = false;
                 eng.fecs_scratch_inst = 0;
                 eng.pascal_userd_bar1 = None;
                 eng.used_runlists = 0;
@@ -7685,11 +7942,18 @@ impl LiveEnginePool {
         golden: &nv_rs_core::gpu::gr_golden::GoldenRegions<'_>,
         runlists: &dyn RunlistOwner,
     ) -> bool {
-        if let Some(eng) = self
-            .engines
-            .iter_mut()
-            .find(|e| e.gpu_id == gpu_id && e.teardown_retry_pending)
-        {
+        let cur_inc = if pci.is_null() {
+            0
+        } else {
+            unsafe { nv_rs_pci_incarnation(pci) }
+        };
+        if let Some(eng) = self.engines.iter_mut().find(|e| {
+            !e.active
+                && !e.non_adoptable
+                && e.gpu_id == gpu_id
+                && e.teardown_retry_pending
+                && (cur_inc == 0 || e.incarnation == 0 || e.incarnation == cur_inc)
+        }) {
             eng.pci = pci;
             if !eng.deactivate() {
                 return false;
@@ -7698,6 +7962,8 @@ impl LiveEnginePool {
         if self.engines.iter().any(|e| {
             e.gpu_id == gpu_id
                 && !e.active
+                && !e.non_adoptable
+                && (cur_inc == 0 || e.incarnation == 0 || e.incarnation == cur_inc)
                 && (e.has_pascal_userd_bar1()
                     || e.teardown_retry_pending
                     || e.quiesce_record_pending)
@@ -7711,13 +7977,14 @@ impl LiveEnginePool {
             .or_else(|| {
                 self.engines.iter().position(|e| {
                     !e.active
+                        && !e.non_adoptable
                         && !e.has_pascal_userd_bar1()
                         && !e.teardown_retry_pending
                         && !e.quiesce_record_pending
                 })
             });
         if let Some(idx) = slot {
-            self.clear_quiesced(gpu_id);
+            self.clear_quiesced_for_incarnation(gpu_id, cur_inc);
             self.engines[idx].activate(
                 gpu_id,
                 pci,
@@ -7745,22 +8012,35 @@ impl LiveEnginePool {
         if self.by_gpu(gpu_id).is_some() {
             return Ok(());
         }
-        // If an earlier deactivation failed to confirm quiescence, retry the retained drain
-        // on the fresh PCI lease before allowing this GPU to reactivate.
-        if let Some(engine) = self
-            .engines
-            .iter_mut()
-            .find(|e| e.gpu_id == gpu_id && e.teardown_retry_pending)
-        {
+        let cur_inc = if pci.is_null() {
+            0
+        } else {
+            unsafe { nv_rs_pci_incarnation(pci) }
+        };
+        // If an earlier deactivation of THIS verified incarnation failed to confirm quiescence,
+        // retry the retained drain on the fresh PCI lease before allowing reactivation.
+        if let Some(engine) = self.engines.iter_mut().find(|e| {
+            !e.active
+                && !e.non_adoptable
+                && e.gpu_id == gpu_id
+                && e.teardown_retry_pending
+                && (cur_inc == 0 || e.incarnation == 0 || e.incarnation == cur_inc)
+        }) {
             engine.pci = pci;
             if !engine.deactivate() {
                 return Err(-5);
             }
         }
         // A failed retirement retains the binding and GPU identity, but no
-        // PCI pointer. Retry only on a fresh lease and after a read-only
-        // check that the old BAR1 registers have already been restored.
-        if let Some(engine) = self.engines.iter_mut().find(|e| e.gpu_id == gpu_id && e.has_pascal_userd_bar1()) {
+        // PCI pointer. Retry only on a fresh lease of the matching adoptable incarnation
+        // and after a read-only check that the old BAR1 registers have already been restored.
+        if let Some(engine) = self.engines.iter_mut().find(|e| {
+            !e.active
+                && !e.non_adoptable
+                && e.gpu_id == gpu_id
+                && e.has_pascal_userd_bar1()
+                && (cur_inc == 0 || e.incarnation == 0 || e.incarnation == cur_inc)
+        }) {
             engine.pci = pci;
             let restored = engine.pascal_userd_registers_restored() && engine.flush_pascal_bar1().is_ok();
             engine.pci = core::ptr::null_mut();
@@ -7770,7 +8050,13 @@ impl LiveEnginePool {
             engine.pascal_userd_bar1 = None;
             engine.gpu_id = 0;
         }
-        if self.has_pending_quiesce_record(gpu_id) {
+        if self.engines.iter().any(|e| {
+            !e.active
+                && !e.non_adoptable
+                && e.gpu_id == gpu_id
+                && e.quiesce_record_pending
+                && (cur_inc == 0 || e.incarnation == 0 || e.incarnation == cur_inc)
+        }) {
             return Err(-5);
         }
         // Select an eligible slot BEFORE clearing prior quiescence confirmation so returning
@@ -7781,12 +8067,13 @@ impl LiveEnginePool {
             .iter()
             .position(|e| {
                 !e.active
+                    && !e.non_adoptable
                     && !e.has_pascal_userd_bar1()
                     && !e.teardown_retry_pending
                     && !e.quiesce_record_pending
             })
             .ok_or(-28)?;
-        self.clear_quiesced(gpu_id);
+        self.clear_quiesced_for_incarnation(gpu_id, cur_inc);
         self.engines[slot].activate_legacy(gpu_id, pci, profile, main_ctx_size, vram_bytes, vram_probed)
     }
 
@@ -7881,28 +8168,35 @@ impl LiveEnginePool {
         // Pre-reserve confirmation history capacity BEFORE tearing down hardware so a confirmed
         // stop does not lose its confirmation to a transient allocation failure.
         let _ = self.quiesced_gpus.reserve_one();
+        let pci_inc = if !pci.is_null() {
+            unsafe { nv_rs_pci_incarnation(pci) }
+        } else {
+            self.current_incarnation(gpu_id).unwrap_or(0)
+        };
         let mut found_any = false;
         let mut all_quiesced = true;
         let mut last_idx = None;
-        let mut last_incarnation = 0u64;
+        let mut last_incarnation = pci_inc;
         let mut last_uuid = [0u8; 16];
         let mut pending_record_idx = None;
         for (idx, eng) in self.engines.iter_mut().enumerate() {
-            if eng.gpu_id == gpu_id
-                && (eng.active
-                    || !eng.pci.is_null()
-                    || eng.teardown_retry_pending
-                    || eng.has_pascal_userd_bar1())
+            if eng.gpu_id != gpu_id {
+                continue;
+            }
+            let same_inc =
+                pci_inc == 0 || eng.incarnation == 0 || eng.incarnation == pci_inc;
+            if eng.active
+                || (!eng.non_adoptable
+                    && same_inc
+                    && (!eng.pci.is_null()
+                        || eng.teardown_retry_pending
+                        || eng.has_pascal_userd_bar1()))
             {
                 found_any = true;
                 last_idx = Some(idx);
-                last_incarnation = if eng.incarnation != 0 {
-                    eng.incarnation
-                } else if !pci.is_null() {
-                    unsafe { nv_rs_pci_incarnation(pci) }
-                } else {
-                    0
-                };
+                if eng.incarnation != 0 {
+                    last_incarnation = eng.incarnation;
+                }
                 if eng.gpu_uuid.iter().any(|&b| b != 0) {
                     last_uuid = eng.gpu_uuid;
                 }
@@ -7912,13 +8206,22 @@ impl LiveEnginePool {
                 if !eng.deactivate() {
                     all_quiesced = false;
                 }
-            } else if !eng.active && eng.gpu_id == gpu_id && eng.quiesce_record_pending {
+            } else if !eng.active
+                && !eng.non_adoptable
+                && same_inc
+                && eng.quiesce_record_pending
+            {
                 pending_record_idx = Some(idx);
             }
         }
         if !found_any {
             if let Some(idx) = pending_record_idx {
-                if self.record_quiesced(gpu_id) {
+                let rec_inc = if self.engines[idx].incarnation != 0 {
+                    self.engines[idx].incarnation
+                } else {
+                    last_incarnation
+                };
+                if self.record_quiesced(gpu_id, rec_inc) {
                     let eng = &mut self.engines[idx];
                     eng.quiesce_record_pending = false;
                     if !eng.teardown_retry_pending && !eng.has_pascal_userd_bar1() {
@@ -7926,16 +8229,16 @@ impl LiveEnginePool {
                         eng.incarnation = 0;
                         eng.gpu_uuid = [0; 16];
                     }
-                    return self.is_gpu_confirmed_quiesced(gpu_id);
+                    return self.is_gpu_confirmed_quiesced(gpu_id, rec_inc);
                 }
                 return false;
             }
             // A redundant stop when no active/pending engine remains for `gpu_id` must NOT
             // erase an already-confirmed quiescence record.
-            return self.is_gpu_confirmed_quiesced(gpu_id);
+            return self.is_gpu_confirmed_quiesced(gpu_id, pci_inc);
         }
         if all_quiesced {
-            if self.record_quiesced(gpu_id) {
+            if self.record_quiesced(gpu_id, last_incarnation) {
                 if let Some(idx) = pending_record_idx {
                     let eng = &mut self.engines[idx];
                     eng.quiesce_record_pending = false;
@@ -7959,7 +8262,7 @@ impl LiveEnginePool {
                 false
             }
         } else {
-            self.clear_quiesced(gpu_id);
+            self.clear_quiesced_for_incarnation(gpu_id, last_incarnation);
             false
         }
     }
@@ -8682,22 +8985,27 @@ impl LiveEnginePool {
             eng.clear_and_free();
         }
         self.quiesced_gpus.clear_and_free();
+        self.adopted_incarnations.clear_and_free();
     }
 
     /// Targeted per-GPU MMU TLB invalidate for `gpu_id` (exact match, including `gpu_id == 0`).
+    /// Blocks flush confirmation whenever an inactive engine for `gpu_id` still has pending
+    /// teardown or unrecorded quiescence (matching `flush_all_gpu_tlbs`).
     #[inline(never)]
     #[must_use]
     pub fn flush_gpu_tlb(&mut self, gpu_id: u32, pdb_phys: u64) -> bool {
         if pdb_phys == 0 {
             return true;
         }
+        let unconfirmed =
+            self.has_pending_teardown(gpu_id) || self.has_pending_quiesce_record(gpu_id);
         // Callers from `uvm_node.rs` always flush a sysmem `SysmemPageTree` root PDB.
         if let Some(eng) = self.by_gpu_mut(gpu_id) {
-            eng.flush_tlb_aperture(pdb_phys, true)
+            eng.flush_tlb_aperture(pdb_phys, true) && !unconfirmed
         } else {
             // No active engine: confirmed only when no unconfirmed teardown or
             // unrecorded quiescence remains for `gpu_id`.
-            !self.has_pending_teardown(gpu_id) && !self.has_pending_quiesce_record(gpu_id)
+            !unconfirmed
         }
     }
 
