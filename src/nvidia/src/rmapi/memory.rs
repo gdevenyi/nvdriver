@@ -4706,13 +4706,15 @@ impl<A: RmAlloc> Table<A> {
                     });
                     self.video_cache_on_add(obj.gpu, obj.backing);
                 } else {
-                    // Fail closed on OOM: flip the whole overlapping slot to quarantined.
+                    // Fail closed on OOM: keep the whole overlapping slot live so valid surviving
+                    // tail PTEs remain pinned across GPU quiescence until confirmed unmap or
+                    // tree retirement.
                     self.dma_quarantine_pins[i] = Some(QuarantinePinSlot::Pinned {
                         quarantine_gpu: qgpu,
                         incarnation: pin_inc,
                         obj,
                         permanently_frozen: merged_frozen,
-                        uvm_live_mapping: false,
+                        uvm_live_mapping: true,
                         uvm_range: Some(r),
                     });
                 }
@@ -4755,7 +4757,7 @@ impl<A: RmAlloc> Table<A> {
                         incarnation: pin_inc,
                         obj,
                         permanently_frozen: merged_frozen,
-                        uvm_live_mapping: false,
+                        uvm_live_mapping: true,
                         uvm_range: Some(r),
                     });
                 }
@@ -4819,12 +4821,15 @@ impl<A: RmAlloc> Table<A> {
                     if let Some(l_slot) = left_slot {
                         let _ = self.dma_quarantine_pins.clear_slot(l_slot);
                     }
+                    // Keep the original pin live when interior split runs out of memory so valid
+                    // left/right tail PTEs stay backed across GPU quiescence until confirmed
+                    // unmap or tree retirement.
                     self.dma_quarantine_pins[i] = Some(QuarantinePinSlot::Pinned {
                         quarantine_gpu: qgpu,
                         incarnation: pin_inc,
                         obj,
                         permanently_frozen: merged_frozen,
-                        uvm_live_mapping: false,
+                        uvm_live_mapping: true,
                         uvm_range: Some(r),
                     });
                 }
@@ -8946,6 +8951,218 @@ mod tests {
             std::vec![second_unmap_pages, second_live_pages, kept_pages]
         );
         assert!(!table.has_backing_ref(kept_obj.gpu, kept_obj.backing));
+        assert!(!table.has_quarantined_dma_for_gpu(gpu_id));
+    }
+
+    #[test]
+    fn interior_split_oom_keeps_live_tails_pinned_across_quiescence() {
+        use crate::rmapi::slab::{SlotStorage, VecStorage};
+        use core::cell::Cell;
+
+        std::thread_local! {
+            static SPLIT_OOM_ACTIVE: Cell<bool> = const { Cell::new(false) };
+        }
+        struct OomAlloc;
+        struct OomSlots<T>(std::vec::Vec<Option<T>>);
+        struct OomVec<T>(std::vec::Vec<T>);
+
+        impl<T> SlotStorage<T> for OomSlots<T> {
+            const EMPTY: Self = Self(std::vec::Vec::new());
+            fn as_slice(&self) -> &[Option<T>] {
+                self.0.as_slice()
+            }
+            fn as_mut_slice(&mut self) -> &mut [Option<T>] {
+                self.0.as_mut_slice()
+            }
+            fn push_none(&mut self) -> Option<usize> {
+                if SPLIT_OOM_ACTIVE.with(Cell::get) {
+                    return None;
+                }
+                let idx = self.0.len();
+                self.0.push(None);
+                Some(idx)
+            }
+        }
+        impl<T> VecStorage<T> for OomVec<T> {
+            const EMPTY: Self = Self(std::vec::Vec::new());
+            fn as_slice(&self) -> &[T] {
+                self.0.as_slice()
+            }
+            fn as_mut_slice(&mut self) -> &mut [T] {
+                self.0.as_mut_slice()
+            }
+            fn capacity(&self) -> usize {
+                self.0.capacity()
+            }
+            fn clear(&mut self) {
+                self.0.clear();
+            }
+            fn try_reserve(&mut self, min_cap: usize) -> bool {
+                if self.0.capacity() >= min_cap {
+                    return true;
+                }
+                if SPLIT_OOM_ACTIVE.with(Cell::get) {
+                    return false;
+                }
+                self.0
+                    .try_reserve(min_cap.saturating_sub(self.0.len()))
+                    .is_ok()
+            }
+            fn try_push(&mut self, value: T) -> bool {
+                if self.0.len() == self.0.capacity() && SPLIT_OOM_ACTIVE.with(Cell::get) {
+                    return false;
+                }
+                self.0.push(value);
+                true
+            }
+        }
+        impl RmAlloc for OomAlloc {
+            type Slots<T> = OomSlots<T>;
+            type Vec<T> = OomVec<T>;
+        }
+        struct TrackOs {
+            freed_tokens: std::vec::Vec<OsToken>,
+        }
+        impl OsMemory for TrackOs {
+            fn alloc_pages(
+                &mut self,
+                _: u32,
+                _: u64,
+                _: u64,
+                _: bool,
+                _: u32,
+                _: i32,
+            ) -> Result<OsToken, NvStatus> {
+                Err(status::NOT_SUPPORTED)
+            }
+            fn free_pages(&mut self, _: u32, pages: OsToken, _: u64, _: bool, _: u32) {
+                self.freed_tokens.push(pages);
+            }
+            fn kernel_map(&mut self, _: u32, _: OsToken, _: u64) -> Result<(), NvStatus> {
+                Err(status::NOT_SUPPORTED)
+            }
+            fn kernel_unmap(&mut self, _: u32, _: OsToken) {}
+            fn user_map(
+                &mut self,
+                _: OsToken,
+                _: u64,
+                _: u32,
+                _: u64,
+                _: u32,
+            ) -> Result<u64, NvStatus> {
+                Err(status::NOT_SUPPORTED)
+            }
+            fn user_unmap(&mut self, _: OsToken, _: u64) {}
+            fn match_offset(&mut self, _: OsToken, _: u64) -> Option<u64> {
+                None
+            }
+            fn add_context(&mut self, _: &MappingContext) -> NvStatus {
+                status::NOT_SUPPORTED
+            }
+            fn lock_user_pages(&mut self, _: u64, _: u64, _: bool) -> Result<OsToken, NvStatus> {
+                Err(status::NOT_SUPPORTED)
+            }
+            fn unlock_user_pages(&mut self, _: OsToken, _: u64, _: bool) {}
+            fn lookup_user_io(&mut self, _: u64, _: u64) -> NvStatus {
+                status::NOT_SUPPORTED
+            }
+            fn register_user_pages(
+                &mut self,
+                _: u32,
+                _: OsToken,
+                _: u64,
+                _: bool,
+            ) -> Result<OsToken, NvStatus> {
+                Err(status::NOT_SUPPORTED)
+            }
+            fn unregister_user_pages(&mut self, _: u32, _: OsToken, _: u64) {}
+            fn reserve_page_tables(&mut self, _: u32, _: u64, _: u64) -> NvStatus {
+                status::NOT_SUPPORTED
+            }
+            fn flush_gpu_cache(&mut self, _: u32) {}
+            fn map_video(&mut self, _: u32, _: u64, _: u64, _: i32) -> Result<u64, NvStatus> {
+                Err(status::NOT_SUPPORTED)
+            }
+            fn unmap_video(&mut self, _: u32, _: u64) {}
+        }
+
+        let gpu_id = 5u32;
+        let inc = 17u64;
+        let tree_key = 0x5500_0001u64;
+        let pages = 0x7777_1000u64;
+        let obj = Object {
+            client: 1,
+            handle: 0x51,
+            gpu: gpu_id,
+            size: 0x3000,
+            backing: Backing::System {
+                pages,
+                contiguous: true,
+                cache: 0,
+                gpu_cacheable: false,
+                kernel_mapped: false,
+                shared: false,
+            },
+            p2p: 0,
+            duped: false,
+        };
+
+        SPLIT_OOM_ACTIVE.with(|f| f.set(false));
+        let mut table: Table<OomAlloc> = Table::new();
+        table.insert(obj).unwrap();
+
+        // Pin `[0x1000_0000, 0x1000_3000)` as a live UVM mapping and drop the RM handle so the
+        // live mapping pin is the sole owner of `pages`.
+        let res = table.reserve_dma_quarantine_pins(1).unwrap();
+        table.pin_object_for_uvm_live_mapping_incarnation(
+            gpu_id,
+            inc,
+            false,
+            UvmPinRange {
+                gpu_va_space: tree_key,
+                base: 0x1000_0000,
+                length: 0x3000,
+            },
+            obj,
+            res,
+        );
+        let _ = table.remove(1, 0x51);
+
+        // Pre-reserve ONLY 1 slot for the interior unmap `[0x1000_1000, 0x1000_2000)` and trigger
+        // OOM so allocating the second tail slot fails.
+        let unmap_res = table.reserve_dma_quarantine_pins(1).unwrap();
+        SPLIT_OOM_ACTIVE.with(|f| f.set(true));
+        table.quarantine_uvm_live_range_or_pin(
+            gpu_id,
+            inc,
+            false,
+            UvmPinRange {
+                gpu_va_space: tree_key,
+                base: 0x1000_1000,
+                length: 0x1000,
+            },
+            None,
+            unmap_res,
+        );
+        SPLIT_OOM_ACTIVE.with(|f| f.set(false));
+
+        // GPU quiescence MUST NOT drop the original pin because its left/right tail PTEs remain
+        // live and valid; only retiring the VA space (or confirmed unmap) may release `pages`.
+        let mut os = TrackOs {
+            freed_tokens: std::vec::Vec::new(),
+        };
+        table.release_dma_quarantine_for_gpu_matching(gpu_id, &mut os, |i| i == inc);
+        assert!(
+            os.freed_tokens.is_empty(),
+            "interior split OOM must keep live tails pinned across GPU quiescence: {:?}",
+            os.freed_tokens
+        );
+        assert!(table.has_backing_ref(obj.gpu, obj.backing));
+
+        // Retiring the VA space releases the surviving live pin and frees `pages`.
+        table.release_uvm_pins_for_va_space(gpu_id, inc, tree_key, &mut os);
+        assert_eq!(os.freed_tokens, std::vec![pages]);
+        assert!(!table.has_backing_ref(obj.gpu, obj.backing));
         assert!(!table.has_quarantined_dma_for_gpu(gpu_id));
     }
 }

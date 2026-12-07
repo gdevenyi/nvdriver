@@ -549,14 +549,14 @@ impl Backend for Mock {
             .map(|(_, p)| p.clone())
             .unwrap_or_default();
         for tree in &mut self.trees {
+            let was_pending = pending.contains(&tree.token);
+            let had_mapped = tree.pool_bases.contains(&base);
             if tree.hold.keeps_memory() {
-                if !pending.contains(&tree.token) {
+                if (had_mapped || was_pending) && !pending.contains(&tree.token) {
                     pending.push(tree.token);
                 }
                 continue;
             }
-            let was_pending = pending.contains(&tree.token);
-            let had_mapped = tree.pool_bases.contains(&base);
             tree.pool_bases.retain(|&b| b != base);
             if had_mapped || was_pending {
                 if self.fail_pool_unmap_user_on_token == Some(tree.token) {
@@ -7645,4 +7645,119 @@ fn semaphore_pool_free_tracks_non_held_mapped_trees_across_held_sibling_retireme
         ),
         0
     );
+}
+
+#[test]
+fn detached_kept_tree_does_not_retain_later_pools_and_detach_respects_backend_held_retention() {
+    // Part 1: Detaching GPU A (`0x101`) as `TreeHold::Kept` while GPU B (`0x102`) stays attached:
+    // a new pool created and freed afterward maps ONLY on GPU B and MUST free immediately without
+    // being retained on detached kept tree `0x101`.
+    let (mut file, mut mock) = ready();
+    assert_eq!(register_gpu(&mut file, &mut mock, &UUID_B).0, 0);
+    assert_eq!(register_va_space(&mut file, &mut mock, &UUID_B), 0);
+
+    // Map an earlier pool onto both GPU A and GPU B, hold GPU A via unconfirmed stop, and detach A.
+    assert_eq!(pool(&mut file, &mut mock, 0x3800_0000, 0x1000, &[], 0), 0);
+    mock.channels = vec![(0x70, Some(5), vec![resource(0, 0x1000, 0x2000, 0x1000)])];
+    assert_eq!(
+        register_channel(&mut file, &mut mock, &UUID_A, 0x70, 0x4200_0000, 0x10_0000),
+        0
+    );
+    mock.stop_replies = Some([Err(ETIMEDOUT), Err(ETIMEDOUT)]);
+    assert_eq!(unregister_channel(&mut file, &mut mock, 0x70), 0);
+    assert_eq!(
+        call(
+            &mut file,
+            &mut mock,
+            ioctl::UVM_UNREGISTER_GPU_VASPACE,
+            &[(0, &UUID_A)]
+        )
+        .0,
+        0
+    );
+    assert_eq!(mock.tree(0x101).unwrap().hold, TreeHold::Kept);
+
+    // Allocate and free a brand-new pool AFTER GPU A detached: it was never mapped on `0x101`,
+    // so freeing it on GPU B MUST immediately free backing (`pool_free 39000000`) and NOT retain
+    // it for kept tree `0x101`.
+    assert_eq!(pool(&mut file, &mut mock, 0x3900_0000, 0x1000, &[], 0), 0);
+    assert!(!mock.tree(0x101).unwrap().pool_bases.contains(&0x3900_0000));
+    assert!(mock.tree(0x102).unwrap().pool_bases.contains(&0x3900_0000));
+    mock.taken();
+    assert_eq!(
+        range(&mut file, &mut mock, ioctl::UVM_FREE, 0x3900_0000, 0x1000),
+        0
+    );
+    let log_new_pool = mock.taken();
+    assert!(
+        log_new_pool.iter().any(|e| e == "pool_free 39000000"),
+        "new pool never mapped on detached kept tree 0x101 must free immediately: {log_new_pool:?}"
+    );
+    assert!(
+        !mock.retained_pools.iter().any(|(b, _)| *b == 0x3900_0000),
+        "new pool must not be retained on detached kept tree 0x101: {:?}",
+        mock.retained_pools
+    );
+
+    // Meanwhile, freeing the earlier pool (mapped before A detached) STILL retains backing for A.
+    assert_eq!(
+        range(&mut file, &mut mock, ioctl::UVM_FREE, 0x3800_0000, 0x1000),
+        0
+    );
+    assert_eq!(mock.retained_pools, vec![(0x3800_0000, vec![0x101])]);
+    mock.retire_kept_tree(0x101);
+    assert!(mock.retained_pools.is_empty());
+
+    // Part 2: Detach on a GPU whose backend tree transitioned to `TreeHold::Unstopped` WITHOUT
+    // setting core `unstopped_gpus` (e.g., an earlier failed external unmap) while it still has
+    // a `PendingUnmap` retained pool (and an earlier live pool) MUST NOT call `pool_unmap_user`
+    // on either pool, MUST keep the VA space whole (`keep_gpu_va_space 102`), and MUST retain
+    // the pool backing until the kept tree retires.
+    assert_eq!(pool(&mut file, &mut mock, 0x3a00_0000, 0x1000, &[], 0), 0);
+    assert_eq!(pool(&mut file, &mut mock, 0x3b00_0000, 0x1000, &[], 0), 0);
+    mock.fail_pool_unmap_user_on_token = Some(0x102);
+    assert_eq!(
+        range(&mut file, &mut mock, ioctl::UVM_FREE, 0x3b00_0000, 0x1000),
+        0
+    );
+    assert_eq!(mock.retained_pools, vec![(0x3b00_0000, vec![0x102])]);
+
+    // Simulate backend tree `0x102` becoming `TreeHold::Unstopped` (without setting core
+    // `unstopped_gpus`) and clear the transient unmap fault so calling `pool_unmap_user` would
+    // otherwise succeed and prematurely unmap the held tree.
+    mock.tree(0x102).unwrap().hold = TreeHold::Unstopped;
+    mock.fail_pool_unmap_user_on_token = None;
+    mock.taken();
+    assert_eq!(
+        call(
+            &mut file,
+            &mut mock,
+            ioctl::UVM_UNREGISTER_GPU_VASPACE,
+            &[(0, &UUID_B)]
+        )
+        .0,
+        0
+    );
+    let log_detach_b = mock.taken();
+    assert!(
+        !log_detach_b
+            .iter()
+            .any(|e| e.starts_with("pool_unmap_user ")),
+        "detach of backend-Held tree must not unmap live or retained pools: {log_detach_b:?}"
+    );
+    assert!(
+        log_detach_b.iter().any(|e| e == "keep_gpu_va_space 102"),
+        "detach of backend-Held tree must call keep_gpu_va_space: {log_detach_b:?}"
+    );
+    assert_eq!(mock.retained_pools, vec![(0x3b00_0000, vec![0x102])]);
+
+    // Retiring kept tree `0x102` frees `0x3b00_0000`.
+    mock.taken();
+    mock.retire_kept_tree(0x102);
+    let log_retire_b = mock.taken();
+    assert!(
+        log_retire_b.iter().any(|e| e == "pool_free 3b000000"),
+        "retiring kept tree 0x102 must free retained pool 0x3b00_0000: {log_retire_b:?}"
+    );
+    assert!(mock.retained_pools.is_empty());
 }

@@ -608,7 +608,7 @@ pub trait Engine {
         _gpu: u32,
         _offset: u64,
         _bytes: u64,
-        _runlists: &dyn RunlistOwner,
+        _runlists: &mut dyn RunlistOwner,
     ) -> NvStatus {
         status::OK
     }
@@ -626,7 +626,7 @@ pub trait Engine {
         offset: u64,
         bytes: u64,
         pte_kind: u8,
-        runlists: &dyn RunlistOwner,
+        runlists: &mut dyn RunlistOwner,
     ) -> NvStatus {
         if matches!(pte_kind, 0x08..=0x0e) {
             return status::NOT_SUPPORTED;
@@ -887,7 +887,7 @@ pub trait Engine {
 /// internal engine paths (such as CE scrubber setup/teardown) so rebuilding a shared
 /// runlist preserves all RM channels and keeps `on_runlist` / `group.in_use` consistent.
 pub trait RunlistOwner {
-    fn submit_runlist(&self, engine: &mut dyn Engine, gpu: u32, runlist: u32) -> NvStatus;
+    fn submit_runlist(&mut self, engine: &mut dyn Engine, gpu: u32, runlist: u32) -> NvStatus;
 }
 
 /// No FIFO side: what the kernel node passes. Every channel-class constructor answers
@@ -1008,7 +1008,7 @@ impl Engine for NoEngine {
         _: u64,
         _: u64,
         _: u8,
-        _: &dyn RunlistOwner,
+        _: &mut dyn RunlistOwner,
     ) -> NvStatus {
         status::OK
     }
@@ -1219,6 +1219,11 @@ pub struct Channel {
     /// `schedule` must confirm `engine.disable` before including this channel in any subsequent
     /// submission (including `bSkipEnable` submit-only retries).
     pub rollback_disable_pending: bool,
+    /// True when a channel was removed from `on_runlist` (e.g. during RC recovery or teardown)
+    /// but the replacement runlist image excluding its ChID has not yet been confirmed submitted.
+    /// Keeps the ChID and instance reserved as `retire_pending` on free until a replacement
+    /// runlist submission confirms removal.
+    pub runlist_removal_pending: bool,
     /// Physical channel +0x3b0 (allocation flags bit 6): skips schedule-at-allocation
     /// and skips the `_nv028267rm` teardown ops on channel stop.
     pub flag_3b0: bool,
@@ -2365,6 +2370,13 @@ impl<A: RmAlloc> Table<A> {
                 return cleared;
             }
         }
+        if group.in_use && !flag_3b0 {
+            let dis_st = self.confirm_pending_rollback_disables(engine, request.gpu, group.runlist);
+            if dis_st != status::OK {
+                cleanup_rm_group(self, engine);
+                return dis_st;
+            }
+        }
         let Ok(userd_words) = fifo::userd_words(userd & !0x1ff, userd_aperture) else {
             cleanup_rm_group(self, engine);
             return status::INVALID_ADDRESS;
@@ -2475,6 +2487,7 @@ impl<A: RmAlloc> Table<A> {
             reenable_on_bind: false,
             eviction_unconfirmed: false,
             rollback_disable_pending: false,
+            runlist_removal_pending: false,
             flag_3b0,
             rm_group,
             retire_pending: false,
@@ -2560,7 +2573,11 @@ impl<A: RmAlloc> Table<A> {
             channel.enable_staged = true;
             channel.reenable_on_bind = false;
         }
-        self.submit_runlist(engine, channel.gpu, channel.runlist)
+        let st = self.submit_runlist(engine, channel.gpu, channel.runlist);
+        if st == status::OK {
+            self.clear_runlist_removal_pending(channel.gpu, channel.runlist);
+        }
+        st
     }
 
     /// The memory image of a new channel, in the order of `_nv019368rm` (each step
@@ -3248,6 +3265,16 @@ impl<A: RmAlloc> Table<A> {
     /// `(gpu, runlist)` before a runlist image is built and submitted. Returns `status::OK` only
     /// once every such channel has confirmed `engine.disable` (`OK` or `NOT_SUPPORTED`), leaving
     /// unconfirmed channels pending and returning the failing error status immediately otherwise.
+    /// Clears `runlist_removal_pending` on every channel of `(gpu, runlist)` after a replacement
+    /// runlist image for `(gpu, runlist)` has been confirmed submitted.
+    fn clear_runlist_removal_pending(&mut self, gpu: u32, runlist: u32) {
+        for ch in self.channels.iter_mut().flatten() {
+            if ch.gpu == gpu && ch.runlist == runlist {
+                ch.runlist_removal_pending = false;
+            }
+        }
+    }
+
     fn confirm_pending_rollback_disables(
         &mut self,
         engine: &mut dyn Engine,
@@ -3777,6 +3804,7 @@ impl<A: RmAlloc> Table<A> {
         }
         let (st, _, submit_attempted) = self.submit_runlist_internal(engine, group.gpu, runlist);
         if st == status::OK {
+            self.clear_runlist_removal_pending(group.gpu, runlist);
             if let Some(group) = self.group_mut(client, handle) {
                 group.schedule_pending = false;
             }
@@ -3921,7 +3949,9 @@ impl<A: RmAlloc> Table<A> {
             return dis_st;
         }
         let st = self.submit_runlist(engine, gpu, runlist);
-        if st != status::OK {
+        if st == status::OK {
+            self.clear_runlist_removal_pending(gpu, runlist);
+        } else {
             if let Some(group_mut) = self.group_mut(client, handle) {
                 group_mut.timeslice_us = prev_timeslice;
             }
@@ -4020,7 +4050,9 @@ impl<A: RmAlloc> Table<A> {
         let max_entries = engine.runlist_max_entries(gpu);
         let (st, mode) =
             self.submit_runlist_with_capacity_report(engine, gpu, runlist, max_entries);
-        if st != status::OK {
+        if st == status::OK {
+            self.clear_runlist_removal_pending(gpu, runlist);
+        } else {
             if let Some(group_mut) = self.group_mut(client, handle) {
                 group_mut.timeslice_us = prev_timeslice;
                 group_mut.interleave_level = prev_interleave;
@@ -4298,6 +4330,9 @@ impl<A: RmAlloc> Table<A> {
                 if ch.client == client && ch.group == group_handle {
                     let chid = ch.id;
                     let disable_st = engine.disable(gpu, chid);
+                    if ch.on_runlist {
+                        ch.runlist_removal_pending = true;
+                    }
                     ch.on_runlist = false;
                     ch.enable_staged = false;
                     ch.reenable_on_bind = false;
@@ -4312,15 +4347,16 @@ impl<A: RmAlloc> Table<A> {
             }
         }
 
-        // 2. Preempt the faulting TSG, unbind its channels (`_nv028131rm` -> `_nv027719rm`),
-        //    and rebuild the runlist excluding it.
-        let _ = engine.preempt_group(gpu, group_id, true, None);
-        for idx in 0..self.channels.len() {
-            if let Some(ch) = self.channels[idx].as_mut() {
-                if ch.client == client && ch.group == group_handle {
-                    let chid = ch.id;
-                    ch.bound = false;
-                    let _ = engine.unbind(gpu, chid);
+        // 2. Preempt the faulting TSG, rebuild the runlist excluding it, and unbind its channels
+        //    (`_nv028131rm` -> `_nv027719rm`) only after preemption and runlist removal confirm.
+        let preempt_st = engine.preempt_group(gpu, group_id, true, None);
+        let preempt_ok = preempt_st == status::OK || preempt_st == status::NOT_SUPPORTED;
+        if !preempt_ok {
+            for idx in 0..self.channels.len() {
+                if let Some(ch) = self.channels[idx].as_mut() {
+                    if ch.client == client && ch.group == group_handle {
+                        ch.pending_preempt_group = Some(group_id);
+                    }
                 }
             }
         }
@@ -4328,8 +4364,24 @@ impl<A: RmAlloc> Table<A> {
             group.in_use = false;
             group.schedule_pending = false;
         }
-        if self.confirm_pending_rollback_disables(engine, gpu, runlist) == status::OK {
-            let _ = self.submit_runlist(engine, gpu, runlist);
+        let runlist_replaced = self.confirm_pending_rollback_disables(engine, gpu, runlist)
+            == status::OK
+            && self.submit_runlist(engine, gpu, runlist) == status::OK;
+        if runlist_replaced {
+            self.clear_runlist_removal_pending(gpu, runlist);
+            if preempt_ok {
+                for idx in 0..self.channels.len() {
+                    if let Some(ch) = self.channels[idx].as_mut() {
+                        if ch.client == client && ch.group == group_handle && !ch.enabled {
+                            let chid = ch.id;
+                            let unbind_st = engine.unbind(gpu, chid);
+                            if unbind_st == status::OK || unbind_st == status::NOT_SUPPORTED {
+                                ch.bound = false;
+                            }
+                        }
+                    }
+                }
+            }
         }
 
         // 3. Write Xid error notifier (index 0) on every channel in the faulting TSG.
@@ -4788,6 +4840,7 @@ impl<A: RmAlloc> Table<A> {
         }
         let (st, _, _) = self.submit_runlist_internal(engine, gpu, runlist);
         if st == status::OK {
+            self.clear_runlist_removal_pending(gpu, runlist);
             engine.runlist_flush(gpu);
             self.finalize_retired_on_runlist_with(engine, memory_os, gpu, runlist);
         }
@@ -4873,19 +4926,29 @@ impl<A: RmAlloc> Table<A> {
     ) {
         // Only scalars are taken out: a copy of the whole record made this frame larger
         // than the kernel build allows.
-        let Some((gpu, id, client, group_handle, runlist, on_runlist, bound, flag_3b0)) =
-            self.channels[index].as_ref().map(|channel| {
-                (
-                    channel.gpu,
-                    channel.id,
-                    channel.client,
-                    channel.group,
-                    channel.runlist,
-                    channel.on_runlist,
-                    channel.bound,
-                    channel.flag_3b0,
-                )
-            })
+        let Some((
+            gpu,
+            id,
+            client,
+            group_handle,
+            runlist,
+            on_runlist,
+            runlist_removal_pending,
+            bound,
+            flag_3b0,
+        )) = self.channels[index].as_ref().map(|channel| {
+            (
+                channel.gpu,
+                channel.id,
+                channel.client,
+                channel.group,
+                channel.runlist,
+                channel.on_runlist,
+                channel.runlist_removal_pending,
+                channel.bound,
+                channel.flag_3b0,
+            )
+        })
         else {
             return;
         };
@@ -4944,7 +5007,7 @@ impl<A: RmAlloc> Table<A> {
                     }
                 }
             }
-            if on_runlist {
+            if on_runlist || runlist_removal_pending {
                 if engine.runlist_wait(gpu, runlist) == status::OK {
                     if let Some(channel) = self.channels[index].as_mut() {
                         channel.on_runlist = false;
@@ -4956,17 +5019,22 @@ impl<A: RmAlloc> Table<A> {
                         (dis_st, RunlistInterleaveMode::Uniform, false)
                     };
                     if rm_st == status::OK {
+                        self.clear_runlist_removal_pending(gpu, runlist);
                         self.finalize_retired_on_runlist_with(engine, memory_os, gpu, runlist);
                     } else {
                         removal_confirmed = false;
-                        if !submit_attempted {
-                            if let Some(channel) = self.channels[index].as_mut() {
+                        if let Some(channel) = self.channels[index].as_mut() {
+                            channel.runlist_removal_pending = true;
+                            if on_runlist && !submit_attempted {
                                 channel.on_runlist = true;
                             }
                         }
                     }
                 } else {
                     removal_confirmed = false;
+                    if let Some(channel) = self.channels[index].as_mut() {
+                        channel.runlist_removal_pending = true;
+                    }
                 }
             } else if bound && engine.runlist_wait(gpu, runlist) != status::OK {
                 removal_confirmed = false;
@@ -5123,7 +5191,7 @@ impl<A: RmAlloc> Table<A> {
         }
         let channel = self.channels[index].expect("slot is live");
         let group_handle = channel.group;
-        if channel.bound {
+        if channel.bound || channel.enabled || channel.runlist_removal_pending {
             // Removal from an in-flight runlist could not be confirmed yet; defer unbind and
             // instance release until recovery waits for the pending runlist and submits an
             // updated image without this channel. Preserve `(retired_client, retired_handle)`
@@ -5470,8 +5538,16 @@ fn ramfc(
 }
 
 impl<A: RmAlloc> RunlistOwner for Table<A> {
-    fn submit_runlist(&self, engine: &mut dyn Engine, gpu: u32, runlist: u32) -> NvStatus {
-        Table::submit_runlist(self, engine, gpu, runlist)
+    fn submit_runlist(&mut self, engine: &mut dyn Engine, gpu: u32, runlist: u32) -> NvStatus {
+        let dis_st = self.confirm_pending_rollback_disables(engine, gpu, runlist);
+        if dis_st != status::OK {
+            return dis_st;
+        }
+        let st = Table::submit_runlist(self, engine, gpu, runlist);
+        if st == status::OK {
+            self.clear_runlist_removal_pending(gpu, runlist);
+        }
+        st
     }
 }
 
@@ -5726,6 +5802,7 @@ mod unit_tests {
                 reenable_on_bind: false,
                 eviction_unconfirmed: false,
                 rollback_disable_pending: false,
+                runlist_removal_pending: false,
                 context_bound: false,
                 rm_group: 0,
                 retire_pending: false,
@@ -6009,6 +6086,7 @@ mod unit_tests {
             reenable_on_bind: false,
             eviction_unconfirmed: false,
             rollback_disable_pending: false,
+            runlist_removal_pending: false,
             context_bound: false,
             rm_group: 0,
             retire_pending: false,
@@ -6200,6 +6278,7 @@ mod unit_tests {
             reenable_on_bind: false,
             eviction_unconfirmed: false,
             rollback_disable_pending: false,
+            runlist_removal_pending: false,
             context_bound: false,
             rm_group: 0,
             retire_pending: false,
@@ -6439,6 +6518,7 @@ mod unit_tests {
                 reenable_on_bind: false,
                 eviction_unconfirmed: false,
                 rollback_disable_pending: false,
+                runlist_removal_pending: false,
                 context_bound: false,
                 rm_group: 0,
                 retire_pending: false,
@@ -6693,6 +6773,7 @@ mod unit_tests {
             reenable_on_bind: false,
             eviction_unconfirmed: false,
             rollback_disable_pending: false,
+            runlist_removal_pending: false,
             context_bound: false,
             rm_group: 0,
             retire_pending: false,
@@ -6776,6 +6857,7 @@ mod unit_tests {
             reenable_on_bind: false,
             eviction_unconfirmed: false,
             rollback_disable_pending: false,
+            runlist_removal_pending: false,
             context_bound: false,
             rm_group: 0,
             retire_pending: false,
@@ -7118,6 +7200,7 @@ mod unit_tests {
             reenable_on_bind: false,
             eviction_unconfirmed: false,
             rollback_disable_pending: false,
+            runlist_removal_pending: false,
             context_bound: false,
             rm_group: 0,
             retire_pending: false,
@@ -7166,6 +7249,7 @@ mod unit_tests {
             reenable_on_bind: false,
             eviction_unconfirmed: false,
             rollback_disable_pending: false,
+            runlist_removal_pending: false,
             context_bound: false,
             rm_group: 0,
             retire_pending: false,
@@ -7587,6 +7671,7 @@ mod unit_tests {
                     reenable_on_bind: false,
                     eviction_unconfirmed: false,
                     rollback_disable_pending: false,
+                    runlist_removal_pending: false,
                     flag_3b0: true,
                     rm_group: 0,
                     retire_pending: false,
@@ -7855,6 +7940,7 @@ mod unit_tests {
             reenable_on_bind: false,
             eviction_unconfirmed: false,
             rollback_disable_pending: false,
+            runlist_removal_pending: false,
             flag_3b0: false,
             rm_group: 0,
             retire_pending: false,
@@ -7923,6 +8009,7 @@ mod unit_tests {
             reenable_on_bind: false,
             eviction_unconfirmed: false,
             rollback_disable_pending: false,
+            runlist_removal_pending: false,
             flag_3b0: true,
             rm_group: 0,
             retire_pending: false,

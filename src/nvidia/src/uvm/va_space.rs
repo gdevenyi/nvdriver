@@ -1657,6 +1657,28 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
         }
         self.unmap_maps_within(backend, gpu, (!unstopped).then_some(token), 0, u64::MAX)?;
         let mut keep = ((self.unstopped_gpus | self.uncertain_cleanup_gpus) >> gpu) & 1 != 0;
+        // A backend tree can transition to `TreeHold::Unstopped` on an earlier failed unmap
+        // without setting either core hold bit. Check retained semaphore pools up front so we
+        // never unmap earlier ranges (SkedReflected / live SemaphorePool) or a `Held` retained
+        // pool before marking the VA space to be kept whole.
+        if !keep {
+            for range in self.ranges.iter().take(self.range_count).flatten() {
+                if let RangeKind::RetainedSemaphorePool {
+                    pending_gpus,
+                    held_gpus,
+                } = range.kind
+                {
+                    if ((held_gpus >> gpu) & 1 != 0)
+                        || (((pending_gpus >> gpu) & 1 != 0)
+                            && backend.semaphore_pool_retention_on_va_space(range.start, token)
+                                == SemaphorePoolRetention::Held)
+                    {
+                        keep = true;
+                        break;
+                    }
+                }
+            }
+        }
         let mut idx = 0;
         while idx < self.range_count {
             let Some(mut range) = self.ranges[idx] else {
@@ -1681,7 +1703,11 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
                     pending_gpus,
                     held_gpus,
                 } if !keep && ((*pending_gpus >> gpu) & 1 != 0) => {
-                    if backend
+                    if backend.semaphore_pool_retention_on_va_space(range.start, token)
+                        == SemaphorePoolRetention::Held
+                    {
+                        keep = true;
+                    } else if backend
                         .semaphore_pool_unmap_user(range.start, token)
                         .is_ok()
                     {
@@ -1694,6 +1720,12 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
                     } else {
                         keep = true;
                     }
+                    idx += 1;
+                }
+                RangeKind::RetainedSemaphorePool { held_gpus, .. }
+                    if !keep && ((*held_gpus >> gpu) & 1 != 0) =>
+                {
+                    keep = true;
                     idx += 1;
                 }
                 _ => {

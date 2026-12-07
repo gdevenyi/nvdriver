@@ -1018,6 +1018,12 @@ struct SemPool {
     owner: usize,
     base: u64,
     length: u64,
+    /// Bitmask of `PAGE_TREES` indices (< 64) that have mapped this pool (or failed rollback
+    /// unmap) and have not yet confirmed unmap/retirement, so detached kept trees that never
+    /// mapped a later pool never retain its backing.
+    mapped_tree_mask: u64,
+    /// Set ONLY if pushing an exact `tree_idx >= 64` entry into `overflow_mapped` hit OOM.
+    mapped_tree_overflow_oom: bool,
     /// Bitmask of `PAGE_TREES` indices (< 64) still owing unmap/invalidation or retirement
     /// confirmation before this pool's backing pages may be freed.
     pending_tree_mask: u64,
@@ -1033,6 +1039,8 @@ impl SemPool {
             owner: 0,
             base: 0,
             length: 0,
+            mapped_tree_mask: 0,
+            mapped_tree_overflow_oom: false,
             pending_tree_mask: 0,
             pending_tree_overflow_oom: false,
         }
@@ -1074,6 +1082,7 @@ impl SemPage {
 struct SemaphorePoolTable {
     pools: KernelVec<SemPool>,
     pages: KernelVec<SemPage>,
+    overflow_mapped: KernelVec<SemPoolPendingTree>,
     overflow_pending: KernelVec<SemPoolPendingTree>,
 }
 
@@ -1082,6 +1091,7 @@ impl SemaphorePoolTable {
         Self {
             pools: KernelVec::new(),
             pages: KernelVec::new(),
+            overflow_mapped: KernelVec::new(),
             overflow_pending: KernelVec::new(),
         }
     }
@@ -1090,6 +1100,58 @@ impl SemaphorePoolTable {
         self.pools
             .iter()
             .position(|p| p.active && !p.retained && p.owner == owner && p.base == base)
+    }
+
+    fn has_mapped_tree(&self, pool_idx: usize, tree_idx: usize) -> bool {
+        let pool = &self.pools.as_slice()[pool_idx];
+        if tree_idx < 64 {
+            (pool.mapped_tree_mask & (1u64 << tree_idx)) != 0
+        } else if pool.mapped_tree_overflow_oom {
+            true
+        } else {
+            let pid = pool_idx as u32;
+            let tid = tree_idx as u32;
+            self.overflow_mapped
+                .iter()
+                .any(|e| e.pool == pid && e.tree_idx == tid)
+        }
+    }
+
+    fn record_mapped_tree(&mut self, pool_idx: usize, tree_idx: usize) {
+        if tree_idx < 64 {
+            self.pools.as_mut_slice()[pool_idx].mapped_tree_mask |= 1u64 << tree_idx;
+            return;
+        }
+        let pid = pool_idx as u32;
+        let tid = tree_idx as u32;
+        if self
+            .overflow_mapped
+            .iter()
+            .any(|e| e.pool == pid && e.tree_idx == tid)
+        {
+            return;
+        }
+        if let Some(empty_slot) = self
+            .overflow_mapped
+            .iter_mut()
+            .find(|e| e.pool == u32::MAX)
+        {
+            *empty_slot = SemPoolPendingTree {
+                pool: pid,
+                tree_idx: tid,
+            };
+            return;
+        }
+        if self
+            .overflow_mapped
+            .push(SemPoolPendingTree {
+                pool: pid,
+                tree_idx: tid,
+            })
+            .is_none()
+        {
+            self.pools.as_mut_slice()[pool_idx].mapped_tree_overflow_oom = true;
+        }
     }
 
     fn has_exact_pending_tree(&self, pool_idx: usize, tree_idx: usize) -> bool {
@@ -1201,6 +1263,8 @@ impl SemaphorePoolTable {
             owner,
             base,
             length,
+            mapped_tree_mask: 0,
+            mapped_tree_overflow_oom: false,
             pending_tree_mask: 0,
             pending_tree_overflow_oom: false,
         };
@@ -1220,6 +1284,11 @@ impl SemaphorePoolTable {
 
     fn clear_overflow_for_pool(&mut self, pool_idx: usize) {
         let pid = pool_idx as u32;
+        for slot in self.overflow_mapped.iter_mut() {
+            if slot.pool == pid {
+                *slot = SemPoolPendingTree::EMPTY;
+            }
+        }
         for slot in self.overflow_pending.iter_mut() {
             if slot.pool == pid {
                 *slot = SemPoolPendingTree::EMPTY;
@@ -1276,13 +1345,17 @@ impl SemaphorePoolTable {
                 let pool = &self.pools.as_slice()[pool_idx];
                 pool.active && !pool.retained && pool.owner == owner
             };
-            if is_live_owner {
+            if is_live_owner
+                && (self.has_mapped_tree(pool_idx, tree_idx)
+                    || self.has_exact_pending_tree(pool_idx, tree_idx)
+                    || (tree_idx >= 64 && self.pools.as_slice()[pool_idx].pending_tree_overflow_oom))
+            {
                 self.record_pending_tree(pool_idx, tree_idx);
             }
         }
     }
 
-    /// Clears `tree_idx` from `pool_idx`'s pending set without freeing the pool yet.
+    /// Clears `tree_idx` from `pool_idx`'s pending and mapped sets without freeing the pool yet.
     fn clear_pending_tree(
         &mut self,
         pool_idx: usize,
@@ -1290,7 +1363,9 @@ impl SemaphorePoolTable {
         any_other_owner_tree_ge_64: bool,
     ) {
         if tree_idx < 64 {
-            self.pools.as_mut_slice()[pool_idx].pending_tree_mask &= !(1u64 << tree_idx);
+            let pool = &mut self.pools.as_mut_slice()[pool_idx];
+            pool.pending_tree_mask &= !(1u64 << tree_idx);
+            pool.mapped_tree_mask &= !(1u64 << tree_idx);
         } else {
             let pid = pool_idx as u32;
             let tid = tree_idx as u32;
@@ -1299,8 +1374,15 @@ impl SemaphorePoolTable {
                     *slot = SemPoolPendingTree::EMPTY;
                 }
             }
+            for slot in self.overflow_mapped.iter_mut() {
+                if slot.pool == pid && slot.tree_idx == tid {
+                    *slot = SemPoolPendingTree::EMPTY;
+                }
+            }
             if !any_other_owner_tree_ge_64 {
-                self.pools.as_mut_slice()[pool_idx].pending_tree_overflow_oom = false;
+                let pool = &mut self.pools.as_mut_slice()[pool_idx];
+                pool.pending_tree_overflow_oom = false;
+                pool.mapped_tree_overflow_oom = false;
             }
         }
     }
@@ -1330,16 +1412,25 @@ impl SemaphorePoolTable {
                     *slot = SemPoolPendingTree::EMPTY;
                 }
             }
+            for slot in self.overflow_mapped.iter_mut() {
+                if slot.pool != u32::MAX && slot.tree_idx == tid {
+                    *slot = SemPoolPendingTree::EMPTY;
+                }
+            }
         }
         for pool_idx in 0..self.pools.len() {
             if !self.pools.as_slice()[pool_idx].active {
                 continue;
             }
             if tree_idx < 64 {
-                self.pools.as_mut_slice()[pool_idx].pending_tree_mask &= !(1u64 << tree_idx);
+                let pool = &mut self.pools.as_mut_slice()[pool_idx];
+                pool.pending_tree_mask &= !(1u64 << tree_idx);
+                pool.mapped_tree_mask &= !(1u64 << tree_idx);
             }
             if !any_active_ge_64 {
-                self.pools.as_mut_slice()[pool_idx].pending_tree_overflow_oom = false;
+                let pool = &mut self.pools.as_mut_slice()[pool_idx];
+                pool.pending_tree_overflow_oom = false;
+                pool.mapped_tree_overflow_oom = false;
             }
             let retained = self.pools.as_slice()[pool_idx].retained;
             if retained && !self.has_any_pending(pool_idx) {
@@ -1377,6 +1468,7 @@ impl SemaphorePoolTable {
             }
         }
         self.pages.clear_and_free();
+        self.overflow_mapped.clear_and_free();
         self.overflow_pending.clear_and_free();
         self.pools.clear_and_free();
     }
@@ -2382,6 +2474,7 @@ impl Backend for KernelUvmBackend {
             if mapped_any {
                 tree.unmap_range(base, pool_len);
                 if !unsafe { flush_tree_tlb(tree) } {
+                    table.record_mapped_tree(pool_idx, tree_idx);
                     table.record_pending_tree(pool_idx, tree_idx);
                     return Ok(SemaphorePoolMapOutcome::FailedRollbackUnconfirmed(NvStatus(
                         0x65,
@@ -2393,6 +2486,7 @@ impl Backend for KernelUvmBackend {
         if !unsafe { flush_tree_tlb(tree) } {
             tree.unmap_range(base, pool_len);
             if !unsafe { flush_tree_tlb(tree) } {
+                table.record_mapped_tree(pool_idx, tree_idx);
                 table.record_pending_tree(pool_idx, tree_idx);
                 return Ok(SemaphorePoolMapOutcome::FailedRollbackUnconfirmed(NvStatus(
                     0x65,
@@ -2402,6 +2496,7 @@ impl Backend for KernelUvmBackend {
                 0x65,
             )));
         }
+        table.record_mapped_tree(pool_idx, tree_idx);
         Ok(SemaphorePoolMapOutcome::Mapped)
     }
 
@@ -2422,6 +2517,15 @@ impl Backend for KernelUvmBackend {
         let Some(pool_idx) = table.find_unmap_pool(owner, base, tree_idx) else {
             return Ok(());
         };
+        if trees.as_slice()[tree_idx].hold.keeps_memory() {
+            if table.has_mapped_tree(pool_idx, tree_idx)
+                || table.has_exact_pending_tree(pool_idx, tree_idx)
+                || (tree_idx >= 64 && table.pools.as_slice()[pool_idx].pending_tree_overflow_oom)
+            {
+                table.record_pending_tree(pool_idx, tree_idx);
+            }
+            return Err(Unavailable("va-space-held"));
+        }
         let length = table.pools.as_slice()[pool_idx].length;
         let flushed = {
             let tree = &mut trees.as_mut_slice()[tree_idx];
@@ -2489,13 +2593,19 @@ impl Backend for KernelUvmBackend {
             if !is_owner {
                 continue;
             }
-            if keeps_memory {
-                table.record_pending_tree(pool_idx, idx);
-                continue;
-            }
+            let was_mapped = table.has_mapped_tree(pool_idx, idx);
             let was_pending = table.has_exact_pending_tree(pool_idx, idx)
                 || (idx >= 64 && table.pools.as_slice()[pool_idx].pending_tree_overflow_oom);
-            let mut had_mapped = false;
+            if keeps_memory {
+                // Only retain this pool for a held/kept tree if that tree actually mapped it
+                // (or had an unconfirmed map rollback); pools created after a tree detached
+                // (`TreeHold::Kept`) were never mapped into it and must not accumulate backing.
+                if was_mapped || was_pending {
+                    table.record_pending_tree(pool_idx, idx);
+                }
+                continue;
+            }
+            let mut had_mapped = was_mapped;
             let flushed = {
                 let tree = &mut trees.as_mut_slice()[idx];
                 for i in 0..(length / PAGE_4K) {

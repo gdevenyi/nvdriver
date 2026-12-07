@@ -7809,7 +7809,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
         };
         let mut pte_kind = granted.pte_kind;
         let engine = &mut *self.engine;
-        let channels = &self.classes.channels;
+        let channels = &mut self.classes.channels;
         let mut scrub_res = self.classes.memory.visit_video_extents(
             granted.offset,
             granted.size,

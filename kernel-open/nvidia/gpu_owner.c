@@ -60,6 +60,7 @@ struct nv_rs_gpu_owner {
     atomic_t rpm_recover_needed;
     atomic_t rpm_recover_stopping;
     atomic_t pm_resume_depth;
+    struct task_struct *pm_resume_task;
     unsigned int rpm_recover_attempts;
 #endif
 };
@@ -1063,8 +1064,10 @@ void nv_rs_gpu_owner_set_rpm_recover_cb(struct nv_rs_gpu_owner *owner,
 void nv_rs_gpu_owner_pm_resume_enter(struct nv_rs_gpu_owner *owner)
 {
 #ifdef CONFIG_PM
-    if (owner)
-        atomic_inc(&owner->pm_resume_depth);
+    if (owner) {
+        if (atomic_inc_return(&owner->pm_resume_depth) == 1)
+            WRITE_ONCE(owner->pm_resume_task, current);
+    }
 #else
     (void)owner;
 #endif
@@ -1073,8 +1076,10 @@ void nv_rs_gpu_owner_pm_resume_enter(struct nv_rs_gpu_owner *owner)
 void nv_rs_gpu_owner_pm_resume_leave(struct nv_rs_gpu_owner *owner)
 {
 #ifdef CONFIG_PM
-    if (owner)
-        atomic_dec(&owner->pm_resume_depth);
+    if (owner) {
+        if (atomic_dec_and_test(&owner->pm_resume_depth))
+            WRITE_ONCE(owner->pm_resume_task, NULL);
+    }
 #else
     (void)owner;
 #endif
@@ -1121,8 +1126,9 @@ void nv_rs_gpu_owner_clear_rpm_recovery(struct nv_rs_gpu_owner *owner)
 #ifdef CONFIG_PM
     if (!owner)
         return;
-    atomic_set(&owner->rpm_recover_needed, 0);
     WRITE_ONCE(owner->rpm_recover_attempts, 0);
+    smp_mb__before_atomic();
+    atomic_set(&owner->rpm_recover_needed, 0);
 #else
     (void)owner;
 #endif
@@ -1156,7 +1162,10 @@ int nv_rs_gpu_owner_recover_runtime_pm(struct nv_rs_gpu_owner *owner)
     nv_rs_rpm_recover_cb_t cb;
     int rc = 0;
 
-    if (!owner || atomic_read(&owner->pm_resume_depth) > 0)
+    if (!owner)
+        return 0;
+    if (READ_ONCE(owner->pm_resume_task) == current &&
+        atomic_read(&owner->pm_resume_depth) > 0)
         return 0;
     if (atomic_read(&owner->rpm_recover_stopping))
         return -ENODEV;
@@ -1166,6 +1175,7 @@ int nv_rs_gpu_owner_recover_runtime_pm(struct nv_rs_gpu_owner *owner)
     dev = nv_rs_pci_device(pci);
     if (!dev || (!atomic_read(&owner->rpm_recover_needed) &&
                  READ_ONCE(dev->power.runtime_error) == 0)) {
+        smp_rmb();
         nv_rs_pci_put(pci);
         return 0;
     }
@@ -1417,11 +1427,19 @@ static int open_gpu(struct inode *inode, struct file *file)
         return -ENODEV;
     owner = container_of(device, struct nv_rs_gpu_owner, open_device);
 
-    /* If the background runtime worker already owns a live, ready session,
-     * reuse it instead of re-entering first-open under misc_mtx (#57).
-     * While bring-up, teardown, or AER recovery is in flight, return -EBUSY
-     * instead of reporting false success or racing into first-open. Once a
-     * stop and any AER recovery complete cleanly, allow first-open again. */
+    /* Participate in the runtime-PM recovery gate BEFORE the runtime_started
+     * fast path so a concurrent open cannot observe a tentatively restarted
+     * runtime session before direct D0 recovery commits pm_runtime_set_active
+     * and clears rpm_recover_needed; once recovery succeeds and establishes a
+     * live runtime session, reuse it without re-entering nv_rs_gpu_first_open(). */
+    if (smp_load_acquire(&owner->runtime_stopping) ||
+        smp_load_acquire(&owner->aer_recovering))
+        return -EBUSY;
+    {
+        int rpm_err = nv_rs_gpu_owner_recover_runtime_pm(owner);
+        if (rpm_err)
+            return rpm_err;
+    }
     if (smp_load_acquire(&owner->runtime_stopping) ||
         smp_load_acquire(&owner->aer_recovering))
         return -EBUSY;
@@ -1435,12 +1453,6 @@ static int open_gpu(struct inode *inode, struct file *file)
         smp_load_acquire(&owner->runtime_stopping) ||
         smp_load_acquire(&owner->aer_recovering))
         return -EBUSY;
-
-    {
-        int rpm_err = nv_rs_gpu_owner_recover_runtime_pm(owner);
-        if (rpm_err)
-            return rpm_err;
-    }
 
     /* misc_open holds its registration lock through this callback.
      * Remove joins the callback before retiring and freeing the owner. */

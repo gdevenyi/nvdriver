@@ -1004,7 +1004,7 @@ impl LiveEngine {
     ///   unconfirmed stop. A channel already disabled before the attempt always returns `false`.
     fn disable_channel_detailed(&self, channel: u32) -> (bool, bool) {
         let reg = CCSR_BASE + 4 + 8 * u64::from(channel);
-        let Some(cur) = self.rd32_checked(reg) else {
+        let Some(cur) = self.rd32_checked(reg).filter(|&v| v >> 20 != 0xbad) else {
             return (false, false);
         };
         let was_enabled = (cur & 1) != 0;
@@ -1019,7 +1019,7 @@ impl LiveEngine {
         if !wrote {
             return (false, false);
         }
-        match self.rd32_checked(reg) {
+        match self.rd32_checked(reg).filter(|&after| after >> 20 != 0xbad) {
             Some(after) if (after & 1) == 0 => (true, was_enabled),
             Some(_) => (false, false),
             None => (false, was_enabled),
@@ -3858,7 +3858,7 @@ impl LiveEngine {
         bar1_base: u64,
         vram_usable: u64,
         golden: &nv_rs_core::gpu::gr_golden::GoldenRegions<'_>,
-        runlists: &dyn RunlistOwner,
+        runlists: &mut dyn RunlistOwner,
     ) {
         self.gpu_id = gpu_id;
         self.pci = pci;
@@ -4140,7 +4140,7 @@ impl LiveEngine {
     /// reserved top TSG/ChID `0xffe`) with VRAM-resident instance block, page tables, GPFIFO,
     /// pushbuffer, USERD, and completion semaphore. Fail-closed if self-test semaphore times out.
     #[inline(never)]
-    fn init_scrub_ce(&mut self, runlists: &dyn RunlistOwner) {
+    fn init_scrub_ce(&mut self, runlists: &mut dyn RunlistOwner) {
         self.scrub_ce.active = false;
         self.scrub_ce.inst_vram = 0;
         self.scrub_ce.userd_vram = 0;
@@ -4313,7 +4313,7 @@ impl LiveEngine {
     /// parsing (`NV_PFIFO_INTR_0_BIND_ERROR`), leaves `scrub_ce.retire_pending = true` so
     /// subsequent calls retry retirement and block PRAMIN fallback, and returns `false`.
     #[inline(never)]
-    fn stop_scrub_ce(&mut self, runlists: &dyn RunlistOwner) -> bool {
+    fn stop_scrub_ce(&mut self, runlists: &mut dyn RunlistOwner) -> bool {
         self.scrub_ce.active = false;
         self.scrub_ce.retire_pending = true;
         let gpu_id = self.gpu_id;
@@ -4423,7 +4423,7 @@ impl LiveEngine {
         dwords: usize,
         seq: u32,
         timeout_us: u32,
-        runlists: &dyn RunlistOwner,
+        runlists: &mut dyn RunlistOwner,
     ) -> ScrubCeOutcome {
         if self.scrub_ce.retire_pending {
             return if self.stop_scrub_ce(runlists) {
@@ -4497,7 +4497,7 @@ impl LiveEngine {
         &mut self,
         dst_phys: u64,
         bytes: u64,
-        runlists: &dyn RunlistOwner,
+        runlists: &mut dyn RunlistOwner,
     ) -> ScrubCeOutcome {
         if self.scrub_ce.retire_pending {
             return if self.stop_scrub_ce(runlists) {
@@ -4547,7 +4547,7 @@ impl LiveEngine {
         dst_phys: u64,
         src_phys: u64,
         bytes: u64,
-        runlists: &dyn RunlistOwner,
+        runlists: &mut dyn RunlistOwner,
     ) -> ScrubCeOutcome {
         if self.scrub_ce.retire_pending {
             return if self.stop_scrub_ce(runlists) {
@@ -4601,7 +4601,7 @@ impl LiveEngine {
     pub fn gr_context_buffer_for_group(
         &mut self,
         group_id: u32,
-        runlists: &dyn RunlistOwner,
+        runlists: &mut dyn RunlistOwner,
     ) -> Result<(u64, u64), NvStatus> {
         let main_sz = self.gr_ctx_sizes[0].size;
         if self.gr_ctx_vram == 0 || main_sz == 0 {
@@ -7448,7 +7448,7 @@ impl Engine for LiveEngine {
         _gpu: u32,
         offset: u64,
         bytes: u64,
-        runlists: &dyn RunlistOwner,
+        runlists: &mut dyn RunlistOwner,
     ) -> NvStatus {
         if !self.active || bytes == 0 || !matches!(self.arch_mode, EngineArchMode::VoltaGv100) {
             return status::OK;
@@ -8010,7 +8010,7 @@ impl LiveEnginePool {
         bar1_base: u64,
         vram_usable: u64,
         golden: &nv_rs_core::gpu::gr_golden::GoldenRegions<'_>,
-        runlists: &dyn RunlistOwner,
+        runlists: &mut dyn RunlistOwner,
     ) -> bool {
         let cur_inc = if pci.is_null() {
             0
@@ -8340,7 +8340,7 @@ impl LiveEnginePool {
     /// Marks `gpu_id` as MINION-ready and automatically discovers & trains all GV100
     /// NVLink 2.0 peer links across all currently active `nvlink_ready` GPUs.
     #[inline(never)]
-    pub fn set_nvlink_ready_and_train(&mut self, gpu_id: u32, runlists: &dyn RunlistOwner) {
+    pub fn set_nvlink_ready_and_train(&mut self, gpu_id: u32, runlists: &mut dyn RunlistOwner) {
         use nv_rs_core::gpu::nvlink_gv100 as nvl;
         if let Some(eng) = self.by_gpu_mut(gpu_id) {
             eng.nvlink_ready = true;
@@ -9482,7 +9482,7 @@ impl Engine for LiveEnginePool {
         gpu: u32,
         offset: u64,
         bytes: u64,
-        runlists: &dyn RunlistOwner,
+        runlists: &mut dyn RunlistOwner,
     ) -> NvStatus {
         #[cfg(not(nv_rs_edu_guest))]
         match crate::gsp_route::zero_video(gpu, offset, bytes) {

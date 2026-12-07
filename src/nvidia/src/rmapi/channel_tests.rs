@@ -411,7 +411,7 @@ impl Engine for RecordingEngine {
         gpu: u32,
         offset: u64,
         bytes: u64,
-        runlists: &dyn RunlistOwner,
+        runlists: &mut dyn RunlistOwner,
     ) -> NvStatus {
         if let Some(rl) = self.scrub_rebuild_runlist {
             self.log.push(format!("scrub {offset:x} {bytes:x}"));
@@ -8068,11 +8068,15 @@ fn pending_rollback_disable_blocks_shared_runlist_image_until_confirmed() {
     let client = world.client;
     const TSG1_H: u32 = 0x5c00_2600;
     const CH_1: u32 = 0x5c00_2601;
+    const CE_1: u32 = 0x5c00_2602;
     const TSG2_H: u32 = 0x5c00_2610;
     const CH_2: u32 = 0x5c00_2611;
+    const CE_2: u32 = 0x5c00_2612;
     const TSG3_H: u32 = 0x5c00_2620;
     const CH_3A: u32 = 0x5c00_2621;
+    const CE_3A: u32 = 0x5c00_2623;
     const CH_3B: u32 = 0x5c00_2622;
+    const CE_3B: u32 = 0x5c00_2624;
 
     // 1. Place CH_1 on runlist 2 (`ENGINE_COPY0 + 2`) with `disables == 1, on_runlist = true,
     //    enabled = false` via `[1, 0, 1]`, then trigger a failed `[1, 0, 0]` rollback whose
@@ -8095,11 +8099,12 @@ fn pending_rollback_disable_blocks_shared_runlist_image_until_confirmed() {
             .0,
         0
     );
-    assert!(world
-        .node
-        .classes
-        .channels
-        .set_context_bound(client, CH_1, true));
+    assert_eq!(
+        world
+            .alloc(CH_1, CE_1, channel::CLASS_COPY, &copy_params(0, 2))
+            .0,
+        0
+    );
     assert_eq!(
         world.control(TSG1_H, channel::CMD_SCHEDULE, &[1, 0, 0]).0,
         0
@@ -8130,6 +8135,7 @@ fn pending_rollback_disable_blocks_shared_runlist_image_until_confirmed() {
         .channel(client, CH_1)
         .unwrap()
         .runlist;
+    assert_eq!(ch1_rl, 2, "CH_1 must be bound to copy runlist 2");
 
     // Schedule sibling group TSG2 on the same runlist.
     assert_eq!(
@@ -8149,14 +8155,25 @@ fn pending_rollback_disable_blocks_shared_runlist_image_until_confirmed() {
             .0,
         0
     );
-    assert!(world
-        .node
-        .classes
-        .channels
-        .set_context_bound(client, CH_2, true));
+    assert_eq!(
+        world
+            .alloc(CH_2, CE_2, channel::CLASS_COPY, &copy_params(0, 2))
+            .0,
+        0
+    );
     assert_eq!(
         world.control(TSG2_H, channel::CMD_SCHEDULE, &[1, 0, 0]).0,
         0
+    );
+    assert_eq!(
+        world
+            .node
+            .classes
+            .channels
+            .channel(client, CH_2)
+            .unwrap()
+            .runlist,
+        2
     );
 
     // Fail runlist-begin + disable on TSG1 `[1, 0, 0]` -> CH_1 keeps `on_runlist = true` AND
@@ -8301,11 +8318,12 @@ fn pending_rollback_disable_blocks_shared_runlist_image_until_confirmed() {
             .0,
         0
     );
-    assert!(world
-        .node
-        .classes
-        .channels
-        .set_context_bound(client, CH_3A, true));
+    assert_eq!(
+        world
+            .alloc(CH_3A, CE_3A, channel::CLASS_COPY, &copy_params(0, 2))
+            .0,
+        0
+    );
     assert_eq!(
         world.control(TSG3_H, channel::CMD_SCHEDULE, &[1, 0, 0]).0,
         0
@@ -8327,11 +8345,12 @@ fn pending_rollback_disable_blocks_shared_runlist_image_until_confirmed() {
     let mut ch_3b_params = ChannelParams::workload(3, NOTIFIER, 0);
     ch_3b_params.flags |= 1 << 6;
     assert_eq!(world.channel(TSG3_H, CH_3B, &ch_3b_params).0, 0);
-    assert!(world
-        .node
-        .classes
-        .channels
-        .set_context_bound(client, CH_3B, true));
+    assert_eq!(
+        world
+            .alloc(CH_3B, CE_3B, channel::CLASS_COPY, &copy_params(0, 2))
+            .0,
+        0
+    );
 
     // Re-arm `rollback_disable_pending` on `on_runlist` CH_1.
     world.engine.fail = Some(("runlist-begin", status::TIMEOUT));
@@ -8407,6 +8426,393 @@ fn pending_rollback_disable_blocks_shared_runlist_image_until_confirmed() {
             .unwrap()
             .retiring_runlist,
         None
+    );
+}
+
+#[test]
+fn pending_rollback_disable_guards_join_ce_scrub_and_rc_recovery() {
+    use super::channel::RunlistOwner as _;
+
+    let mut world = World::new();
+    let client = world.client;
+    const TSG1_H: u32 = 0x5c00_2700;
+    const CH_1: u32 = 0x5c00_2701;
+    const CE_1: u32 = 0x5c00_2702;
+    const TSG2_H: u32 = 0x5c00_2710;
+    const CH_2A: u32 = 0x5c00_2711;
+    const CE_2A: u32 = 0x5c00_2712;
+    const CH_2B: u32 = 0x5c00_2713;
+    const TSG3_H: u32 = 0x5c00_2720;
+    const CH_3: u32 = 0x5c00_2721;
+    const CE_3: u32 = 0x5c00_2722;
+    const CH_4: u32 = 0x5c00_2731;
+
+    // 1. Bind TSG1/CH_1 and TSG2/CH_2A to copy runlist 2 (`ENGINE_COPY0 + 2`).
+    assert_eq!(
+        world
+            .alloc(
+                DEVICE,
+                TSG1_H,
+                channel::CLASS_GROUP,
+                &group_params(0, SPACE, channel::ENGINE_COPY0 + 2),
+            )
+            .0,
+        0
+    );
+    assert_eq!(
+        world
+            .channel(TSG1_H, CH_1, &ChannelParams::workload(0, NOTIFIER, 0))
+            .0,
+        0
+    );
+    assert_eq!(
+        world
+            .alloc(CH_1, CE_1, channel::CLASS_COPY, &copy_params(0, 2))
+            .0,
+        0
+    );
+    assert_eq!(
+        world.control(TSG1_H, channel::CMD_SCHEDULE, &[1, 0, 0]).0,
+        0
+    );
+    let ch_1_id = world.id(CH_1);
+    let ch_1_inst = world
+        .node
+        .classes
+        .channels
+        .channel(client, CH_1)
+        .unwrap()
+        .instance
+        .address;
+    assert!(world
+        .node
+        .classes
+        .channels
+        .rc_recover_by_instance(&mut world.engine, &mut world.os, GPU, ch_1_inst, 31, 1)
+        .is_some());
+    assert_eq!(
+        world.control(TSG1_H, channel::CMD_SCHEDULE, &[1, 0, 1]).0,
+        0
+    );
+    assert_eq!(
+        world
+            .node
+            .classes
+            .channels
+            .channel(client, CH_1)
+            .unwrap()
+            .runlist,
+        2
+    );
+
+    assert_eq!(
+        world
+            .alloc(
+                DEVICE,
+                TSG2_H,
+                channel::CLASS_GROUP,
+                &group_params(0, SPACE, channel::ENGINE_COPY0 + 2),
+            )
+            .0,
+        0
+    );
+    assert_eq!(
+        world
+            .channel(TSG2_H, CH_2A, &ChannelParams::workload(1, NOTIFIER, 0))
+            .0,
+        0
+    );
+    assert_eq!(
+        world
+            .alloc(CH_2A, CE_2A, channel::CLASS_COPY, &copy_params(0, 2))
+            .0,
+        0
+    );
+    assert_eq!(
+        world.control(TSG2_H, channel::CMD_SCHEDULE, &[1, 0, 0]).0,
+        0
+    );
+    assert_eq!(
+        world
+            .node
+            .classes
+            .channels
+            .channel(client, CH_2A)
+            .unwrap()
+            .runlist,
+        2
+    );
+
+    let arm_pending_rollback = |world: &mut World| {
+        world.engine.fail = Some(("runlist-begin", status::TIMEOUT));
+        world.engine.fail_extra = Some(("disable", status::TIMEOUT));
+        assert_eq!(
+            world.control(TSG1_H, channel::CMD_SCHEDULE, &[1, 0, 0]).0,
+            status::TIMEOUT.0
+        );
+        world.engine.fail = Some(("disable", status::TIMEOUT));
+        world.engine.fail_extra = None;
+        assert!(
+            world
+                .node
+                .classes
+                .channels
+                .channel(client, CH_1)
+                .unwrap()
+                .rollback_disable_pending
+        );
+    };
+
+    // (a) Ordinary join into an already-active TSG2 on runlist 2 while CH_1's rollback disable
+    //     fails MUST return the disable error BEFORE calling `instance-alloc` (no arena leak!).
+    arm_pending_rollback(&mut world);
+    world.engine.take();
+    assert_eq!(
+        world
+            .channel(TSG2_H, CH_2B, &ChannelParams::workload(2, NOTIFIER, 0))
+            .0,
+        status::TIMEOUT.0
+    );
+    assert!(
+        world
+            .engine
+            .log
+            .iter()
+            .any(|e| e == &format!("disable ch={ch_1_id:x}")),
+        "join into active TSG must attempt pending rollback disable: {:?}",
+        world.engine.log
+    );
+    assert!(
+        !world
+            .engine
+            .log
+            .iter()
+            .any(|e| e.starts_with("instance-alloc")),
+        "failed pre-join disable confirmation must abort before instance-alloc: {:?}",
+        world.engine.log
+    );
+    assert!(world.node.classes.channels.channel(client, CH_2B).is_none());
+
+    // Once disable recovers, the join confirms CH_1 disable BEFORE allocating CH_2B's instance
+    // and submits the updated runlist cleanly.
+    world.engine.fail = None;
+    world.engine.take();
+    assert_eq!(
+        world
+            .channel(TSG2_H, CH_2B, &ChannelParams::workload(2, NOTIFIER, 0))
+            .0,
+        0
+    );
+    let join_dis = world
+        .engine
+        .log
+        .iter()
+        .position(|e| e == &format!("disable ch={ch_1_id:x}"))
+        .expect("join must confirm CH_1 rollback disable");
+    let join_alloc = world
+        .engine
+        .log
+        .iter()
+        .position(|e| e.starts_with("instance-alloc"))
+        .expect("join must allocate instance after disable confirms");
+    assert!(join_dis < join_alloc);
+    assert!(
+        !world
+            .node
+            .classes
+            .channels
+            .channel(client, CH_1)
+            .unwrap()
+            .rollback_disable_pending
+    );
+
+    // (b) CE scrubber `RunlistOwner::submit_runlist` path retries pending rollback disables on
+    //     runlist 2 before building the runlist image.
+    arm_pending_rollback(&mut world);
+    world.engine.take();
+    assert_eq!(
+        world
+            .node
+            .classes
+            .channels
+            .submit_runlist(&mut world.engine, GPU, 2),
+        status::TIMEOUT
+    );
+    assert!(
+        world
+            .engine
+            .log
+            .iter()
+            .any(|e| e == &format!("disable ch={ch_1_id:x}")),
+        "RunlistOwner::submit_runlist must retry pending rollback disable: {:?}",
+        world.engine.log
+    );
+    assert!(
+        !world
+            .engine
+            .log
+            .iter()
+            .any(|e| e.starts_with("runlist-begin")),
+        "RunlistOwner::submit_runlist must abort before runlist-begin while disable fails: {:?}",
+        world.engine.log
+    );
+    world.engine.fail = None;
+    world.engine.take();
+    assert_eq!(
+        world
+            .node
+            .classes
+            .channels
+            .submit_runlist(&mut world.engine, GPU, 2),
+        status::OK
+    );
+    let scrub_dis = world
+        .engine
+        .log
+        .iter()
+        .position(|e| e == &format!("disable ch={ch_1_id:x}"))
+        .expect("RunlistOwner::submit_runlist must confirm pending disable");
+    let scrub_begin = world
+        .engine
+        .log
+        .iter()
+        .position(|e| e.starts_with("runlist-begin"))
+        .expect("RunlistOwner::submit_runlist must build runlist after disable confirms");
+    assert!(scrub_dis < scrub_begin);
+    assert!(
+        !world
+            .node
+            .classes
+            .channels
+            .channel(client, CH_1)
+            .unwrap()
+            .rollback_disable_pending
+    );
+
+    // (c) RC recovery on a faulted TSG3/CH_3 on runlist 2 while CH_1's rollback disable fails
+    //     skips rebuilding the runlist, marks CH_3 `runlist_removal_pending = true`, keeps CH_3's
+    //     ChID and instance reserved across `free(CH_3)` until CH_1's disable recovers and a
+    //     replacement runlist confirms removal.
+    assert_eq!(
+        world
+            .alloc(
+                DEVICE,
+                TSG3_H,
+                channel::CLASS_GROUP,
+                &group_params(0, SPACE, channel::ENGINE_COPY0 + 2),
+            )
+            .0,
+        0
+    );
+    assert_eq!(
+        world
+            .channel(TSG3_H, CH_3, &ChannelParams::workload(3, NOTIFIER, 0))
+            .0,
+        0
+    );
+    assert_eq!(
+        world
+            .alloc(CH_3, CE_3, channel::CLASS_COPY, &copy_params(0, 2))
+            .0,
+        0
+    );
+    assert_eq!(
+        world.control(TSG3_H, channel::CMD_SCHEDULE, &[1, 0, 0]).0,
+        0
+    );
+    let ch_3_id = world.id(CH_3);
+    let ch_3_inst = world
+        .node
+        .classes
+        .channels
+        .channel(client, CH_3)
+        .unwrap()
+        .instance
+        .address;
+
+    arm_pending_rollback(&mut world);
+    world.engine.take();
+    assert!(world
+        .node
+        .classes
+        .channels
+        .rc_recover_by_instance(&mut world.engine, &mut world.os, GPU, ch_3_inst, 31, 1)
+        .is_some());
+    assert!(
+        !world
+            .engine
+            .log
+            .iter()
+            .any(|e| e.starts_with("runlist-begin")),
+        "RC recovery must skip runlist rebuild while sibling disable fails: {:?}",
+        world.engine.log
+    );
+    {
+        let c3 = world.node.classes.channels.channel(client, CH_3).unwrap();
+        assert!(
+            c3.runlist_removal_pending && !c3.on_runlist && c3.bound,
+            "RC recovery with skipped runlist rebuild must keep CH_3 removal-pending and bound"
+        );
+    }
+
+    // Freeing CH_3 while disable still fails keeps its ChID and instance reserved as
+    // `retire_pending` and MUST NOT free its instance or reuse `ch_3_id`.
+    world.engine.take();
+    assert_eq!(world.free(CH_3), 0);
+    assert!(
+        !world
+            .engine
+            .log
+            .iter()
+            .any(|e| e.starts_with(&format!("instance-free ch={ch_3_id:x}"))),
+        "freeing CH_3 with pending runlist removal must not free its instance: {:?}",
+        world.engine.log
+    );
+    let mut ch4_params = ChannelParams::workload(4, NOTIFIER, 0);
+    ch4_params.flags |= 1 << 6;
+    assert_eq!(world.channel(TSG3_H, CH_4, &ch4_params).0, 0);
+    assert_ne!(
+        world.id(CH_4),
+        ch_3_id,
+        "faulted CH_3's ChID must stay reserved until replacement runlist confirms"
+    );
+
+    // Once sibling disable recovers, `recover_retired_channels` confirms CH_1's disable, submits
+    // the replacement runlist excluding `ch_3_id`, unbinds `ch_3_id`, and frees CH_3's instance!
+    world.engine.fail = None;
+    world.engine.take();
+    world
+        .node
+        .classes
+        .channels
+        .recover_retired_channels(&mut world.engine, GPU);
+    let rc_dis = world
+        .engine
+        .log
+        .iter()
+        .position(|e| e == &format!("disable ch={ch_1_id:x}"))
+        .expect("retirement recovery must confirm CH_1 pending disable");
+    let rc_begin = world
+        .engine
+        .log
+        .iter()
+        .position(|e| e.starts_with("runlist-begin"))
+        .expect("retirement recovery must submit replacement runlist");
+    let rc_free = world
+        .engine
+        .log
+        .iter()
+        .position(|e| e.starts_with(&format!("instance-free ch={ch_3_id:x}")))
+        .expect("retirement recovery must free CH_3 instance after replacement runlist");
+    assert!(rc_dis < rc_begin && rc_begin < rc_free);
+    assert!(
+        !world
+            .node
+            .classes
+            .channels
+            .channel(client, CH_1)
+            .unwrap()
+            .rollback_disable_pending
     );
 }
 

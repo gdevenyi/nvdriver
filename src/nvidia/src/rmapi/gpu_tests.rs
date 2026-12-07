@@ -14188,7 +14188,7 @@ mod pr10_tests {
             offset: u64,
             bytes: u64,
             pte_kind: u8,
-            _: &dyn RunlistOwner,
+            _: &mut dyn RunlistOwner,
         ) -> nv_rs_abi::NvStatus {
             self.scrub_kinds.push((gpu, offset, bytes, pte_kind));
             if self.fail_all_scrub {
@@ -15288,7 +15288,7 @@ mod pr10_tests {
             gpu: u32,
             offset: u64,
             bytes: u64,
-            _: &dyn RunlistOwner,
+            _: &mut dyn RunlistOwner,
         ) -> nv_rs_abi::NvStatus {
             self.scrub_calls.push((gpu, offset, bytes));
             status::OK
@@ -15311,25 +15311,30 @@ mod pr10_tests {
     fn engine_trait_defaults_fail_closed_and_allow_ga10x_generic_sysmem() {
         struct DummyRunlists;
         impl RunlistOwner for DummyRunlists {
-            fn submit_runlist(&self, _: &mut dyn Engine, _: u32, _: u32) -> nv_rs_abi::NvStatus {
+            fn submit_runlist(
+                &mut self,
+                _: &mut dyn Engine,
+                _: u32,
+                _: u32,
+            ) -> nv_rs_abi::NvStatus {
                 status::OK
             }
         }
         let mut eng = DefaultContractEngine::default();
-        let rl = DummyRunlists;
+        let mut rl = DummyRunlists;
 
         // T2: default scrub_video_memory_for_kind fails closed on compressible kinds 0x08..=0x0e,
         // while forwarding non-compressible kinds (0x00, 0x06, 0x0f).
         for kind in 0x08u8..=0x0e {
             assert_eq!(
-                eng.scrub_video_memory_for_kind(1, 0x1000, 0x1000, kind, &rl),
+                eng.scrub_video_memory_for_kind(1, 0x1000, 0x1000, kind, &mut rl),
                 status::NOT_SUPPORTED
             );
         }
         assert!(eng.scrub_calls.is_empty());
         for kind in [0x00u8, 0x06, 0x0f] {
             assert_eq!(
-                eng.scrub_video_memory_for_kind(1, 0x1000, 0x1000, kind, &rl),
+                eng.scrub_video_memory_for_kind(1, 0x1000, 0x1000, kind, &mut rl),
                 status::OK
             );
         }

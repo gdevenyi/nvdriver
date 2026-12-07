@@ -2015,14 +2015,14 @@ pub(crate) unsafe fn lookup_channel(
         if ptr.is_null() {
             return Err(nv_rs_core::rmapi::status::INVALID_STATE);
         }
-        let node = &*ptr;
+        let node = &mut *ptr;
         let Some(info) = node.classes.channels.channel_info(client, handle) else {
             return Err(nv_rs_core::rmapi::status::INVALID_CHANNEL);
         };
         let (ctx_vram, ctx_size) = if info.runlist == 0 {
             match (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).by_gpu_mut(info.gpu) {
                 Some(eng) => {
-                    eng.gr_context_buffer_for_group(info.group_id, &node.classes.channels)?
+                    eng.gr_context_buffer_for_group(info.group_id, &mut node.classes.channels)?
                 }
                 None => (0, 0),
             }
@@ -2387,7 +2387,7 @@ pub(crate) unsafe fn activate_runtime(
             bar1_base,
             clamped_vram,
             golden,
-            &node.classes.channels,
+            &mut node.classes.channels,
         );
         if !activated {
             if let Some(facts) = node.gpus.facts_mut(gpu_id) {
@@ -2397,7 +2397,7 @@ pub(crate) unsafe fn activate_runtime(
         }
         if nvlink_ready {
             let engines = &mut *ptr::addr_of_mut!(LIVE_ENGINES);
-            engines.set_nvlink_ready_and_train(gpu_id, &node.classes.channels);
+            engines.set_nvlink_ready_and_train(gpu_id, &mut node.classes.channels);
             engines.for_each_nvlink_state(|gid, mask, links| {
                 if let Some(f) = node.gpus.facts_mut(gid) {
                     f.active_nvlink_mask = mask;
