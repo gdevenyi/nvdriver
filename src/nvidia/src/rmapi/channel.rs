@@ -4314,20 +4314,96 @@ impl<A: RmAlloc> Table<A> {
         xid_code: u32,
         engine_type: u16,
     ) -> Option<(u32, u32, u32, u32)> {
-        let mut found: Option<(u32, u32, u32, u32)> = None;
-        for ch in self.channels.iter().flatten() {
+        let mut found: Option<(usize, bool, u32, u32, u32, u32, u32, u64)> = None;
+        for (idx, slot) in self.channels.iter().enumerate() {
+            let Some(ch) = slot else {
+                continue;
+            };
             if ch.gpu == gpu && ch.instance.address == instance_address {
-                found = Some((ch.client, ch.group, ch.id, ch.runlist));
+                found = Some((
+                    idx,
+                    ch.retire_pending,
+                    ch.client,
+                    ch.group,
+                    ch.group_id,
+                    ch.id,
+                    ch.runlist,
+                    ch.group_generation,
+                ));
                 break;
             }
         }
-        let (client, group_handle, fault_chid, runlist) = found?;
-        let group_id = self.group(client, group_handle).map_or(0, |g| g.id);
+        let (
+            found_idx,
+            is_retired,
+            client,
+            group_handle,
+            saved_group_id,
+            fault_chid,
+            runlist,
+            saved_group_gen,
+        ) = found?;
+        if is_retired {
+            // Already-retired channel (`client == 0, group == 0`): recover ONLY this retired
+            // record using its saved `(gpu, group_id, group_generation)` without touching any
+            // other live or retired channel record.
+            let disable_st = engine.disable(gpu, fault_chid);
+            if let Some(ch) = self.channels[found_idx].as_mut() {
+                if ch.on_runlist {
+                    ch.runlist_removal_pending = true;
+                }
+                ch.on_runlist = false;
+                ch.enable_staged = false;
+                ch.reenable_on_bind = false;
+                ch.disables = ch.disables.saturating_add(1);
+                if disable_st == status::OK || disable_st == status::NOT_SUPPORTED {
+                    ch.enabled = false;
+                    ch.rollback_disable_pending = false;
+                } else if ch.enabled {
+                    ch.rollback_disable_pending = true;
+                }
+            }
+            let preempt_st = engine.preempt_group(gpu, saved_group_id, true, None);
+            let preempt_ok = preempt_st == status::OK || preempt_st == status::NOT_SUPPORTED;
+            if !preempt_ok
+                && let Some(ch) = self.channels[found_idx].as_mut()
+                && ch.gpu == gpu
+                && ch.group_id == saved_group_id
+                && ch.group_generation == saved_group_gen
+            {
+                ch.pending_preempt_group = Some(saved_group_id);
+            }
+            let runlist_replaced = self.confirm_pending_rollback_disables(engine, gpu, runlist)
+                == status::OK
+                && self.submit_runlist(engine, gpu, runlist) == status::OK;
+            if runlist_replaced {
+                self.clear_runlist_removal_pending(gpu, runlist);
+                if preempt_ok
+                    && self.channels[found_idx]
+                        .is_some_and(|ch| ch.retire_pending && !ch.enabled && ch.bound)
+                {
+                    let unbind_st = engine.unbind(gpu, fault_chid);
+                    if unbind_st == status::OK || unbind_st == status::NOT_SUPPORTED {
+                        if let Some(ch) = self.channels[found_idx].as_mut() {
+                            ch.bound = false;
+                        }
+                    }
+                }
+            }
+            return Some((fault_chid, saved_group_id, runlist, 0));
+        }
+        let group_id = self
+            .group(client, group_handle)
+            .map_or(saved_group_id, |g| g.id);
 
-        // 1. Disable all channels in the faulting TSG and remove them from the runlist.
+        // 1. Disable all live channels in the faulting TSG and remove them from the runlist.
         for idx in 0..self.channels.len() {
             if let Some(ch) = self.channels[idx].as_mut() {
-                if ch.client == client && ch.group == group_handle {
+                if !ch.retire_pending
+                    && ch.gpu == gpu
+                    && ch.client == client
+                    && ch.group == group_handle
+                {
                     let chid = ch.id;
                     let disable_st = engine.disable(gpu, chid);
                     if ch.on_runlist {
@@ -4354,7 +4430,11 @@ impl<A: RmAlloc> Table<A> {
         if !preempt_ok {
             for idx in 0..self.channels.len() {
                 if let Some(ch) = self.channels[idx].as_mut() {
-                    if ch.client == client && ch.group == group_handle {
+                    if !ch.retire_pending
+                        && ch.gpu == gpu
+                        && ch.client == client
+                        && ch.group == group_handle
+                    {
                         ch.pending_preempt_group = Some(group_id);
                     }
                 }
@@ -4372,7 +4452,12 @@ impl<A: RmAlloc> Table<A> {
             if preempt_ok {
                 for idx in 0..self.channels.len() {
                     if let Some(ch) = self.channels[idx].as_mut() {
-                        if ch.client == client && ch.group == group_handle && !ch.enabled {
+                        if !ch.retire_pending
+                            && ch.gpu == gpu
+                            && ch.client == client
+                            && ch.group == group_handle
+                            && !ch.enabled
+                        {
                             let chid = ch.id;
                             let unbind_st = engine.unbind(gpu, chid);
                             if unbind_st == status::OK || unbind_st == status::NOT_SUPPORTED {
@@ -4384,11 +4469,12 @@ impl<A: RmAlloc> Table<A> {
             }
         }
 
-        // 3. Write Xid error notifier (index 0) on every channel in the faulting TSG.
+        // 3. Write Xid error notifier (index 0) on every live channel in the faulting TSG.
         let time = engine.timestamp(gpu);
         let mut notified = 0u32;
         for ch in self.channels.iter().flatten() {
-            if ch.client != client || ch.group != group_handle {
+            if ch.retire_pending || ch.gpu != gpu || ch.client != client || ch.group != group_handle
+            {
                 continue;
             }
             let Some(notifier) = ch.notifier else {

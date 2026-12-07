@@ -1372,6 +1372,10 @@ impl Ga10xGpu {
                 drop(unsafe { Heap::from_raw(self.gsp) });
             } else {
                 dma_leaked = true;
+                // Keep system memory allocated while falcons are unconfirmed stopped,
+                // but release the PCI leases so unbind/rmmod releases BAR0 (#739).
+                gsp.abandon_dma_pci();
+                self.sys.abandon_pci();
                 ga10x_gsp::error(
                     self.pci,
                     b"GSP-RM not confirmed stopped: its system memory is kept and slot quarantined\0",

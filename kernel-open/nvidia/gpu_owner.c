@@ -20,6 +20,7 @@
 #include <linux/miscdevice.h>
 #include <linux/version.h>
 #include <linux/firmware.h>
+#include "firmware_store.h"
 #include "pci_adapter.h"
 #include "gpu_owner.h"
 struct nv_rs_gpu_owner {
@@ -1144,6 +1145,30 @@ bool nv_rs_gpu_owner_rpm_recovery_needed(struct nv_rs_gpu_owner *owner)
 #endif
 }
 
+static bool nv_rs_gpu_owner_rpm_recovery_pending(struct nv_rs_gpu_owner *owner)
+{
+#ifdef CONFIG_PM
+    struct nv_rs_pci *pci;
+    struct device *dev;
+    bool pending;
+
+    if (!owner)
+        return false;
+    if (atomic_read(&owner->rpm_recover_needed) != 0)
+        return true;
+    pci = nv_rs_gpu_owner_pci_get(owner);
+    if (!pci)
+        return false;
+    dev = nv_rs_pci_device(pci);
+    pending = dev && READ_ONCE(dev->power.runtime_error) != 0;
+    nv_rs_pci_put(pci);
+    return pending;
+#else
+    (void)owner;
+    return false;
+#endif
+}
+
 bool nv_rs_gpu_owner_rpm_recovery_stopping(struct nv_rs_gpu_owner *owner)
 {
 #ifdef CONFIG_PM
@@ -1243,7 +1268,7 @@ int nv_rs_firmware_request(struct nv_rs_pci *pci, const char *name, const u8 **d
     if (!pci || !name || !data || !size || !handle)
         return -EINVAL;
     might_sleep();
-    error = request_firmware(&firmware, name, nv_rs_pci_device(pci));
+    error = nv_rs_request_gsp_firmware(&firmware, name, nv_rs_pci_device(pci));
     if (error)
         return error;
     *data = firmware->data;
@@ -1447,7 +1472,27 @@ static int open_gpu(struct inode *inode, struct file *file)
         if (smp_load_acquire(&owner->runtime_stopping) ||
             smp_load_acquire(&owner->aer_recovering))
             return -EBUSY;
-        return 0;
+        /* Recheck pending RPM recovery / runtime_error AFTER observing
+         * runtime_started so open_gpu() cannot return success for a session
+         * that direct D0 recovery tentatively published before committing
+         * pm_runtime_set_active(). */
+        smp_mb();
+        if (nv_rs_gpu_owner_rpm_recovery_pending(owner)) {
+            int rpm_err = nv_rs_gpu_owner_recover_runtime_pm(owner);
+            if (rpm_err)
+                return rpm_err;
+            if (smp_load_acquire(&owner->runtime_stopping) ||
+                smp_load_acquire(&owner->aer_recovering))
+                return -EBUSY;
+            if (smp_load_acquire(&owner->runtime_started)) {
+                smp_mb();
+                if (nv_rs_gpu_owner_rpm_recovery_pending(owner))
+                    return -EAGAIN;
+                return 0;
+            }
+        } else {
+            return 0;
+        }
     }
     if (READ_ONCE(owner->runtime_task) != NULL ||
         smp_load_acquire(&owner->runtime_stopping) ||

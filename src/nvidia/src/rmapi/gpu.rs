@@ -2747,6 +2747,10 @@ pub struct GpuFacts {
     /// reads it; GV100 keeps `None` (the prior reply) although stock parses the same BIT
     /// `'i'` token there and GV100's MemorySystem ECC init (`_nv044618rm`) checks the same gate.
     pub vbios_ecc_capable: Option<bool>,
+    /// Tesla P100 PCIe 16 GB (10de:15f8) only: the GPU PDI from BAR0 0x21344/0x21358
+    /// (`gp100_pdi_from_fuses`), read by the Maxwell/Pascal activation. `None` elsewhere or
+    /// when not read, which keeps the UUID-derived PDI of `0x20800102`.
+    pub gp100_pdi: Option<u64>,
     /// Live clock frequencies (kHz), GPU utilization (%), and board power (mW) refreshed at 1 Hz.
     pub live_gpc_khz: u32,
     pub live_xbar_khz: u32,
@@ -3012,6 +3016,7 @@ impl GpuFacts {
             bios_oem_version: 0x03,
             vbios_clocks: None,
             vbios_ecc_capable: None,
+            gp100_pdi: None,
             live_gpc_khz: base_gpc_khz,
             live_xbar_khz: 0x0012_c4b0, // 1230 MHz
             live_sys_khz: 0x0012_4f80,  // 1200 MHz
@@ -3567,6 +3572,18 @@ pub fn grmgr_fs_info(fs: &GrFloorsweeping, params: &mut [u8]) -> NvStatus {
 /// 0x20800102 `NV2080_CTRL_CMD_GPU_GET_INFO_V2` (`_nv057817rm` -> `_nv029324rm`, 564 bytes).
 pub fn gpu_info_v2(params: &mut [u8]) -> NvStatus {
     gpu_info_v2_with_pdi(0x0000_d2c3_d23f_25ce, params)
+}
+
+/// GP100 GPU PDI from the two BAR0 words (in the 0x21000 fuse block) NVIDIA's 580.178.04
+/// driver reads while answering `nvidia-smi -q` on a Tesla P100 PCIe 16 GB (mmiotrace):
+/// 0x21344 is the low 32 bits, 0x21358 the high bits. `None` on a priv error or a lost device, and when the upper 16 bits of
+/// 0x21358 are set, which was not observed (the PDI is then unknown).
+pub fn gp100_pdi_from_fuses(low: u32, high: u32) -> Option<u64> {
+    let bad = |w: u32| (w >> 20) == 0xbad || w == u32::MAX;
+    if bad(low) || bad(high) || (high >> 16) != 0 {
+        return None;
+    }
+    Some((u64::from(high) << 32) | u64::from(low))
 }
 
 /// 0x20800102 `NV2080_CTRL_CMD_GPU_GET_INFO_V2` with explicit 48-bit GPU PDI
@@ -5002,6 +5019,9 @@ pub struct GpuClasses<const N: usize, A: RmAlloc = DefaultAlloc> {
     /// Test-only fault injector simulating `dma_maps.ensure_slot()` OOM in `record_dma_map`.
     #[cfg(test)]
     pub fail_dma_map_record: bool,
+    /// Test-only fault injector: [`Self::insert`] fails with `INSUFFICIENT_RESOURCES`.
+    #[cfg(test)]
+    pub fail_entry_insert: bool,
     /// Test-only counter incremented at entry to [`Self::alloc_dma_va`].
     #[cfg(test)]
     pub alloc_dma_va_calls: usize,
@@ -5035,6 +5055,8 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
             destroyed: std::vec::Vec::new(),
             #[cfg(test)]
             fail_dma_map_record: false,
+            #[cfg(test)]
+            fail_entry_insert: false,
             #[cfg(test)]
             alloc_dma_va_calls: 0,
         }
@@ -5762,6 +5784,10 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         self.len() == 0
     }
     fn insert(&mut self, entry: Entry) -> NvStatus {
+        #[cfg(test)]
+        if self.fail_entry_insert {
+            return status::INSUFFICIENT_RESOURCES;
+        }
         match self.entries.insert(entry) {
             Some(slot) => {
                 self.entry_index.insert(entry.client, entry.handle, slot);
@@ -7974,7 +8000,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
             }
         }
         copy_block(&mut params[..memory::PARAMS], &reply);
-        self.memory_entry(
+        let result = self.memory_entry(
             object,
             memory::Object {
                 client: object.client,
@@ -7992,7 +8018,21 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
                 p2p: 0,
                 duped: false,
             },
-        )
+        );
+        // No table entry owns the pages after a failed insert.
+        if result != status::OK {
+            if request.kernel_mapping {
+                self.os.kernel_unmap(device.gpu_id, pages);
+            }
+            self.os.free_pages(
+                device.gpu_id,
+                pages,
+                count,
+                request.contiguous,
+                request.cache,
+            );
+        }
+        result
     }
 
     /// 0x50a0 (`memory::virtual_memory`): a range of an RM-managed address space.
@@ -9056,6 +9096,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
             self.remove_user_shared_data_poll(object.client, object.handle)
         {
             if (prev_mask != 0 || self.has_rusd_poll_pending(gpu_id))
+                && self.engine.user_shared_data_backing(gpu_id).is_some()
                 && self
                     .gpus
                     .facts_mut(gpu_id)
@@ -9914,10 +9955,6 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                             rc
                         }
                     }
-                } else if self.engine.has_engine() {
-                    // Live hardware/GSP engines must attach the real GSP RUSD telemetry
-                    // backing rather than fabricating private synthetic pages.
-                    status::NOT_SUPPORTED
                 } else {
                     let mut synth = [0u8; memory::PARAMS];
                     put(&mut synth, 0, 0x4e56_5253);
@@ -9951,7 +9988,10 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                     .gpus
                     .facts_mut(gpu_id)
                     .is_some_and(|f| f.arch()[0] >= 0x170);
-                if is_rusd_arch && (initial_mask != 0 || self.has_rusd_poll_pending(gpu_id)) {
+                if shared_rusd.is_some()
+                    && is_rusd_arch
+                    && (initial_mask != 0 || self.has_rusd_poll_pending(gpu_id))
+                {
                     let union_mask = self.user_shared_data_poll_union(gpu_id);
                     let poll_st = self
                         .engine
@@ -10490,12 +10530,12 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             if params.len() < 8 {
                 return status::INVALID_PARAM_STRUCT;
             }
-            if gpu.arch()[0] >= 0x170 {
+            let gpu_id = entry.gpu_id;
+            if gpu.arch()[0] >= 0x170 && self.engine.user_shared_data_backing(gpu_id).is_some() {
                 let requested_mask = u64::from_le_bytes([
                     params[0], params[1], params[2], params[3], params[4], params[5], params[6],
                     params[7],
                 ]);
-                let gpu_id = entry.gpu_id;
                 return self.handle_user_shared_data_poll(
                     object.client,
                     object.handle,
@@ -10573,6 +10613,14 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 Some(bars) => pci_bar_info(bars, params),
                 None => status::NOT_SUPPORTED,
             },
+            // Tesla P100 PCIe 16 GB: the PDI stock prints there [O], when the words were read.
+            CMD_GPU_INFO_V2
+                if gpu.is_gp100()
+                    && gpu.pci_device_id >> 16 == 0x15f8
+                    && gpu.gp100_pdi.is_some() =>
+            {
+                gpu_info_v2_with_pdi(gpu.gp100_pdi.unwrap_or_default(), params)
+            }
             CMD_GPU_INFO_V2 => {
                 let pdi = if gpu.uuid.iter().any(|&b| b != 0) {
                     u64::from_le_bytes([
@@ -10945,11 +10993,20 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 //   NV_ERR_NOT_SUPPORTED if GPU+0x22e0 is null or the InfoROM object 0xf
                 //   lookup (`_nv037256rm`) fails [D]. That path is not modelled here: a board
                 //   with ECC off and no gate still gets the all-zero OK reply below.
+                // GSP-RM is asked first (gsp_route::pre). This local fallback
+                // runs only when GSP-RM itself returned NOT_SUPPORTED, so
+                // `ecc_enabled` here is the pre-GSP/fallback signal, not a
+                // default for a live GSP reply. A GSP reply carrying enabled
+                // units never reaches this branch.
                 if !gpu.props.is_virtual
-                    && gpu.vbios_ecc_capable == Some(false)
                     && !gpu.props.simulation[3]
                     && !gpu.props.simulation[4]
+                    && (gpu.vbios_ecc_capable == Some(false) || !gpu.ecc_enabled)
                 {
+                    // No ECC unit record is enabled (or the VBIOS gate says the
+                    // board is not ECC-capable): stock answers NOT_SUPPORTED
+                    // before filling any unit status. This is the GA10x consumer
+                    // reply too, not just the pre-GSP path.
                     return status::NOT_SUPPORTED;
                 }
                 let p100_pcie_16gb = gpu.is_gp100() && gpu.pci_device_id >> 16 == 0x15f8;

@@ -3278,7 +3278,7 @@ impl LiveEngine {
                     continue;
                 }
                 let reg = CCSR_BASE + 4 + 8 * u64::from(hw_chid);
-                let Some(cur) = self.rd32_checked(reg) else {
+                let Some(cur) = self.rd32_checked(reg).filter(|&v| v >> 20 != 0xbad) else {
                     return prior_failure_outcome;
                 };
                 let cur_on = (cur & 1) != 0;
@@ -7089,18 +7089,20 @@ impl Engine for LiveEngine {
         let idx = usize::from(self.runlist_flip[rl]);
         let buf = self.runlist_bufs[rl][idx];
         self.flush_bus();
-        self.wr32(RUNLIST_BASE_REG, (buf >> 12) as u32);
-        self.wr32(RUNLIST_SUBMIT_REG, (runlist << 20) | self.runlist_entries);
+        if !self.wr32_checked(RUNLIST_BASE_REG, (buf >> 12) as u32)
+            || !self.wr32_checked(RUNLIST_SUBMIT_REG, (runlist << 20) | self.runlist_entries)
+        {
+            return status::INVALID_STATE;
+        }
         // `_nv028101rm` (slot +0x1e0): wait for NV_PFIFO_ENG_RUNLIST(rl) PENDING (bit 20) to
         // clear before returning, so subsequent CCSR unbind (`0x800000 + 8*ch = 0`) never races
         // with PFIFO runlist parsing and raises NV_PFIFO_INTR_0_BIND_ERROR (0x2100 bit 0).
         let eng_rl_reg = 0x2284u64 + 8 * u64::from(runlist);
         let mut cleared = false;
         for _ in 0..50_000 {
-            let v = self.rd32(eng_rl_reg);
-            if v == u32::MAX {
+            let Some(v) = self.rd32_checked(eng_rl_reg).filter(|&v| v >> 20 != 0xbad) else {
                 break;
-            }
+            };
             if v & (1 << 20) == 0 {
                 cleared = true;
                 break;

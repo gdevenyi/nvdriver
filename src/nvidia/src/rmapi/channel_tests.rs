@@ -8731,6 +8731,10 @@ fn pending_rollback_disable_guards_join_ce_scrub_and_rc_recovery() {
         .address;
 
     arm_pending_rollback(&mut world);
+    // Fail ONLY sibling CH_1's disable so faulting CH_3 disables cleanly while CH_1's unconfirmed
+    // rollback disable still blocks replacement runlist submission.
+    world.engine.fail = None;
+    world.engine.fail_disable_channel = Some((ch_1_id, status::TIMEOUT));
     world.engine.take();
     assert!(world
         .node
@@ -8750,12 +8754,12 @@ fn pending_rollback_disable_guards_join_ce_scrub_and_rc_recovery() {
     {
         let c3 = world.node.classes.channels.channel(client, CH_3).unwrap();
         assert!(
-            c3.runlist_removal_pending && !c3.on_runlist && c3.bound,
-            "RC recovery with skipped runlist rebuild must keep CH_3 removal-pending and bound"
+            !c3.enabled && c3.runlist_removal_pending && !c3.on_runlist && c3.bound,
+            "RC recovery with skipped runlist rebuild must disable CH_3 yet keep it removal-pending and bound"
         );
     }
 
-    // Freeing CH_3 while disable still fails keeps its ChID and instance reserved as
+    // Freeing CH_3 while sibling disable still fails keeps its ChID and instance reserved as
     // `retire_pending` and MUST NOT free its instance or reuse `ch_3_id`.
     world.engine.take();
     assert_eq!(world.free(CH_3), 0);
@@ -8777,34 +8781,17 @@ fn pending_rollback_disable_guards_join_ce_scrub_and_rc_recovery() {
         "faulted CH_3's ChID must stay reserved until replacement runlist confirms"
     );
 
-    // Once sibling disable recovers, `recover_retired_channels` confirms CH_1's disable, submits
-    // the replacement runlist excluding `ch_3_id`, unbinds `ch_3_id`, and frees CH_3's instance!
-    world.engine.fail = None;
+    // Clear sibling disable failure, but inject a one-time `runlist-submit` failure first:
+    // CH_1's pending disable confirms, yet CH_3 MUST remain retired (no unbind/instance-free)
+    // until a subsequent retry successfully submits `runlist-submit rl=2`.
+    world.engine.fail_disable_channel = None;
+    world.engine.fail = Some(("runlist-submit", status::TIMEOUT));
     world.engine.take();
     world
         .node
         .classes
         .channels
         .recover_retired_channels(&mut world.engine, GPU);
-    let rc_dis = world
-        .engine
-        .log
-        .iter()
-        .position(|e| e == &format!("disable ch={ch_1_id:x}"))
-        .expect("retirement recovery must confirm CH_1 pending disable");
-    let rc_begin = world
-        .engine
-        .log
-        .iter()
-        .position(|e| e.starts_with("runlist-begin"))
-        .expect("retirement recovery must submit replacement runlist");
-    let rc_free = world
-        .engine
-        .log
-        .iter()
-        .position(|e| e.starts_with(&format!("instance-free ch={ch_3_id:x}")))
-        .expect("retirement recovery must free CH_3 instance after replacement runlist");
-    assert!(rc_dis < rc_begin && rc_begin < rc_free);
     assert!(
         !world
             .node
@@ -8812,7 +8799,182 @@ fn pending_rollback_disable_guards_join_ce_scrub_and_rc_recovery() {
             .channels
             .channel(client, CH_1)
             .unwrap()
-            .rollback_disable_pending
+            .rollback_disable_pending,
+        "CH_1 pending disable should confirm before runlist-submit attempt"
+    );
+    assert!(
+        !world
+            .engine
+            .log
+            .iter()
+            .any(|e| e == &format!("unbind ch={ch_3_id:x}")
+                || e.starts_with(&format!("instance-free ch={ch_3_id:x}"))),
+        "failed runlist-submit must keep CH_3 retired without unbind or instance-free: {:?}",
+        world.engine.log
+    );
+
+    // Retry once `runlist-submit` succeeds: `runlist-submit rl=2` MUST precede BOTH
+    // `unbind ch={ch_3_id:x}` and `instance-free ch={ch_3_id:x}`.
+    world.engine.fail = None;
+    world.engine.take();
+    world
+        .node
+        .classes
+        .channels
+        .recover_retired_channels(&mut world.engine, GPU);
+    let rc_submit = world
+        .engine
+        .log
+        .iter()
+        .position(|e| e == "runlist-submit rl=2")
+        .expect("retirement recovery must submit replacement runlist rl=2");
+    let rc_unbind = world
+        .engine
+        .log
+        .iter()
+        .position(|e| e == &format!("unbind ch={ch_3_id:x}"))
+        .expect("retirement recovery must unbind CH_3 after replacement runlist submit");
+    let rc_free = world
+        .engine
+        .log
+        .iter()
+        .position(|e| e.starts_with(&format!("instance-free ch={ch_3_id:x}")))
+        .expect("retirement recovery must free CH_3 instance after replacement runlist submit");
+    assert!(
+        rc_submit < rc_unbind && rc_submit < rc_free,
+        "runlist-submit rl=2 must precede both unbind and instance-free: {:?}",
+        world.engine.log
+    );
+}
+
+#[test]
+fn rc_recovery_on_retired_instance_does_not_corrupt_sibling_retired_preempt_records() {
+    let mut world = World::new();
+    let client = world.client;
+    const TSG_A: u32 = 0x5c00_2800;
+    const CH_A: u32 = 0x5c00_2801;
+    const CE_A: u32 = 0x5c00_2802;
+    const TSG_B: u32 = 0x5c00_2810;
+    const CH_B: u32 = 0x5c00_2811;
+    const CE_B: u32 = 0x5c00_2812;
+
+    // Schedule two distinct TSGs on runlist 2 (`TSG_A` with non-zero hw group_id and `TSG_B`).
+    assert_eq!(
+        world
+            .alloc(
+                DEVICE,
+                TSG_A,
+                channel::CLASS_GROUP,
+                &group_params(0, SPACE, channel::ENGINE_COPY0 + 2),
+            )
+            .0,
+        0
+    );
+    assert_eq!(
+        world
+            .channel(TSG_A, CH_A, &ChannelParams::workload(0, NOTIFIER, 0))
+            .0,
+        0
+    );
+    assert_eq!(
+        world
+            .alloc(CH_A, CE_A, channel::CLASS_COPY, &copy_params(0, 2))
+            .0,
+        0
+    );
+    assert_eq!(world.control(TSG_A, channel::CMD_SCHEDULE, &[1, 0, 0]).0, 0);
+
+    assert_eq!(
+        world
+            .alloc(
+                DEVICE,
+                TSG_B,
+                channel::CLASS_GROUP,
+                &group_params(0, SPACE, channel::ENGINE_COPY0 + 2),
+            )
+            .0,
+        0
+    );
+    assert_eq!(
+        world
+            .channel(TSG_B, CH_B, &ChannelParams::workload(1, NOTIFIER, 0))
+            .0,
+        0
+    );
+    assert_eq!(
+        world
+            .alloc(CH_B, CE_B, channel::CLASS_COPY, &copy_params(0, 2))
+            .0,
+        0
+    );
+    assert_eq!(world.control(TSG_B, channel::CMD_SCHEDULE, &[1, 0, 0]).0, 0);
+
+    let tsg_a_id = world.node.classes.channels.group(client, TSG_A).unwrap().id;
+    let tsg_b_id = world.node.classes.channels.group(client, TSG_B).unwrap().id;
+    assert_ne!(tsg_a_id, tsg_b_id);
+    let ch_b_inst = world
+        .node
+        .classes
+        .channels
+        .channel(client, CH_B)
+        .unwrap()
+        .instance
+        .address;
+    assert_ne!(tsg_b_id, 0, "CH_B must have non-zero saved TSG ID");
+
+    // Retire BOTH channels with `preempt` failing so each retired record has `client == 0,
+    // group == 0` AND its own distinct `pending_preempt_group` (`tsg_a_id` vs `tsg_b_id`).
+    world.engine.fail = Some(("preempt", status::TIMEOUT));
+    assert_eq!(world.free(CH_A), 0);
+    assert_eq!(world.free(CH_B), 0);
+
+    // Fault arrives on already-retired CH_B (`tsg_b_id != 0`) while preempt still fails: RC
+    // recovery must preempt `tsg_b_id` (not fallback 0) and MUST NOT overwrite retired CH_A's
+    // `pending_preempt_group` (`tsg_a_id`)!
+    world.engine.take();
+    let res = world
+        .node
+        .classes
+        .channels
+        .rc_recover_by_instance(&mut world.engine, &mut world.os, GPU, ch_b_inst, 31, 1)
+        .expect("RC recovery must locate retired instance");
+    assert_eq!(res.1, tsg_b_id, "must use retired channel's saved group_id");
+    assert!(
+        world
+            .engine
+            .log
+            .iter()
+            .any(|e| e.starts_with(&format!("preempt group={tsg_b_id:x} wait=1"))),
+        "RC on retired CH_B must preempt saved TSG {tsg_b_id:x}: {:?}",
+        world.engine.log
+    );
+
+    // Clear preempt failure and run `recover_retired_channels`: BOTH `tsg_a_id` AND `tsg_b_id`
+    // must be preempted cleanly before unbind/free (proving CH_A's saved group was preserved).
+    world.engine.fail = None;
+    world.engine.take();
+    world
+        .node
+        .classes
+        .channels
+        .recover_retired_channels(&mut world.engine, GPU);
+    assert!(
+        world
+            .engine
+            .log
+            .iter()
+            .any(|e| e.starts_with(&format!("preempt group={tsg_a_id:x} wait=1"))),
+        "retired CH_A must preserve its own pending_preempt_group tsg_a_id: {:?}",
+        world.engine.log
+    );
+    assert!(
+        world
+            .engine
+            .log
+            .iter()
+            .any(|e| e.starts_with(&format!("preempt group={tsg_b_id:x} wait=1"))),
+        "retired CH_B must still preempt tsg_b_id: {:?}",
+        world.engine.log
     );
 }
 

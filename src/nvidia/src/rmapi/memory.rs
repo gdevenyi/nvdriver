@@ -8129,138 +8129,135 @@ mod tests {
         check(&mut table, 1, 0x10);
     }
 
+    std::thread_local! {
+        static OOM_ACTIVE: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
+    }
+    struct OomAlloc;
+    struct OomSlots<T>(std::vec::Vec<Option<T>>);
+    struct OomVec<T>(std::vec::Vec<T>);
+
+    impl<T> crate::rmapi::slab::SlotStorage<T> for OomSlots<T> {
+        const EMPTY: Self = Self(std::vec::Vec::new());
+        fn as_slice(&self) -> &[Option<T>] {
+            self.0.as_slice()
+        }
+        fn as_mut_slice(&mut self) -> &mut [Option<T>] {
+            self.0.as_mut_slice()
+        }
+        fn push_none(&mut self) -> Option<usize> {
+            if OOM_ACTIVE.with(core::cell::Cell::get) {
+                return None;
+            }
+            let idx = self.0.len();
+            self.0.push(None);
+            Some(idx)
+        }
+    }
+    impl<T> crate::rmapi::slab::VecStorage<T> for OomVec<T> {
+        const EMPTY: Self = Self(std::vec::Vec::new());
+        fn as_slice(&self) -> &[T] {
+            self.0.as_slice()
+        }
+        fn as_mut_slice(&mut self) -> &mut [T] {
+            self.0.as_mut_slice()
+        }
+        fn capacity(&self) -> usize {
+            self.0.capacity()
+        }
+        fn clear(&mut self) {
+            self.0.clear();
+        }
+        fn try_reserve(&mut self, min_cap: usize) -> bool {
+            if self.0.capacity() >= min_cap {
+                return true;
+            }
+            if OOM_ACTIVE.with(core::cell::Cell::get) {
+                return false;
+            }
+            self.0
+                .try_reserve(min_cap.saturating_sub(self.0.len()))
+                .is_ok()
+        }
+        fn try_push(&mut self, value: T) -> bool {
+            if self.0.len() == self.0.capacity() && OOM_ACTIVE.with(core::cell::Cell::get) {
+                return false;
+            }
+            self.0.push(value);
+            true
+        }
+    }
+    impl RmAlloc for OomAlloc {
+        type Slots<T> = OomSlots<T>;
+        type Vec<T> = OomVec<T>;
+    }
+    struct TrackOs {
+        freed_tokens: std::vec::Vec<OsToken>,
+    }
+    impl OsMemory for TrackOs {
+        fn alloc_pages(
+            &mut self,
+            _: u32,
+            _: u64,
+            _: u64,
+            _: bool,
+            _: u32,
+            _: i32,
+        ) -> Result<OsToken, NvStatus> {
+            Err(status::NOT_SUPPORTED)
+        }
+        fn free_pages(&mut self, _: u32, pages: OsToken, _: u64, _: bool, _: u32) {
+            self.freed_tokens.push(pages);
+        }
+        fn kernel_map(&mut self, _: u32, _: OsToken, _: u64) -> Result<(), NvStatus> {
+            Err(status::NOT_SUPPORTED)
+        }
+        fn kernel_unmap(&mut self, _: u32, _: OsToken) {}
+        fn user_map(
+            &mut self,
+            _: OsToken,
+            _: u64,
+            _: u32,
+            _: u64,
+            _: u32,
+        ) -> Result<u64, NvStatus> {
+            Err(status::NOT_SUPPORTED)
+        }
+        fn user_unmap(&mut self, _: OsToken, _: u64) {}
+        fn match_offset(&mut self, _: OsToken, _: u64) -> Option<u64> {
+            None
+        }
+        fn add_context(&mut self, _: &MappingContext) -> NvStatus {
+            status::NOT_SUPPORTED
+        }
+        fn lock_user_pages(&mut self, _: u64, _: u64, _: bool) -> Result<OsToken, NvStatus> {
+            Err(status::NOT_SUPPORTED)
+        }
+        fn unlock_user_pages(&mut self, _: OsToken, _: u64, _: bool) {}
+        fn lookup_user_io(&mut self, _: u64, _: u64) -> NvStatus {
+            status::NOT_SUPPORTED
+        }
+        fn register_user_pages(
+            &mut self,
+            _: u32,
+            _: OsToken,
+            _: u64,
+            _: bool,
+        ) -> Result<OsToken, NvStatus> {
+            Err(status::NOT_SUPPORTED)
+        }
+        fn unregister_user_pages(&mut self, _: u32, _: OsToken, _: u64) {}
+        fn reserve_page_tables(&mut self, _: u32, _: u64, _: u64) -> NvStatus {
+            status::NOT_SUPPORTED
+        }
+        fn flush_gpu_cache(&mut self, _: u32) {}
+        fn map_video(&mut self, _: u32, _: u64, _: u64, _: i32) -> Result<u64, NvStatus> {
+            Err(status::NOT_SUPPORTED)
+        }
+        fn unmap_video(&mut self, _: u32, _: u64) {}
+    }
+
     #[test]
     fn infallible_quarantine_pin_holds_backing_under_oom_until_quiescence() {
-        use crate::rmapi::slab::{SlotStorage, VecStorage};
-        use core::cell::Cell;
-
-        std::thread_local! {
-            static OOM_ACTIVE: Cell<bool> = const { Cell::new(false) };
-        }
-        struct OomAlloc;
-        struct OomSlots<T>(std::vec::Vec<Option<T>>);
-        struct OomVec<T>(std::vec::Vec<T>);
-
-        impl<T> SlotStorage<T> for OomSlots<T> {
-            const EMPTY: Self = Self(std::vec::Vec::new());
-            fn as_slice(&self) -> &[Option<T>] {
-                self.0.as_slice()
-            }
-            fn as_mut_slice(&mut self) -> &mut [Option<T>] {
-                self.0.as_mut_slice()
-            }
-            fn push_none(&mut self) -> Option<usize> {
-                if OOM_ACTIVE.with(Cell::get) {
-                    return None;
-                }
-                let idx = self.0.len();
-                self.0.push(None);
-                Some(idx)
-            }
-        }
-        impl<T> VecStorage<T> for OomVec<T> {
-            const EMPTY: Self = Self(std::vec::Vec::new());
-            fn as_slice(&self) -> &[T] {
-                self.0.as_slice()
-            }
-            fn as_mut_slice(&mut self) -> &mut [T] {
-                self.0.as_mut_slice()
-            }
-            fn capacity(&self) -> usize {
-                self.0.capacity()
-            }
-            fn clear(&mut self) {
-                self.0.clear();
-            }
-            fn try_reserve(&mut self, min_cap: usize) -> bool {
-                if self.0.capacity() >= min_cap {
-                    return true;
-                }
-                if OOM_ACTIVE.with(Cell::get) {
-                    return false;
-                }
-                self.0
-                    .try_reserve(min_cap.saturating_sub(self.0.len()))
-                    .is_ok()
-            }
-            fn try_push(&mut self, value: T) -> bool {
-                if self.0.len() == self.0.capacity() && OOM_ACTIVE.with(Cell::get) {
-                    return false;
-                }
-                self.0.push(value);
-                true
-            }
-        }
-        impl RmAlloc for OomAlloc {
-            type Slots<T> = OomSlots<T>;
-            type Vec<T> = OomVec<T>;
-        }
-        struct TrackOs {
-            freed_tokens: std::vec::Vec<OsToken>,
-        }
-        impl OsMemory for TrackOs {
-            fn alloc_pages(
-                &mut self,
-                _: u32,
-                _: u64,
-                _: u64,
-                _: bool,
-                _: u32,
-                _: i32,
-            ) -> Result<OsToken, NvStatus> {
-                Err(status::NOT_SUPPORTED)
-            }
-            fn free_pages(&mut self, _: u32, pages: OsToken, _: u64, _: bool, _: u32) {
-                self.freed_tokens.push(pages);
-            }
-            fn kernel_map(&mut self, _: u32, _: OsToken, _: u64) -> Result<(), NvStatus> {
-                Err(status::NOT_SUPPORTED)
-            }
-            fn kernel_unmap(&mut self, _: u32, _: OsToken) {}
-            fn user_map(
-                &mut self,
-                _: OsToken,
-                _: u64,
-                _: u32,
-                _: u64,
-                _: u32,
-            ) -> Result<u64, NvStatus> {
-                Err(status::NOT_SUPPORTED)
-            }
-            fn user_unmap(&mut self, _: OsToken, _: u64) {}
-            fn match_offset(&mut self, _: OsToken, _: u64) -> Option<u64> {
-                None
-            }
-            fn add_context(&mut self, _: &MappingContext) -> NvStatus {
-                status::NOT_SUPPORTED
-            }
-            fn lock_user_pages(&mut self, _: u64, _: u64, _: bool) -> Result<OsToken, NvStatus> {
-                Err(status::NOT_SUPPORTED)
-            }
-            fn unlock_user_pages(&mut self, _: OsToken, _: u64, _: bool) {}
-            fn lookup_user_io(&mut self, _: u64, _: u64) -> NvStatus {
-                status::NOT_SUPPORTED
-            }
-            fn register_user_pages(
-                &mut self,
-                _: u32,
-                _: OsToken,
-                _: u64,
-                _: bool,
-            ) -> Result<OsToken, NvStatus> {
-                Err(status::NOT_SUPPORTED)
-            }
-            fn unregister_user_pages(&mut self, _: u32, _: OsToken, _: u64) {}
-            fn reserve_page_tables(&mut self, _: u32, _: u64, _: u64) -> NvStatus {
-                status::NOT_SUPPORTED
-            }
-            fn flush_gpu_cache(&mut self, _: u32) {}
-            fn map_video(&mut self, _: u32, _: u64, _: u64, _: i32) -> Result<u64, NvStatus> {
-                Err(status::NOT_SUPPORTED)
-            }
-            fn unmap_video(&mut self, _: u32, _: u64) {}
-        }
-
         let mut table: Table<OomAlloc> = Table::new();
         let gpu_id = 0x100;
         let sys_backing = Backing::System {
@@ -8372,136 +8369,6 @@ mod tests {
 
     #[test]
     fn inline_quarantine_and_sysmem_userd_orphan_coexist_infallibly_under_oom_in_both_orders() {
-        use crate::rmapi::slab::{SlotStorage, VecStorage};
-        use core::cell::Cell;
-
-        std::thread_local! {
-            static OOM_ACTIVE: Cell<bool> = const { Cell::new(false) };
-        }
-        struct OomAlloc;
-        struct OomSlots<T>(std::vec::Vec<Option<T>>);
-        struct OomVec<T>(std::vec::Vec<T>);
-
-        impl<T> SlotStorage<T> for OomSlots<T> {
-            const EMPTY: Self = Self(std::vec::Vec::new());
-            fn as_slice(&self) -> &[Option<T>] {
-                self.0.as_slice()
-            }
-            fn as_mut_slice(&mut self) -> &mut [Option<T>] {
-                self.0.as_mut_slice()
-            }
-            fn push_none(&mut self) -> Option<usize> {
-                if OOM_ACTIVE.with(Cell::get) {
-                    return None;
-                }
-                let idx = self.0.len();
-                self.0.push(None);
-                Some(idx)
-            }
-        }
-        impl<T> VecStorage<T> for OomVec<T> {
-            const EMPTY: Self = Self(std::vec::Vec::new());
-            fn as_slice(&self) -> &[T] {
-                self.0.as_slice()
-            }
-            fn as_mut_slice(&mut self) -> &mut [T] {
-                self.0.as_mut_slice()
-            }
-            fn capacity(&self) -> usize {
-                self.0.capacity()
-            }
-            fn clear(&mut self) {
-                self.0.clear();
-            }
-            fn try_reserve(&mut self, min_cap: usize) -> bool {
-                if self.0.capacity() >= min_cap {
-                    return true;
-                }
-                if OOM_ACTIVE.with(Cell::get) {
-                    return false;
-                }
-                self.0
-                    .try_reserve(min_cap.saturating_sub(self.0.len()))
-                    .is_ok()
-            }
-            fn try_push(&mut self, value: T) -> bool {
-                if self.0.len() == self.0.capacity() && OOM_ACTIVE.with(Cell::get) {
-                    return false;
-                }
-                self.0.push(value);
-                true
-            }
-        }
-        impl RmAlloc for OomAlloc {
-            type Slots<T> = OomSlots<T>;
-            type Vec<T> = OomVec<T>;
-        }
-        struct TrackOs {
-            freed_tokens: std::vec::Vec<OsToken>,
-        }
-        impl OsMemory for TrackOs {
-            fn alloc_pages(
-                &mut self,
-                _: u32,
-                _: u64,
-                _: u64,
-                _: bool,
-                _: u32,
-                _: i32,
-            ) -> Result<OsToken, NvStatus> {
-                Err(status::NOT_SUPPORTED)
-            }
-            fn free_pages(&mut self, _: u32, pages: OsToken, _: u64, _: bool, _: u32) {
-                self.freed_tokens.push(pages);
-            }
-            fn kernel_map(&mut self, _: u32, _: OsToken, _: u64) -> Result<(), NvStatus> {
-                Err(status::NOT_SUPPORTED)
-            }
-            fn kernel_unmap(&mut self, _: u32, _: OsToken) {}
-            fn user_map(
-                &mut self,
-                _: OsToken,
-                _: u64,
-                _: u32,
-                _: u64,
-                _: u32,
-            ) -> Result<u64, NvStatus> {
-                Err(status::NOT_SUPPORTED)
-            }
-            fn user_unmap(&mut self, _: OsToken, _: u64) {}
-            fn match_offset(&mut self, _: OsToken, _: u64) -> Option<u64> {
-                None
-            }
-            fn add_context(&mut self, _: &MappingContext) -> NvStatus {
-                status::NOT_SUPPORTED
-            }
-            fn lock_user_pages(&mut self, _: u64, _: u64, _: bool) -> Result<OsToken, NvStatus> {
-                Err(status::NOT_SUPPORTED)
-            }
-            fn unlock_user_pages(&mut self, _: OsToken, _: u64, _: bool) {}
-            fn lookup_user_io(&mut self, _: u64, _: u64) -> NvStatus {
-                status::NOT_SUPPORTED
-            }
-            fn register_user_pages(
-                &mut self,
-                _: u32,
-                _: OsToken,
-                _: u64,
-                _: bool,
-            ) -> Result<OsToken, NvStatus> {
-                Err(status::NOT_SUPPORTED)
-            }
-            fn unregister_user_pages(&mut self, _: u32, _: OsToken, _: u64) {}
-            fn reserve_page_tables(&mut self, _: u32, _: u64, _: u64) -> NvStatus {
-                status::NOT_SUPPORTED
-            }
-            fn flush_gpu_cache(&mut self, _: u32) {}
-            fn map_video(&mut self, _: u32, _: u64, _: u64, _: i32) -> Result<u64, NvStatus> {
-                Err(status::NOT_SUPPORTED)
-            }
-            fn unmap_video(&mut self, _: u32, _: u64) {}
-        }
-
         let make_sys = |handle: u32, gpu: u32, pages: OsToken| Object {
             client: 1,
             handle,
@@ -8593,72 +8460,6 @@ mod tests {
 
     #[test]
     fn uvm_live_mapping_pin_survives_rm_free_and_gpu_suspend_until_kept_tree_destroy() {
-        struct TrackOs {
-            freed_tokens: std::vec::Vec<OsToken>,
-        }
-        impl OsMemory for TrackOs {
-            fn alloc_pages(
-                &mut self,
-                _: u32,
-                _: u64,
-                _: u64,
-                _: bool,
-                _: u32,
-                _: i32,
-            ) -> Result<OsToken, NvStatus> {
-                Err(status::NOT_SUPPORTED)
-            }
-            fn free_pages(&mut self, _: u32, pages: OsToken, _: u64, _: bool, _: u32) {
-                self.freed_tokens.push(pages);
-            }
-            fn kernel_map(&mut self, _: u32, _: OsToken, _: u64) -> Result<(), NvStatus> {
-                Err(status::NOT_SUPPORTED)
-            }
-            fn kernel_unmap(&mut self, _: u32, _: OsToken) {}
-            fn user_map(
-                &mut self,
-                _: OsToken,
-                _: u64,
-                _: u32,
-                _: u64,
-                _: u32,
-            ) -> Result<u64, NvStatus> {
-                Err(status::NOT_SUPPORTED)
-            }
-            fn user_unmap(&mut self, _: OsToken, _: u64) {}
-            fn match_offset(&mut self, _: OsToken, _: u64) -> Option<u64> {
-                None
-            }
-            fn add_context(&mut self, _: &MappingContext) -> NvStatus {
-                status::NOT_SUPPORTED
-            }
-            fn lock_user_pages(&mut self, _: u64, _: u64, _: bool) -> Result<OsToken, NvStatus> {
-                Err(status::NOT_SUPPORTED)
-            }
-            fn unlock_user_pages(&mut self, _: OsToken, _: u64, _: bool) {}
-            fn lookup_user_io(&mut self, _: u64, _: u64) -> NvStatus {
-                status::NOT_SUPPORTED
-            }
-            fn register_user_pages(
-                &mut self,
-                _: u32,
-                _: OsToken,
-                _: u64,
-                _: bool,
-            ) -> Result<OsToken, NvStatus> {
-                Err(status::NOT_SUPPORTED)
-            }
-            fn unregister_user_pages(&mut self, _: u32, _: OsToken, _: u64) {}
-            fn reserve_page_tables(&mut self, _: u32, _: u64, _: u64) -> NvStatus {
-                status::NOT_SUPPORTED
-            }
-            fn flush_gpu_cache(&mut self, _: u32) {}
-            fn map_video(&mut self, _: u32, _: u64, _: u64, _: i32) -> Result<u64, NvStatus> {
-                Err(status::NOT_SUPPORTED)
-            }
-            fn unmap_video(&mut self, _: u32, _: u64) {}
-        }
-
         let mut table: Table = Table::new();
         let gpu_id = 0x300u32;
         let inc = 5u64;
@@ -8745,72 +8546,6 @@ mod tests {
 
     #[test]
     fn retiring_second_tree_with_distinct_pin_key_preserves_kept_tree_pins() {
-        struct TrackOs {
-            freed_tokens: std::vec::Vec<OsToken>,
-        }
-        impl OsMemory for TrackOs {
-            fn alloc_pages(
-                &mut self,
-                _: u32,
-                _: u64,
-                _: u64,
-                _: bool,
-                _: u32,
-                _: i32,
-            ) -> Result<OsToken, NvStatus> {
-                Err(status::NOT_SUPPORTED)
-            }
-            fn free_pages(&mut self, _: u32, pages: OsToken, _: u64, _: bool, _: u32) {
-                self.freed_tokens.push(pages);
-            }
-            fn kernel_map(&mut self, _: u32, _: OsToken, _: u64) -> Result<(), NvStatus> {
-                Err(status::NOT_SUPPORTED)
-            }
-            fn kernel_unmap(&mut self, _: u32, _: OsToken) {}
-            fn user_map(
-                &mut self,
-                _: OsToken,
-                _: u64,
-                _: u32,
-                _: u64,
-                _: u32,
-            ) -> Result<u64, NvStatus> {
-                Err(status::NOT_SUPPORTED)
-            }
-            fn user_unmap(&mut self, _: OsToken, _: u64) {}
-            fn match_offset(&mut self, _: OsToken, _: u64) -> Option<u64> {
-                None
-            }
-            fn add_context(&mut self, _: &MappingContext) -> NvStatus {
-                status::NOT_SUPPORTED
-            }
-            fn lock_user_pages(&mut self, _: u64, _: u64, _: bool) -> Result<OsToken, NvStatus> {
-                Err(status::NOT_SUPPORTED)
-            }
-            fn unlock_user_pages(&mut self, _: OsToken, _: u64, _: bool) {}
-            fn lookup_user_io(&mut self, _: u64, _: u64) -> NvStatus {
-                status::NOT_SUPPORTED
-            }
-            fn register_user_pages(
-                &mut self,
-                _: u32,
-                _: OsToken,
-                _: u64,
-                _: bool,
-            ) -> Result<OsToken, NvStatus> {
-                Err(status::NOT_SUPPORTED)
-            }
-            fn unregister_user_pages(&mut self, _: u32, _: OsToken, _: u64) {}
-            fn reserve_page_tables(&mut self, _: u32, _: u64, _: u64) -> NvStatus {
-                status::NOT_SUPPORTED
-            }
-            fn flush_gpu_cache(&mut self, _: u32) {}
-            fn map_video(&mut self, _: u32, _: u64, _: u64, _: i32) -> Result<u64, NvStatus> {
-                Err(status::NOT_SUPPORTED)
-            }
-            fn unmap_video(&mut self, _: u32, _: u64) {}
-        }
-
         let mut table: Table = Table::new();
         let gpu_id = 0x300u32;
         let inc = 42u64;
@@ -8956,136 +8691,6 @@ mod tests {
 
     #[test]
     fn interior_split_oom_keeps_live_tails_pinned_across_quiescence() {
-        use crate::rmapi::slab::{SlotStorage, VecStorage};
-        use core::cell::Cell;
-
-        std::thread_local! {
-            static SPLIT_OOM_ACTIVE: Cell<bool> = const { Cell::new(false) };
-        }
-        struct OomAlloc;
-        struct OomSlots<T>(std::vec::Vec<Option<T>>);
-        struct OomVec<T>(std::vec::Vec<T>);
-
-        impl<T> SlotStorage<T> for OomSlots<T> {
-            const EMPTY: Self = Self(std::vec::Vec::new());
-            fn as_slice(&self) -> &[Option<T>] {
-                self.0.as_slice()
-            }
-            fn as_mut_slice(&mut self) -> &mut [Option<T>] {
-                self.0.as_mut_slice()
-            }
-            fn push_none(&mut self) -> Option<usize> {
-                if SPLIT_OOM_ACTIVE.with(Cell::get) {
-                    return None;
-                }
-                let idx = self.0.len();
-                self.0.push(None);
-                Some(idx)
-            }
-        }
-        impl<T> VecStorage<T> for OomVec<T> {
-            const EMPTY: Self = Self(std::vec::Vec::new());
-            fn as_slice(&self) -> &[T] {
-                self.0.as_slice()
-            }
-            fn as_mut_slice(&mut self) -> &mut [T] {
-                self.0.as_mut_slice()
-            }
-            fn capacity(&self) -> usize {
-                self.0.capacity()
-            }
-            fn clear(&mut self) {
-                self.0.clear();
-            }
-            fn try_reserve(&mut self, min_cap: usize) -> bool {
-                if self.0.capacity() >= min_cap {
-                    return true;
-                }
-                if SPLIT_OOM_ACTIVE.with(Cell::get) {
-                    return false;
-                }
-                self.0
-                    .try_reserve(min_cap.saturating_sub(self.0.len()))
-                    .is_ok()
-            }
-            fn try_push(&mut self, value: T) -> bool {
-                if self.0.len() == self.0.capacity() && SPLIT_OOM_ACTIVE.with(Cell::get) {
-                    return false;
-                }
-                self.0.push(value);
-                true
-            }
-        }
-        impl RmAlloc for OomAlloc {
-            type Slots<T> = OomSlots<T>;
-            type Vec<T> = OomVec<T>;
-        }
-        struct TrackOs {
-            freed_tokens: std::vec::Vec<OsToken>,
-        }
-        impl OsMemory for TrackOs {
-            fn alloc_pages(
-                &mut self,
-                _: u32,
-                _: u64,
-                _: u64,
-                _: bool,
-                _: u32,
-                _: i32,
-            ) -> Result<OsToken, NvStatus> {
-                Err(status::NOT_SUPPORTED)
-            }
-            fn free_pages(&mut self, _: u32, pages: OsToken, _: u64, _: bool, _: u32) {
-                self.freed_tokens.push(pages);
-            }
-            fn kernel_map(&mut self, _: u32, _: OsToken, _: u64) -> Result<(), NvStatus> {
-                Err(status::NOT_SUPPORTED)
-            }
-            fn kernel_unmap(&mut self, _: u32, _: OsToken) {}
-            fn user_map(
-                &mut self,
-                _: OsToken,
-                _: u64,
-                _: u32,
-                _: u64,
-                _: u32,
-            ) -> Result<u64, NvStatus> {
-                Err(status::NOT_SUPPORTED)
-            }
-            fn user_unmap(&mut self, _: OsToken, _: u64) {}
-            fn match_offset(&mut self, _: OsToken, _: u64) -> Option<u64> {
-                None
-            }
-            fn add_context(&mut self, _: &MappingContext) -> NvStatus {
-                status::NOT_SUPPORTED
-            }
-            fn lock_user_pages(&mut self, _: u64, _: u64, _: bool) -> Result<OsToken, NvStatus> {
-                Err(status::NOT_SUPPORTED)
-            }
-            fn unlock_user_pages(&mut self, _: OsToken, _: u64, _: bool) {}
-            fn lookup_user_io(&mut self, _: u64, _: u64) -> NvStatus {
-                status::NOT_SUPPORTED
-            }
-            fn register_user_pages(
-                &mut self,
-                _: u32,
-                _: OsToken,
-                _: u64,
-                _: bool,
-            ) -> Result<OsToken, NvStatus> {
-                Err(status::NOT_SUPPORTED)
-            }
-            fn unregister_user_pages(&mut self, _: u32, _: OsToken, _: u64) {}
-            fn reserve_page_tables(&mut self, _: u32, _: u64, _: u64) -> NvStatus {
-                status::NOT_SUPPORTED
-            }
-            fn flush_gpu_cache(&mut self, _: u32) {}
-            fn map_video(&mut self, _: u32, _: u64, _: u64, _: i32) -> Result<u64, NvStatus> {
-                Err(status::NOT_SUPPORTED)
-            }
-            fn unmap_video(&mut self, _: u32, _: u64) {}
-        }
-
         let gpu_id = 5u32;
         let inc = 17u64;
         let tree_key = 0x5500_0001u64;
@@ -9107,7 +8712,7 @@ mod tests {
             duped: false,
         };
 
-        SPLIT_OOM_ACTIVE.with(|f| f.set(false));
+        OOM_ACTIVE.with(|f| f.set(false));
         let mut table: Table<OomAlloc> = Table::new();
         table.insert(obj).unwrap();
 
@@ -9131,7 +8736,7 @@ mod tests {
         // Pre-reserve ONLY 1 slot for the interior unmap `[0x1000_1000, 0x1000_2000)` and trigger
         // OOM so allocating the second tail slot fails.
         let unmap_res = table.reserve_dma_quarantine_pins(1).unwrap();
-        SPLIT_OOM_ACTIVE.with(|f| f.set(true));
+        OOM_ACTIVE.with(|f| f.set(true));
         table.quarantine_uvm_live_range_or_pin(
             gpu_id,
             inc,
@@ -9144,7 +8749,7 @@ mod tests {
             None,
             unmap_res,
         );
-        SPLIT_OOM_ACTIVE.with(|f| f.set(false));
+        OOM_ACTIVE.with(|f| f.set(false));
 
         // GPU quiescence MUST NOT drop the original pin because its left/right tail PTEs remain
         // live and valid; only retiring the VA space (or confirmed unmap) may release `pages`.

@@ -64,6 +64,7 @@ unsafe extern "C" {
     fn nv_rs_dma_context_close(ctx: *mut c_void) -> i32;
     fn nv_rs_dma_context_force_close(ctx: *mut c_void, freed: *mut u32) -> i32;
     fn nv_rs_dma_context_leaked(ctx: *mut c_void);
+    fn nv_rs_dma_context_abandon_pci(ctx: *mut c_void) -> i32;
     fn nv_rs_dma_allocate(
         ctx: *mut c_void,
         bytes: u64,
@@ -300,6 +301,16 @@ impl LinuxDma {
     pub fn close_in_place(&mut self) -> Result<(), BackendError> {
         let context = self.context()?;
         status(unsafe { nv_rs_dma_context_close(context) })?;
+        self.context = None;
+        Ok(())
+    }
+    /// Quarantines a PCI-owned DMA context: keeps all live allocations mapped in
+    /// physical memory while dropping the `nv_rs_pci` lease after verifying
+    /// PCIe DMA quiescence so unbind/rmmod can release BAR0 cleanly (#739).
+    /// Returns `Err` and retains the context handle if quiescence fails.
+    pub fn abandon_pci(&mut self) -> Result<(), BackendError> {
+        let context = self.context()?;
+        status(unsafe { nv_rs_dma_context_abandon_pci(context) })?;
         self.context = None;
         Ok(())
     }

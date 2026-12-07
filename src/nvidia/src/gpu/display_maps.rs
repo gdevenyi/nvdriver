@@ -50,6 +50,10 @@ pub struct KernelMap {
     /// The RM object was allocated as a notifier (`NVOS32_TYPE_NOTIFIER`), which
     /// is the explicit registration that authorises display completion writes.
     pub notifier: bool,
+    /// Monotonic registration id. Retirement followed by a remap of the same
+    /// `(owner, client, memory, va)` gets a new id, so a completion edge that
+    /// cached the old mapping cannot write into the replacement.
+    pub generation: u64,
 }
 
 impl KernelMap {
@@ -63,6 +67,7 @@ impl KernelMap {
         map_len: 0,
         object_len: 0,
         notifier: false,
+        generation: 0,
     };
 
     /// A confirmed display notification surface: the RM memory object itself
@@ -80,6 +85,7 @@ impl KernelMap {
 /// Fixed-capacity table of kernel mappings, keyed by object identity.
 pub struct KernelMaps<const SLOTS: usize> {
     maps: [KernelMap; SLOTS],
+    next_generation: u64,
 }
 
 impl<const SLOTS: usize> KernelMaps<SLOTS> {
@@ -87,6 +93,7 @@ impl<const SLOTS: usize> KernelMaps<SLOTS> {
     pub const fn new() -> Self {
         Self {
             maps: [KernelMap::EMPTY; SLOTS],
+            next_generation: 1,
         }
     }
 }
@@ -95,6 +102,7 @@ impl<const SLOTS: usize> Default for KernelMaps<SLOTS> {
     fn default() -> Self {
         Self {
             maps: [KernelMap::EMPTY; SLOTS],
+            next_generation: 1,
         }
     }
 }
@@ -117,6 +125,8 @@ impl<const SLOTS: usize> KernelMaps<SLOTS> {
         if memory == 0 || va == 0 {
             return false;
         }
+        let generation = self.next_generation;
+        self.next_generation = self.next_generation.wrapping_add(1).max(1);
         let fresh = KernelMap {
             active: true,
             owner,
@@ -127,6 +137,7 @@ impl<const SLOTS: usize> KernelMaps<SLOTS> {
             map_len,
             object_len,
             notifier,
+            generation,
         };
         let replace = self.maps.iter().position(|m| {
             m.active && m.owner == owner && m.client == client && m.memory == memory && m.va == va
@@ -181,6 +192,98 @@ impl<const SLOTS: usize> KernelMaps<SLOTS> {
                 f(m.va);
             }
         }
+    }
+
+    /// The first confirmed notification surface owned by `client`, if any.
+    pub fn first_notifier(&self, client: u32) -> Option<KernelMap> {
+        self.maps
+            .iter()
+            .copied()
+            .find(|m| m.client == client && m.is_notify_surface())
+    }
+
+    /// Visits exactly one confirmed notification surface owned by `client`.
+    /// The emulated engine has no channel-to-surface binding (that needs the
+    /// notifier method stream), so it must not write every qualifying surface.
+    pub fn publish_client(&self, client: u32, mut f: impl FnMut(u64)) {
+        if let Some(m) = self
+            .maps
+            .iter()
+            .find(|m| m.client == client && m.is_notify_surface())
+        {
+            f(m.va);
+        }
+    }
+
+    /// True when `(owner, client, memory)` names a confirmed notifier surface.
+    pub fn is_notifier_mapping(&self, owner: u64, client: u32, memory: u32) -> bool {
+        self.maps.iter().any(|m| {
+            m.active
+                && m.owner == owner
+                && m.client == client
+                && m.memory == memory
+                && m.is_notify_surface()
+        })
+    }
+
+    /// True when `(owner, client, memory, va, generation)` names the exact
+    /// confirmed notifier surface a pending edge cached. A remap of the same
+    /// identity has a different generation and does not match.
+    pub fn is_notifier_generation(
+        &self,
+        owner: u64,
+        client: u32,
+        memory: u32,
+        va: u64,
+        generation: u64,
+    ) -> bool {
+        generation != 0
+            && self.maps.iter().any(|m| {
+                m.active
+                    && m.owner == owner
+                    && m.client == client
+                    && m.memory == memory
+                    && m.va == va
+                    && m.generation == generation
+                    && m.is_notify_surface()
+            })
+    }
+
+    /// True when `(owner, client, memory, va)` names a confirmed notifier surface.
+    pub fn is_notifier_va(&self, owner: u64, client: u32, memory: u32, va: u64) -> bool {
+        self.maps.iter().any(|m| {
+            m.active
+                && m.owner == owner
+                && m.client == client
+                && m.memory == memory
+                && m.va == va
+                && m.is_notify_surface()
+        })
+    }
+
+    /// Retires every mapping created through `owner` (file lifetime).
+    pub fn retire_owner(&mut self, owner: u64) -> usize {
+        let mut retired = 0usize;
+        for m in self.maps.iter_mut() {
+            if m.active && m.owner == owner {
+                *m = KernelMap::EMPTY;
+                retired += 1;
+            }
+        }
+        retired
+    }
+
+    /// Retires every mapping owned by `client` when its root is freed. Returns
+    /// the number of records dropped.
+    pub fn retire_client(&mut self, client: u32) -> usize {
+        let mut retired = 0usize;
+        for m in self.maps.iter_mut() {
+            if m.active && m.client == client {
+                *m = KernelMap::EMPTY;
+                retired += 1;
+            }
+        }
+        retired
     }
 
     /// Number of confirmed notification surfaces currently registered.
@@ -320,6 +423,41 @@ mod tests {
         // The object's free retires what is left.
         assert_eq!(maps.retire(OWNER, 0x1000, 7), 1);
         assert_eq!(maps.notifier_count(), 0);
+    }
+
+    #[test]
+    fn remapped_surface_has_a_new_generation() {
+        let mut maps: KernelMaps<8> = KernelMaps::default();
+        let va = 0x1000_2000;
+        assert!(maps.register(
+            OWNER,
+            0x1000,
+            0,
+            7,
+            va,
+            NOTIFY_SURFACE_BYTES,
+            NOTIFY_SURFACE_BYTES,
+            true
+        ));
+        let first = maps.get(va).expect("registered").generation;
+        assert!(maps.is_notifier_generation(OWNER, 0x1000, 7, va, first));
+        assert_eq!(maps.retire(OWNER, 0x1000, 7), 1);
+        assert!(!maps.is_notifier_generation(OWNER, 0x1000, 7, va, first));
+        // The same identity registered again must not validate the old edge.
+        assert!(maps.register(
+            OWNER,
+            0x1000,
+            0,
+            7,
+            va,
+            NOTIFY_SURFACE_BYTES,
+            NOTIFY_SURFACE_BYTES,
+            true
+        ));
+        let second = maps.get(va).expect("re-registered").generation;
+        assert_ne!(first, second);
+        assert!(!maps.is_notifier_generation(OWNER, 0x1000, 7, va, first));
+        assert!(maps.is_notifier_generation(OWNER, 0x1000, 7, va, second));
     }
 
     #[test]

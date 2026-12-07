@@ -2005,6 +2005,11 @@ pub(crate) unsafe fn set_vaspace_page_directory_full(
 /// Cross-node lookup of a `0xc36f` channel object for `/dev/nvidia-rs-uvm`.
 /// Returns `Ok((runlist_id, group_id, chid, inst_addr, gr_ctx_vram, gr_ctx_size))` or an
 /// RM error status (e.g. `INVALID_CHANNEL`, `NV_ERR_TIMEOUT` on pending CE retirement).
+///
+/// # Safety
+/// Caller MUST hold `nv_rs_rmapi_node_lock` (acquired directly by callers such as
+/// `nv_rs_uvm_iface_retain_channel` and by `uvm_node.c` around native UVM ioctls) because
+/// `gr_context_buffer_for_group` may invoke mutable `RunlistOwner` scrubber recovery.
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) unsafe fn lookup_channel(
     client: u32,
@@ -2778,6 +2783,12 @@ pub(crate) unsafe fn activate_legacy_runtime(
                 if (ecc_ctl >> 20) != 0xbad && ecc_ctl != u32::MAX {
                     facts.ecc_enabled = (ecc_ctl & 1) != 0;
                 }
+            }
+            if facts.is_gp100() && facts.pci_device_id >> 16 == 0x15f8 {
+                use nv_rs_core::rmapi::gpu::gp100_pdi_from_fuses;
+                facts.gp100_pdi = try_rd(0x2_1344)
+                    .zip(try_rd(0x2_1358))
+                    .and_then(|(low, high)| gp100_pdi_from_fuses(low, high));
             }
             refresh_live_fb_geometry(facts, &rd);
             populate_live_inforom(pci, &mut facts.props);

@@ -2123,33 +2123,55 @@ static int nv_rs_pm_do_resume(struct device *dev)
 #endif
     pci_set_master(pdev);
     nv_rs_rmapi_runtime_userd_ready(gpu_id, true);
-    if ((flags & NV_RS_PM_RESUME_RESTART_RUNTIME) && nv_rs_runtime_engines()) {
-        struct nv_rs_pci *lease = nv_rs_gpu_owner_pci_get(owner);
-        nv_rs_gpu_owner_pm_resume_enter(owner);
-        if (lease)
-            nv_rs_pci_pm_resume_enter(lease);
-        error = nv_rs_gpu_owner_runtime_start(owner);
-        if (lease) {
-            nv_rs_pci_pm_resume_leave(lease);
-            nv_rs_pci_put(lease);
-        }
-        nv_rs_gpu_owner_pm_resume_leave(owner);
-        if (error) {
-            dev_err(dev, "runtime engine bring-up failed on PM resume (%d)\n", error);
-            pci_clear_master(pdev);
-            pci_disable_device(pdev);
-            nv_rs_gpu_pm_resume_fail(gpu);
-            return -EIO;
-        }
-    }
+    {
+        bool restarted_runtime = false;
 
-    nv_rs_gpu_pm_resume_finish(gpu);
-    if (READ_ONCE(dev->power.runtime_error) != 0 ||
-        nv_rs_gpu_owner_rpm_recovery_needed(owner)) {
-        __pm_runtime_disable(dev, false);
-        if (pm_runtime_set_active(dev) == 0)
-            nv_rs_gpu_owner_clear_rpm_recovery(owner);
-        pm_runtime_enable(dev);
+        if ((flags & NV_RS_PM_RESUME_RESTART_RUNTIME) && nv_rs_runtime_engines()) {
+            struct nv_rs_pci *lease = nv_rs_gpu_owner_pci_get(owner);
+            nv_rs_gpu_owner_pm_resume_enter(owner);
+            if (lease)
+                nv_rs_pci_pm_resume_enter(lease);
+            error = nv_rs_gpu_owner_runtime_start(owner);
+            if (lease) {
+                nv_rs_pci_pm_resume_leave(lease);
+                nv_rs_pci_put(lease);
+            }
+            nv_rs_gpu_owner_pm_resume_leave(owner);
+            if (error) {
+                dev_err(dev, "runtime engine bring-up failed on PM resume (%d)\n", error);
+                nv_rs_rmapi_revoke_runtime_userd(gpu_id, false);
+                pci_clear_master(pdev);
+                pci_disable_device(pdev);
+                nv_rs_gpu_pm_resume_fail(gpu);
+                return -EIO;
+            }
+            restarted_runtime = true;
+        }
+
+        if (READ_ONCE(dev->power.runtime_error) != 0 ||
+            nv_rs_gpu_owner_rpm_recovery_needed(owner)) {
+            __pm_runtime_disable(dev, false);
+            error = pm_runtime_set_active(dev);
+            if (!error) {
+                nv_rs_gpu_pm_resume_finish(gpu);
+                nv_rs_gpu_owner_clear_rpm_recovery(owner);
+                pm_runtime_enable(dev);
+            } else {
+                dev_err(dev,
+                        "pm_runtime_set_active failed during system PM resume (%d); rolling back\n",
+                        error);
+                if (restarted_runtime)
+                    nv_rs_gpu_owner_runtime_stop(owner);
+                nv_rs_rmapi_revoke_runtime_userd(gpu_id, false);
+                pci_clear_master(pdev);
+                pci_disable_device(pdev);
+                nv_rs_gpu_pm_resume_fail(gpu);
+                pm_runtime_enable(dev);
+                return -EIO;
+            }
+        } else {
+            nv_rs_gpu_pm_resume_finish(gpu);
+        }
     }
     /* Notify modeset after GPU and runtime engines are restored (nv.c:4590). */
     nv_rs_modeset_notify_resume(gpu_id);

@@ -38,6 +38,8 @@ static inline struct device *nv_rs_pci_device(struct nv_rs_pci *p){return &p->de
 static inline bool nv_rs_pci_is_removed(struct nv_rs_pci *p){return p->removed;}
 static inline int nv_rs_pci_dma_acquire(struct nv_rs_pci *p,unsigned bits){if(bits<32||bits>64)return -EINVAL;if(p->removed)return -ENODEV;if(p->dma_users&&p->bits!=bits)return -EBUSY;p->bits=bits;p->mask=DMA_BIT_MASK(bits);p->dev.coherent_dma_mask=p->mask;p->dma_users++;return 0;}
 static inline void nv_rs_pci_dma_release(struct nv_rs_pci *p){assert(p->dma_users);p->dma_users--;}
+static int mock_quiesce_error;
+static inline int nv_rs_pci_quiesce_dma(struct nv_rs_pci *p){if(!p)return -EINVAL;if(p->removed)return -ENODEV;return mock_quiesce_error;}
 static unsigned mock_live_allocations,mock_alloc_calls,mock_free_calls,mock_device_barriers,mock_cpu_barriers;
 static bool mock_alloc_failure,mock_remove_during_allocate;
 static unsigned mock_alloc_fail_at;

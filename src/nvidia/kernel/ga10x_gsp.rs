@@ -3412,6 +3412,18 @@ impl Ga10xGsp {
             pending_hbm_baseline: self.ga100_hbm_baseline,
         }
     }
+
+    pub(crate) fn abandon_dma_pci(&mut self) -> bool {
+        if !self.dma_open {
+            return true;
+        }
+        if self.dma.abandon_pci().is_ok() {
+            self.dma_open = false;
+            true
+        } else {
+            false
+        }
+    }
 }
 
 /// Outcome of `Ga10xGsp::fini()` returned to teardown/boot error paths.
@@ -3497,7 +3509,9 @@ pub(crate) fn boot(pci: *mut c_void) -> Result<Heap<Ga10xGsp>, (i32, bool, u32)>
         let fini = g.fini();
         let dma_leaked = !fini.dma_closed;
         if dma_leaked {
-            // system memory kept on purpose (the falcons were not confirmed stopped): leak the state
+            // System memory kept on purpose (falcons were not confirmed stopped),
+            // but release the PCI lease so unbind/rmmod frees BAR0 (#739).
+            g.abandon_dma_pci();
             let _ = h.into_raw();
         }
         return Err((e, dma_leaked, fini.pending_hbm_baseline));

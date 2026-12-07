@@ -509,6 +509,13 @@ impl Backend for Mock {
     }
     fn semaphore_pool_unmap_user(&mut self, base: u64, token: u64) -> Result<(), Unavailable> {
         self.log.push(format!("pool_unmap_user {base:x} {token:x}"));
+        if self
+            .trees
+            .iter()
+            .any(|t| t.token == token && t.hold.keeps_memory())
+        {
+            return Err(Unavailable("va-space-held"));
+        }
         if let Some(tree) = self.tree(token) {
             tree.pool_bases.retain(|&b| b != base);
         }
@@ -586,6 +593,11 @@ impl Backend for Mock {
             self.log.push(format!("pool_free {base:x}"));
             Ok(false)
         }
+    }
+    fn is_gpu_va_space_held(&self, gpu_va_space: u64) -> bool {
+        self.trees
+            .iter()
+            .any(|t| t.token == gpu_va_space && t.hold.keeps_memory())
     }
     fn semaphore_pool_retention_on_va_space(
         &self,
@@ -7760,4 +7772,39 @@ fn detached_kept_tree_does_not_retain_later_pools_and_detach_respects_backend_he
         "retiring kept tree 0x102 must free retained pool 0x3b00_0000: {log_retire_b:?}"
     );
     assert!(mock.retained_pools.is_empty());
+
+    // Part 3: Live-only backend-held detach (no `RetainedSemaphorePool` entries on the VaSpace):
+    // a GPU whose backend tree transitioned to `TreeHold::Unstopped` without core `unstopped_gpus`
+    // while owning ONLY a live semaphore pool MUST detach cleanly via `keep_gpu_va_space`,
+    // MUST NOT call `pool_unmap_user`, and MUST keep the live pool mapping intact on the kept tree.
+    let (mut file2, mut mock2) = ready();
+    assert_eq!(pool(&mut file2, &mut mock2, 0x3c00_0000, 0x1000, &[], 0), 0);
+    assert!(mock2.tree(0x101).unwrap().pool_bases.contains(&0x3c00_0000));
+    mock2.tree(0x101).unwrap().hold = TreeHold::Unstopped;
+    mock2.taken();
+    assert_eq!(
+        call(
+            &mut file2,
+            &mut mock2,
+            ioctl::UVM_UNREGISTER_GPU_VASPACE,
+            &[(0, &UUID_A)]
+        )
+        .0,
+        0
+    );
+    let log_live_only = mock2.taken();
+    assert!(
+        !log_live_only
+            .iter()
+            .any(|e| e.starts_with("pool_unmap_user ")),
+        "live-only backend-Held detach must not unmap live semaphore pool: {log_live_only:?}"
+    );
+    assert!(
+        log_live_only.iter().any(|e| e == "keep_gpu_va_space 101"),
+        "live-only backend-Held detach must call keep_gpu_va_space: {log_live_only:?}"
+    );
+    assert!(
+        mock2.tree(0x101).unwrap().pool_bases.contains(&0x3c00_0000),
+        "live-only backend-Held detach must leave pool mapping intact on kept tree"
+    );
 }

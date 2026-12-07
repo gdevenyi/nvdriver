@@ -2650,6 +2650,10 @@ impl Backend for KernelUvmBackend {
         Ok(retained_on_attached)
     }
 
+    fn is_gpu_va_space_held(&self, gpu_va_space: u64) -> bool {
+        find_tree(gpu_va_space).is_some_and(|t| t.hold.keeps_memory())
+    }
+
     fn semaphore_pool_retention_on_va_space(
         &self,
         base: u64,

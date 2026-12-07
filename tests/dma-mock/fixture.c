@@ -86,4 +86,34 @@ static void atomic_compare_exchange_contract(void)
  CHECK(atomic64_cmpxchg(&value, INT64_MIN, INT64_MAX)==INT64_MIN);
  CHECK(atomic64_read(&value)==INT64_MAX);
 }
-int main(void){atomic_compare_exchange_contract();init();lifecycle();failures();cross_context();cpu_copy();shared_words();forced_close();platform_device();capacity_and_generation();CHECK(device.refs==1&&device.dma_users==0&&mock_live_allocations==0);printf("DMA actual C adapter fixture: %u checks passed; allocations=%u frees=%u\n",assertions,mock_alloc_calls,mock_free_calls);return 0;}
+static void abandon_pci_on_quarantine(void)
+{
+ struct nv_rs_dma_context *c=NULL;struct nv_rs_dma_backing b;struct nv_rs_dma_mapping m;
+ unsigned int before=mock_live_allocations;
+ CHECK(nv_rs_dma_context_create(&device,32,&c)==0);
+ CHECK(device.refs==2&&device.dma_users==1);
+ CHECK(nv_rs_dma_allocate(c,4096,4096,&b)==0);
+ CHECK(nv_rs_dma_map(c,&b,&m)==0);
+ /* If PCIe DMA quiescence fails, abandon_pci must fail closed and retain the PCI lease. */
+ mock_quiesce_error=-ETIMEDOUT;
+ CHECK(nv_rs_dma_context_abandon_pci(c)==-ETIMEDOUT);
+ CHECK(device.refs==2&&device.dma_users==1&&c->pci==&device&&!c->pci_abandoned);
+ CHECK(mock_live_allocations==before+1);
+ /* Once PCIe DMA quiescence succeeds, abandoning the PCI lease keeps allocations live while dropping device.refs/dma_users (#739). */
+ mock_quiesce_error=0;
+ CHECK(nv_rs_dma_context_abandon_pci(c)==0);
+ CHECK(device.refs==1&&device.dma_users==0&&c->pci==NULL&&c->pci_abandoned);
+ CHECK(mock_live_allocations==before+1);
+ /* Idempotent second call must not underflow refs; abandonment is terminal for all DMA operations. */
+ CHECK(nv_rs_dma_context_abandon_pci(c)==0);
+ CHECK(device.refs==1&&device.dma_users==0);
+ { struct nv_rs_dma_backing b2; unsigned int freed=0;
+   CHECK(nv_rs_dma_allocate(c,4096,4096,&b2)==-ENODEV);
+   CHECK(nv_rs_dma_unmap(c,&b,&m)==-ENODEV);
+   CHECK(nv_rs_dma_release(c,&b)==-ENODEV);
+   CHECK(nv_rs_dma_context_force_close(c,&freed)==-ENODEV);
+   CHECK(nv_rs_dma_context_close(c)==-EBUSY);
+ }
+ CHECK(device.refs==1&&device.dma_users==0&&mock_live_allocations==before+1);
+}
+int main(void){atomic_compare_exchange_contract();init();lifecycle();failures();cross_context();cpu_copy();shared_words();forced_close();platform_device();CHECK(device.refs==1&&device.dma_users==0&&mock_live_allocations==0);abandon_pci_on_quarantine();capacity_and_generation();CHECK(device.refs==1&&device.dma_users==0&&mock_live_allocations==1);printf("DMA actual C adapter fixture: %u checks passed; allocations=%u frees=%u\n",assertions,mock_alloc_calls,mock_free_calls);return 0;}

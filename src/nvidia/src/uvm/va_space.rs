@@ -509,6 +509,12 @@ pub trait Backend {
     /// Returns `Ok(true)` when the pool was retained on at least one still-attached (non-kept)
     /// GPU VA space so the caller keeps the VA span reserved until resolved.
     fn semaphore_pool_free(&mut self, base: u64) -> Result<bool, Unavailable>;
+    /// Returns `true` when the backend's page tree for `gpu_va_space` is already held
+    /// (`TreeHold::Unstopped` or `TreeHold::Kept`), e.g. after an earlier unconfirmed unmap
+    /// invalidation, so detach keeps the tree whole without unmapping live or retained pools.
+    fn is_gpu_va_space_held(&self, _gpu_va_space: u64) -> bool {
+        false
+    }
     /// Classifies why `gpu_va_space` still has a retained semaphore pool pending at `base`
     /// (`Held` vs `PendingUnmap`, or `None`).
     fn semaphore_pool_retention_on_va_space(
@@ -1656,11 +1662,11 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
             self.pin_maps_for_kept_va_space(backend, gpu, token)?;
         }
         self.unmap_maps_within(backend, gpu, (!unstopped).then_some(token), 0, u64::MAX)?;
-        let mut keep = ((self.unstopped_gpus | self.uncertain_cleanup_gpus) >> gpu) & 1 != 0;
+        let mut keep = ((self.unstopped_gpus | self.uncertain_cleanup_gpus) >> gpu) & 1 != 0
+            || backend.is_gpu_va_space_held(token);
         // A backend tree can transition to `TreeHold::Unstopped` on an earlier failed unmap
-        // without setting either core hold bit. Check retained semaphore pools up front so we
-        // never unmap earlier ranges (SkedReflected / live SemaphorePool) or a `Held` retained
-        // pool before marking the VA space to be kept whole.
+        // without setting either core hold bit. Check both backend hold state above and retained
+        // semaphore pools up front so detach never unmaps live or retained pools on a held tree.
         if !keep {
             for range in self.ranges.iter().take(self.range_count).flatten() {
                 if let RangeKind::RetainedSemaphorePool {
