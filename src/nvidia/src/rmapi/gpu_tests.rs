@@ -1284,6 +1284,55 @@ fn try_compute_gpu_uuid_from_fuses_rejects_failed_or_sentinel_reads() {
     );
 }
 
+/// `0x20800102` indices 0x23/0x24 (GPU PDI) on a Tesla P100 PCIe 16 GB: stock 580.178.04 prints
+/// the value of BAR0 0x21358 (low 16 bits) and 0x21344 [O]. Without the words, and on every
+/// other board and chip, the answer stays the first six bytes of the GPU UUID.
+#[test]
+fn gp100_pdi_comes_from_the_fuse_words_other_chips_unchanged() {
+    // Made-up fuse words.
+    assert_eq!(
+        gp100_pdi_from_fuses(0x89ab_cdef, 0x0000_4567),
+        Some(0x4567_89ab_cdef)
+    );
+    assert_eq!(gp100_pdi_from_fuses(0xbadf_1100, 0x0000_4567), None);
+    assert_eq!(gp100_pdi_from_fuses(0x89ab_cdef, u32::MAX), None);
+    assert_eq!(gp100_pdi_from_fuses(0x89ab_cdef, 0x0001_4567), None);
+    let info = |sub: &mut Gp100Subdevice| {
+        let mut params = std::vec![0u8; 564];
+        params[0..4].copy_from_slice(&2u32.to_le_bytes());
+        params[4..8].copy_from_slice(&0x23u32.to_le_bytes());
+        params[12..16].copy_from_slice(&0x24u32.to_le_bytes());
+        assert_eq!(sub.control(0x2080_0102, &mut params), status::OK.0);
+        params
+    };
+    let uuid = [
+        0x10, 0x32, 0x54, 0x76, 0x98, 0xba, 0xdc, 0xfe, 1, 2, 3, 4, 5, 6, 7, 8,
+    ];
+    let mut p100 = Gp100Subdevice::new();
+    p100.facts().uuid = uuid;
+    let before = info(&mut p100);
+    assert_eq!((word(&before, 8), word(&before, 16)), (0x7654_3210, 0xba98));
+    p100.facts().gp100_pdi = Some(0x4567_89ab_cdef);
+    let after = info(&mut p100);
+    assert_eq!((word(&after, 8), word(&after, 16)), (0x89ab_cdef, 0x4567));
+    p100.facts().gp100_pdi = None;
+    assert_eq!(info(&mut p100), before);
+    // The 12 GB P100 board, GV100, GP102 and GP104 keep their bytes even with a PDI in their
+    // facts.
+    for (boot0, pci) in [
+        (0x1300_00a1, 0x15f7_10de),
+        (0x1400_00a1, 0x1db5_10de),
+        (0x1320_00a1, 0x1b06_10de),
+        (0x1340_00a1, 0x1b80_10de),
+    ] {
+        let mut other = Gp100Subdevice::with_chip(boot0, pci);
+        other.facts().uuid = uuid;
+        let before = info(&mut other);
+        other.facts().gp100_pdi = Some(0x4567_89ab_cdef);
+        assert_eq!(info(&mut other), before, "boot0 {boot0:#x}");
+    }
+}
+
 #[test]
 fn nv50_p2p_alloc_and_free_matches_nv049876rm() {
     use crate::rmapi::client::UserWrites;
@@ -1851,6 +1900,18 @@ fn ecc_status_not_supported_when_vbios_ecc_gate_is_clear() {
 /// Where the gate is unset (`None`, e.g. GV100, which does not read it here), set with bit 0
 /// (`Some(true)`), or the GPU is virtual, the prior reply is kept.
 #[test]
+fn ecc_status_not_supported_when_ecc_is_disabled() {
+    // GA102 consumer board: ECC not enabled and the VBIOS gate is not a
+    // positive capability. Stock answers 0x56, not an all-zero OK.
+    let (st, reply) = ecc_status_reply(0x1720_00a1, 0x2204, |f| {
+        f.ecc_enabled = false;
+        f.vbios_ecc_capable = None;
+    });
+    assert_eq!(st, 0x56);
+    assert!(reply.iter().all(|&b| b == 0));
+}
+
+#[test]
 fn ecc_status_keeps_prior_reply_without_a_clear_vbios_ecc_gate() {
     let units = [0x00usize, 0x28, 0x78, 0xa0, 0xc8, 0xf0];
     // GV100 with ECC on: six unit records `0x00010101`.
@@ -1915,7 +1976,7 @@ fn gp100_pcie_16gb_ecc_status_flags_units_0_1_3_7_8() {
         assert_eq!(word(&reply, off), 0x0001_0101);
     }
     let (st, reply) = gp100(0x15f8, false);
-    assert_eq!(st, 0);
+    assert_eq!(st, status::NOT_SUPPORTED.0);
     assert!(flagged(&reply).is_empty());
 
     let prior = [0x00, 0x28, 0x78, 0xa0, 0xc8, 0xf0];
@@ -10927,6 +10988,125 @@ mod pr10_tests {
     }
 
     #[test]
+    fn rusd_no_buffer_alloc_and_poll_control() {
+        let mut node = Box::new(Node::new());
+        let gpu_id = 0x1082u32;
+        node.gpus.add(ga106(0, gpu_id)).unwrap();
+        node.gpu_open(0).unwrap();
+        let who = caller(82, false, 1);
+        let mut os = TestOs::default();
+        let mut eng = TestEngine::active();
+        let cl = root(&mut node, &who);
+        let (st, dev) = alloc(&mut node, &who, cl, CLASS_DEVICE, &device_block(cl));
+        assert_eq!(st, 0);
+        let (st, sub) = alloc(&mut node, &who, dev, CLASS_SUBDEVICE, &[0; 4]);
+        assert_eq!(st, 0);
+
+        let polled = 0xde02u32;
+        for (handle, mask) in [(0xde01, 0u64), (polled, 1)] {
+            assert_eq!(
+                alloc_with(
+                    &mut node,
+                    &mut os,
+                    &mut eng,
+                    who,
+                    cl,
+                    sub,
+                    handle,
+                    memory::CLASS_USER_SHARED_DATA,
+                    &mut mask.to_le_bytes(),
+                ),
+                0
+            );
+            assert_eq!(node.classes.memory.find(cl, handle).unwrap().size, 0x4000);
+        }
+        assert!(eng.rusd_polls.is_empty());
+
+        let mut ctrl_top = [0u8; 32];
+        ctrl_top[0..4].copy_from_slice(&cl.to_le_bytes());
+        ctrl_top[4..8].copy_from_slice(&polled.to_le_bytes());
+        ctrl_top[8..12].copy_from_slice(&ctrl_ext10::CMD_CLS_00DE_0001.to_le_bytes());
+        ctrl_top[16..24].copy_from_slice(&0x7ffe_2000u64.to_le_bytes());
+        ctrl_top[24..28].copy_from_slice(&8u32.to_le_bytes());
+        assert_eq!(
+            run_escape(
+                &mut node,
+                &mut os,
+                &mut eng,
+                who,
+                escape::RM_CONTROL,
+                &mut ctrl_top,
+                &mut 2u64.to_le_bytes(),
+            ),
+            0
+        );
+        assert!(eng.rusd_polls.is_empty());
+
+        let mut free_top = [0u8; 16];
+        free_top[0..4].copy_from_slice(&cl.to_le_bytes());
+        free_top[4..8].copy_from_slice(&sub.to_le_bytes());
+        free_top[8..12].copy_from_slice(&polled.to_le_bytes());
+        assert_eq!(
+            run_escape(
+                &mut node,
+                &mut os,
+                &mut eng,
+                who,
+                escape::RM_FREE,
+                &mut free_top,
+                &mut []
+            ),
+            0
+        );
+        assert!(eng.rusd_polls.is_empty());
+    }
+
+    /// Forced entry-slab insert failure must free the sysmem pages (0xde fallback and 0x3e).
+    #[test]
+    fn sysmem_entry_insert_failure_frees_pages() {
+        let mut node = Box::new(Node::new());
+        let gpu_id = 0x1083u32;
+        node.gpus.add(ga106(0, gpu_id)).unwrap();
+        node.gpu_open(0).unwrap();
+        let who = caller(83, false, 1);
+        let mut os = TestOs::default();
+        let mut eng = TestEngine::active();
+        let cl = root(&mut node, &who);
+        let (st, dev) = alloc(&mut node, &who, cl, CLASS_DEVICE, &device_block(cl));
+        assert_eq!(st, 0);
+        let (st, sub) = alloc(&mut node, &who, dev, CLASS_SUBDEVICE, &[0; 4]);
+        assert_eq!(st, 0);
+
+        let mut sys_p = [0u8; memory::PARAMS];
+        sys_p[0..4].copy_from_slice(&1u32.to_le_bytes());
+        sys_p[24..28].copy_from_slice(&(1u32 << 25).to_le_bytes());
+        sys_p[64..72].copy_from_slice(&0x2000u64.to_le_bytes());
+        for (class, handle, parent, params) in [
+            (
+                memory::CLASS_USER_SHARED_DATA,
+                0xde11,
+                sub,
+                &mut 0u64.to_le_bytes()[..],
+            ),
+            (memory::CLASS_SYSTEM, 0x3e11, dev, &mut sys_p[..]),
+        ] {
+            node.classes.fail_entry_insert = true;
+            let st = alloc_with(
+                &mut node, &mut os, &mut eng, who, cl, parent, handle, class, params,
+            );
+            node.classes.fail_entry_insert = false;
+            assert_eq!(st, status::INSUFFICIENT_RESOURCES.0);
+            assert!(node.classes.memory.find(cl, handle).is_none());
+            let token = 0x1000_0000 + os.next_token;
+            assert!(
+                os.freed_pages.contains(&token),
+                "leaked pages {token:#x}: freed {:?}",
+                os.freed_pages
+            );
+        }
+    }
+
+    #[test]
     fn user_shared_data_00de_shared_backing_read_only_and_poll_mask_union() {
         let mut node = Box::new(Node::new());
         let gpu_id = 0x1062u32;
@@ -12509,7 +12689,7 @@ mod pr10_tests {
     }
 
     #[test]
-    fn r2_compr_any_fallback_rusd_fail_closed_and_oversized_unmap_clamp() {
+    fn r2_compr_any_fallback_rusd_synthetic_buffer_and_oversized_unmap_clamp() {
         let mut node = Box::new(Node::new());
         let gpu_id = 0x1082u32;
         node.gpus.add(ga106(0, gpu_id)).unwrap();
@@ -12612,9 +12792,9 @@ mod pr10_tests {
         );
         assert!(node.classes.memory.find(cl, 0x4012).is_none());
 
-        // R2-T13: CLASS_USER_SHARED_DATA (`0x00de`) with zero initial mask fails closed on an
-        // active engine when `user_shared_data_backing` is `None`, while succeeding with synthetic
-        // pages on `NoEngine`.
+        // R2-T13: A live engine with no shared RUSD buffer gets a zeroed per-object buffer
+        // (pre-#702 behaviour); the kernel live engine never supplies one, and NOT_SUPPORTED made
+        // cuInit fail.
         let mut rusd_p = [0u8; 8];
         assert_eq!(
             alloc_with(
@@ -12628,9 +12808,10 @@ mod pr10_tests {
                 memory::CLASS_USER_SHARED_DATA,
                 &mut rusd_p,
             ),
-            status::NOT_SUPPORTED.0
+            0
         );
-        assert!(node.classes.memory.find(cl, 0xde10).is_none());
+        assert!(node.classes.memory.find(cl, 0xde10).is_some());
+        assert!(eng.rusd_polls.is_empty());
         let mut no_eng = NoEngine;
         assert_eq!(
             alloc_with(

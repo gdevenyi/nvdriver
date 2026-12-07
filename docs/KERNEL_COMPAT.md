@@ -35,6 +35,7 @@ Where stock NVIDIA `580.178.04` avoids `#if LINUX_VERSION_CODE` guards altogethe
 | `dma_fence_ops.use_64bit_seqno` → `dma_fence_init64` | declaration in `dma-fence.h` (**6.17**) | `nvidia-drm/nvidia_rs_drm.c` (via `NV_RS_HAVE_DMA_FENCE_INIT64` from `kernel-open/compat_probes.mk`) |
 | `DRM_PLANE_HELPER_NO_SCALING` → `DRM_PLANE_NO_SCALING` | `#ifndef DRM_PLANE_NO_SCALING` (**6.1**) | `nvidia-drm/nvidia_rs_drm.c` |
 | `platform_driver.remove` (`int` → `void`) | **6.11** | `nvidia/platform_driver.c` |
+| `CONFIG_FW_LOADER_COMPRESS` (XZ only) → `CONFIG_FW_LOADER_COMPRESS_XZ` / `_ZSTD` | **5.19** | `ga10x_adapter.c` (`nv_rs_firmware_installed`: which compressed firmware suffixes `ga10x_gsp_rm=auto` accepts) |
 | `struct file::f_count` → `f_ref` / `file_ref_get()` | **6.13** (or `NV_RS_HAVE_FILE_REF` from `kernel-open/compat_probes.mk` for distro backports) | `nvidia/rmapi_plat_io.h` |
 | `dma_buf_move_notify` → `dma_buf_invalidate_mappings` | declaration in `dma-buf.h` (7.x) | `dmabuf_p2p.c` (via `NV_RS_HAVE_DMABUF_INVALIDATE_MAPPINGS` from `kernel-open/compat_probes.mk`) |
 | `file->f_count` → `get_file_active()` | declaration in `fs.h` (6.8+, required on 6.12+ `file_ref_t f_ref`) | `dmabuf_p2p.c` (via `NV_RS_HAVE_GET_FILE_ACTIVE` from `kernel-open/compat_probes.mk`) |

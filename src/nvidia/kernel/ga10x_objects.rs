@@ -356,6 +356,18 @@ impl SysPool {
             0,
         );
     }
+
+    pub fn abandon_pci(&mut self) -> bool {
+        if !self.open {
+            return true;
+        }
+        if self.dma.abandon_pci().is_ok() {
+            self.open = false;
+            true
+        } else {
+            false
+        }
+    }
     #[inline(never)]
     pub fn close(&mut self) {
         if !self.open {
@@ -934,6 +946,13 @@ pub(crate) fn tsg_alloc(
     let (ic, is) = (g.mem.info.client, g.mem.info.subdevice);
     let st = g.rm_control(ic, is, 0x2080_2a08, &mut size)?;
     let size = u32::from_le_bytes(size);
+    crate::gsp_route::trace(
+        b"tsg: method buffer size query (object, status, size)\0",
+        object,
+        st,
+        size,
+        0,
+    );
     if st != 0 || size == 0 || size > 0x4_0000 {
         return Ok(if st != 0 { st } else { ST_INVALID_STATE });
     }
@@ -945,6 +964,13 @@ pub(crate) fn tsg_alloc(
         let _ = fw::wr32(params, 4, 0);
     }
     let st = g.rm_alloc(client, parent, object, 0xa06c, params)?;
+    crate::gsp_route::trace(
+        b"tsg: GSP-RM alloc (object, status, params bytes, engineType)\0",
+        object,
+        st,
+        params.len() as u32,
+        fw::rd32(params, 12).unwrap_or(0),
+    );
     if st != 0 {
         return Ok(st);
     }
@@ -995,6 +1021,13 @@ pub(crate) fn tsg_alloc(
         fw::wr32(&mut p, 0x50, 2).map_err(e)?;
         r = g.rm_control(client, object, 0xa06c_010a, &mut p);
     }
+    crate::gsp_route::trace(
+        b"tsg: promote method buffers (object, status, errno, size)\0",
+        object,
+        r.unwrap_or(0),
+        r.err().unwrap_or(0) as u32,
+        size,
+    );
     match r {
         Ok(0) => Ok(0),
         other => {
@@ -1058,8 +1091,8 @@ pub(crate) fn ctxshare_alloc(
     Ok(st)
 }
 
-/// `AMPERE_CHANNEL_GPFIFO_A` (`NV_CHANNEL_ALLOC_PARAMS`, 0x170 bytes): the user's part up to `hObjectEccError`
-/// (0x90) as given; the ChID ours, pinned through flags `USERD_INDEX_PAGE_FIXED` (21) with page (20:12) = ChID / 8
+/// `AMPERE_CHANNEL_GPFIFO_A` (`NV_CHANNEL_ALLOC_PARAMS`: 0x170 bytes on 580, 0x178 on 615, offsets from
+/// [`channel_layout`]): the user's part up to `hObjectEccError` as given; the ChID ours, pinned through flags `USERD_INDEX_PAGE_FIXED` (21) with page (20:12) = ChID / 8
 /// and index (10:8) = ChID % 8; `PRIVILEGED_CHANNEL` (5) set only for a process with CAP_SYS_ADMIN, as NVIDIA's
 /// kernel side does (the caller's bit is ignored); a 4 KiB instance block in video memory with RAMFC its first
 /// 0x200 bytes; USERD and the error notifier at their physical addresses; the group's method buffer of the
@@ -1101,9 +1134,12 @@ pub(crate) fn channel_alloc(
         .position(|c| c.handle == 0)
         .ok_or(ENOSPC)?;
     let chid = g.objs.free_chid(CHID_MIN).ok_or(ENOSPC)? as u32;
-    let mut pb = crate::ga10x_mem::params(0x170)?;
-    let p = &mut pb.get()[..0x170];
-    fw::copy(&mut p[..0x90], user);
+    let l = channel_layout(g);
+    let mut pb = crate::ga10x_mem::params(l.bytes)?;
+    let p = &mut pb.get()[..l.bytes];
+    fw::zero(p);
+    let n = l.user_end.min(user.len());
+    fw::copy(&mut p[..n], &user[..n]);
     let mut flags = fw::rd32(p, 0x14).unwrap_or(0);
     let rq = (flags >> 4) & 1;
     // Clear USERD_INDEX_PAGE_FIXED/VALUE (21:12), USERD_INDEX_FIXED/VALUE (11:8), PRIVILEGED (5).
@@ -1140,7 +1176,7 @@ pub(crate) fn channel_alloc(
                 return Ok(if st != 0 { st } else { ST_INVALID_STATE });
             }
             let m = g.sys.alloc(u64::from(sz))?;
-            let eng = fw::rd32(p, 0x80).unwrap_or(0);
+            let eng = fw::rd32(p, l.engine_type).unwrap_or(0);
             let implicit_tsg = 0x5a00_0000u32 | (chid & 0xfff);
             (m, sz, m, implicit_tsg, eng)
         }
@@ -1156,22 +1192,27 @@ pub(crate) fn channel_alloc(
     };
     let e = |_| EINVAL;
     fw::wr32(p, 0x14, flags).map_err(e)?;
-    fw::wr32(p, 0x84, 0).map_err(e)?;
-    put_memdesc(p, 0x90, inst, 0x1000, 2, 1)?; // instanceMem
-    put_memdesc(p, 0xa8, userd_pa, 0x200, 2, 1)?; // userdMem
-    put_memdesc(p, 0xc0, inst, 0x200, 2, 1)?; // ramfcMem
-    put_memdesc(p, 0xd8, mthd_pa, u64::from(mthd_size), 1, 0)?; // mthdbufMem
+    fw::wr32(p, l.cid, 0).map_err(e)?;
+    put_memdesc(p, l.instance_mem, inst, 0x1000, 2, 1)?;
+    put_memdesc(p, l.userd_mem, userd_pa, 0x200, 2, 1)?;
+    put_memdesc(p, l.ramfc_mem, inst, 0x200, 2, 1)?;
+    put_memdesc(p, l.mthdbuf_mem, mthd_pa, u64::from(mthd_size), 1, 0)?;
     if phys_tsg != 0 {
-        fw::wr32(p, 0xf0, phys_tsg).map_err(e)?; // hPhysChannelGroup
+        fw::wr32(p, l.h_phys_channel_group, phys_tsg).map_err(e)?;
     }
     if err_pa != 0 {
         let (ap, cache) = if err_vram { (2, 1) } else { (1, 0) };
         let desc_sz = if err_size != 0 { err_size } else { 0x1000 };
-        put_memdesc(p, 0xf8, err_pa, desc_sz, ap, cache)?; // errorNotifierMem
+        put_memdesc(p, l.error_notifier_mem, err_pa, desc_sz, ap, cache)?;
     }
     let notifier = if err_pa != 0 { 3u32 } else { 1 };
-    fw::wr32(p, 0xf4, u32::from(admin) | notifier << 2 | 1 << 4).map_err(e)?;
-    fw::wr32(p, 0x128, unsafe { nv_rs_os_tgid() }).map_err(e)?;
+    fw::wr32(
+        p,
+        l.internal_flags,
+        u32::from(admin) | notifier << 2 | 1 << 4,
+    )
+    .map_err(e)?;
+    fw::wr32(p, l.process_id, unsafe { nv_rs_os_tgid() }).map_err(e)?;
     let st = match g.rm_alloc(client, parent, object, class, p) {
         Ok(st) => st,
         Err(err) => {
@@ -1235,15 +1276,25 @@ pub(crate) fn channel_alloc(
         c.err_size = if err_pa != 0 { err_size } else { 0 };
         c.notif_index = 1;
         c.userd_pa = userd_pa;
-        c.userd_mem = fw::rd32(user, 0x20).unwrap_or(0);
+        c.userd_mem = fw::rd32(user, l.h_userd_memory).unwrap_or(0);
         c.err_mem = if err_pa != 0 { err_mem } else { 0 };
         c.privileged = admin;
     }
     g.objs.chid_set(chid as usize, true);
-    if user.len() >= 0x88 {
-        fw::wr32(user, 0x84, chid).map_err(e)?;
+    if user.len() >= l.cid + 4 {
+        fw::wr32(user, l.cid, chid).map_err(e)?;
     }
     Ok(0)
+}
+
+/// The `NV_CHANNEL_ALLOC_PARAMS` layout GSP-RM speaks (and the client sent): 615.71.09's with `ga10x_gsp_rm=615`.
+pub(crate) fn channel_layout(g: &Ga10xGpu) -> nv_rs_core::gpu::gsp_gmc::rm_layout::ChannelAlloc {
+    use nv_rs_core::gpu::gsp_gmc::rm_layout::{channel_alloc, CHANNEL_ALLOC_580};
+    if g.gmc() {
+        channel_alloc()
+    } else {
+        CHANNEL_ALLOC_580
+    }
 }
 
 // ---- GR contexts ----
@@ -1513,7 +1564,8 @@ fn golden_run(
     g.mem.tlb_invalidate(0)?;
     // the channel (as NVIDIA's: GPFIFO none, 0x20 entries, flags PAGE_FIXED + ChID, PRIVILEGED; engine GR0)
     {
-        let p = &mut pb.get()[..0x170];
+        let l = channel_layout(g);
+        let p = &mut pb.get()[..l.bytes];
         fw::zero(p);
         let e = |_| EINVAL;
         fw::wr32(p, 0x10, 0x20).map_err(e)?;
@@ -1524,14 +1576,14 @@ fn golden_run(
         )
         .map_err(e)?;
         fw::wr32(p, 0x1c, GOLD_VAS).map_err(e)?;
-        fw::wr32(p, 0x80, 1).map_err(e)?;
-        put_memdesc(p, 0x90, inst, 0x1000, 2, 1)?;
-        put_memdesc(p, 0xa8, userd, 0x200, 2, 1)?;
-        put_memdesc(p, 0xc0, inst, 0x200, 2, 1)?;
-        put_memdesc(p, 0xd8, mthd, mthd_size, 1, 0)?;
-        fw::wr32(p, 0xf0, GOLD_GROUP).map_err(e)?;
-        fw::wr32(p, 0xf4, 0x16).map_err(e)?; // PRIVILEGE KERNEL, notifiers NONE
-        fw::wr32(p, 0x128, unsafe { nv_rs_os_tgid() }).map_err(e)?;
+        fw::wr32(p, l.engine_type, 1).map_err(e)?;
+        put_memdesc(p, l.instance_mem, inst, 0x1000, 2, 1)?;
+        put_memdesc(p, l.userd_mem, userd, 0x200, 2, 1)?;
+        put_memdesc(p, l.ramfc_mem, inst, 0x200, 2, 1)?;
+        put_memdesc(p, l.mthdbuf_mem, mthd, mthd_size, 1, 0)?;
+        fw::wr32(p, l.h_phys_channel_group, GOLD_GROUP).map_err(e)?;
+        fw::wr32(p, l.internal_flags, 0x16).map_err(e)?; // PRIVILEGE KERNEL, notifiers NONE
+        fw::wr32(p, l.process_id, unsafe { nv_rs_os_tgid() }).map_err(e)?;
         let st = g.rm_alloc(GOLD_CLIENT, GOLD_DEVICE, GOLD_CHAN, chan_class, p)?;
         ga10x_gsp::note(
             g.pci,
@@ -2308,7 +2360,7 @@ pub(crate) fn bind_channel(
 
 /// Controls whose answer NVIDIA's kernel side shapes from GSP-RM's: `NV2080_CTRL_CMD_GPU_GET_ENGINES_V2`
 /// (0x20800170: only the engines it exposes) and `NV2080_CTRL_CMD_CE_GET_ALL_CAPS` (0x20802a0a: the exposed CEs
-/// present, the first two non-GR CEs given SYSMEM_READ and SYSMEM_WRITE).
+/// present, under 580 the first two non-GR CEs given SYSMEM_READ and SYSMEM_WRITE).
 #[inline(never)]
 pub(crate) fn kernel_view(g: &mut Ga10xGpu, cmd: u32, p: &mut [u8]) {
     if g.mem.info.engine_caps[0] == 0 {
@@ -2348,11 +2400,15 @@ pub(crate) fn kernel_view(g: &mut Ga10xGpu, cmd: u32, p: &mut [u8]) {
                 }
             }
         }
-        if let Some(i) = rd {
-            p[2 * i] |= 0x04; // SYSMEM_READ
-        }
-        if let Some(i) = wr {
-            p[2 * i] |= 0x08; // SYSMEM_WRITE
+        // 615: `kceAssignCeCaps_GP100` (AD10x) adds the NVLink caps, SYSMEM_READ/WRITE among them, only with a
+        // KernelNvlink, which this board has not; stock answers e2 for the async CEs [O]
+        if !g.gmc() {
+            if let Some(i) = rd {
+                p[2 * i] |= 0x04; // SYSMEM_READ
+            }
+            if let Some(i) = wr {
+                p[2 * i] |= 0x08; // SYSMEM_WRITE
+            }
         }
         let _ = fw::wr64(p, 0x80, present);
     }

@@ -36,6 +36,7 @@ struct nv_rs_dma_slot {
 struct nv_rs_dma_context {
     struct device *device;
     struct nv_rs_pci *pci;
+    bool pci_abandoned;
     struct mutex lock;
     u64 mask;
     struct nv_rs_dma_slot slots[NV_RS_DMA_SLOTS];
@@ -68,7 +69,7 @@ static void context_release_owner(struct device *dev, struct nv_rs_pci *pci)
 }
 static bool context_removed(const struct nv_rs_dma_context *ctx)
 {
-    return ctx->pci && nv_rs_pci_is_removed(ctx->pci);
+    return ctx->pci_abandoned || (ctx->pci && nv_rs_pci_is_removed(ctx->pci));
 }
 /* Consumes the owner reference on failure. */
 static int context_init(struct device *dev, struct nv_rs_pci *pci, unsigned int bits,
@@ -110,7 +111,8 @@ static void context_destroy(struct nv_rs_dma_context *ctx)
 #ifndef NV_RS_DMA_HOST_FIXTURE
     mutex_destroy(&ctx->lock);
 #endif
-    context_release_owner(ctx->device, ctx->pci);
+    if (!ctx->pci_abandoned)
+        context_release_owner(ctx->device, ctx->pci);
     kfree(ctx);
 }
 int nv_rs_dma_context_create(struct nv_rs_pci *pci, unsigned int bits,
@@ -150,6 +152,10 @@ int nv_rs_dma_context_force_close(struct nv_rs_dma_context *ctx, unsigned int *f
     unsigned int i, count = 0;
     if (!ctx) return -EINVAL;
     mutex_lock(&ctx->lock);
+    if (ctx->pci_abandoned) {
+        mutex_unlock(&ctx->lock);
+        return -ENODEV;
+    }
     for (i = 0; i < NV_RS_DMA_SLOTS; ++i) {
         struct nv_rs_dma_slot *s = &ctx->slots[i];
         if (!s->cpu) continue;
@@ -174,10 +180,51 @@ unsigned int nv_rs_dma_context_live(struct nv_rs_dma_context *ctx)
 }
 void nv_rs_dma_context_leaked(struct nv_rs_dma_context *ctx)
 {
+    bool abandoned;
     if (!ctx) return;
+    mutex_lock(&ctx->lock);
+    abandoned = ctx->pci_abandoned;
+    mutex_unlock(&ctx->lock);
+    if (abandoned) return;
     dev_warn(ctx->device,
              "nvidia_rs: a DMA context was dropped open with %u allocations; its memory and its device reference are kept\n",
              nv_rs_dma_context_live(ctx));
+}
+int nv_rs_dma_context_abandon_pci(struct nv_rs_dma_context *ctx)
+{
+    struct nv_rs_pci *pci;
+    unsigned int i, live = 0;
+    int quiesce_err;
+    if (!ctx) return -EINVAL;
+    mutex_lock(&ctx->lock);
+    for (i = 0; i < NV_RS_DMA_SLOTS; ++i)
+        if (ctx->slots[i].cpu) ++live;
+    pci = ctx->pci;
+    if (!pci) {
+        mutex_unlock(&ctx->lock);
+        return 0;
+    }
+    /* Verify PCIe DMA quiescence (bus master cleared + pending transactions
+     * drained) before releasing the PCI lease. If quiescence cannot be
+     * verified, fail closed and keep the PCI lease so BAR0 cannot pass to a
+     * new owner while the device may still be mastering DMA. */
+    quiesce_err = nv_rs_pci_quiesce_dma(pci);
+    if (quiesce_err != 0 && quiesce_err != -ENODEV) {
+        mutex_unlock(&ctx->lock);
+        dev_warn(ctx->device,
+                 "nvidia_rs: quarantined DMA context retaining %u allocations; PCIe DMA quiesce failed, keeping PCI lease\n",
+                 live);
+        return quiesce_err;
+    }
+    ctx->pci = NULL;
+    ctx->pci_abandoned = true;
+    mutex_unlock(&ctx->lock);
+    dev_warn(ctx->device,
+             "nvidia_rs: quarantined DMA context retaining %u allocations; DMA quiesced, releasing PCI lease\n",
+             live);
+    nv_rs_pci_dma_release(pci);
+    nv_rs_pci_put(pci);
+    return 0;
 }
 static struct nv_rs_dma_slot *lookup(struct nv_rs_dma_context *ctx,
                                      const struct nv_rs_dma_backing *backing)
@@ -280,7 +327,9 @@ int nv_rs_dma_unmap(struct nv_rs_dma_context *ctx, const struct nv_rs_dma_backin
 {
     struct nv_rs_dma_slot *s;
     if (!ctx) return -EINVAL;
-    mutex_lock(&ctx->lock); s = lookup(ctx, b);
+    mutex_lock(&ctx->lock);
+    if (ctx->pci_abandoned) { mutex_unlock(&ctx->lock); return -ENODEV; }
+    s = lookup(ctx, b);
     if (!s || !s->mapped || !mapping_matches(s, mapping)) {
         mutex_unlock(&ctx->lock); return -EINVAL;
     }
@@ -293,7 +342,9 @@ int nv_rs_dma_release(struct nv_rs_dma_context *ctx, const struct nv_rs_dma_back
 {
     struct nv_rs_dma_slot *s;
     if (!ctx) return -EINVAL;
-    mutex_lock(&ctx->lock); s = lookup(ctx, b);
+    mutex_lock(&ctx->lock);
+    if (ctx->pci_abandoned) { mutex_unlock(&ctx->lock); return -ENODEV; }
+    s = lookup(ctx, b);
     if (!s || s->mapped) { mutex_unlock(&ctx->lock); return s ? -EBUSY : -EINVAL; }
     dma_free_coherent(ctx->device, s->allocated, s->cpu, s->dma);
     memset(s, 0, sizeof(*s)); mutex_unlock(&ctx->lock); return 0;

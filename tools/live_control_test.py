@@ -48,8 +48,11 @@ def expected_default_version():
     p = pathlib.Path('/sys/module/nvidia_rs/parameters')
     dv = _read_optional_text(p / 'driver_version', '580.178.04')
     if not dv or dv == 'auto':
+        # Mirror nv_rs_core::rmapi::client::default_auto_driver_version: with ga10x_gsp
+        # enabled (the default) GA10x GSP-RM always boots an R580 image, so auto is 580.
+        ga10x_gsp = _read_optional_text(p / 'ga10x_gsp', 'Y').lower() in ('y', '1', 'true')
         abi = _read_optional_text(p / 'gsp_abi', '620')
-        return b'580.178.04' if abi == '580' else b'620.73.04'
+        return b'580.178.04' if ga10x_gsp or abi == '580' else b'620.73.04'
     return dv.encode()
 
 

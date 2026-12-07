@@ -36,6 +36,10 @@ unsigned int nv_rs_dma_context_live(struct nv_rs_dma_context *);
 /* Reports a context whose owner let go of it without closing it. Nothing is
  * freed: the memory may still be in use by the device. */
 void nv_rs_dma_context_leaked(struct nv_rs_dma_context *);
+/* Quarantines a PCI-owned DMA context whose allocations must remain pinned in
+ * physical memory (e.g., after an unconfirmed falcon stop on GSP boot failure),
+ * while releasing the PCI lease reference so unbind/rmmod can release BAR0 (#739). */
+int nv_rs_dma_context_abandon_pci(struct nv_rs_dma_context *);
 int nv_rs_dma_allocate(struct nv_rs_dma_context *, u64 bytes, u64 alignment,
                        struct nv_rs_dma_backing *);
 int nv_rs_dma_map(struct nv_rs_dma_context *, const struct nv_rs_dma_backing *,

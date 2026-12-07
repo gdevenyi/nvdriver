@@ -18,8 +18,8 @@
 //! Selection API: [`request`] parses a `ga10x_gsp_rm` value (`580` keeps the 580.178.04 path, no profile;
 //! `<release>` an exact profile, `<major>` the newest profile of that major, `auto` the newest profile whose
 //! firmware is installed, which the caller checks) and [`select`] makes the result the profile in effect
-//! ([`active`]). Nothing in this revision calls [`select`]: the module parameter and the kernel bring-up that
-//! would come later, so no profile is active and the module runs the 580.178.04 path.
+//! ([`active`]). The kernel calls [`select`] once at module load from the `ga10x_gsp_rm` module parameter
+//! (`nv_rs_profile_select`); without one no profile is active and the module runs the 580.178.04 path.
 
 use core::sync::atomic::{AtomicUsize, Ordering};
 

@@ -67,6 +67,17 @@ const SM_ORDER_ROUTE_OFFSET_580: usize = 0x2408;
 const SM_ORDER_ROUTE_OFFSET_620: usize = 0x2808;
 const SM_ORDER_ROUTE_BYTES: usize = 16;
 
+pub const CMD_PMGR_PWR_MONITOR_GET_INFO: u32 = 0x2080_a612;
+pub const SIZE_580_PMGR_PWR_MONITOR_INFO: usize = 11_680;
+pub const SIZE_620_PMGR_PWR_MONITOR_INFO: usize = 54_352;
+
+/// Returns `true` when an R595/R620 userspace caller passes an oversized `0x2080_a612`
+/// (`PMGR_PWR_MONITOR_GET_INFO`) parameter block that R580 GSP-RM would reject with
+/// `NV_ERR_INVALID_ARGUMENT` (`0x1f`), causing NVML/nvidia-smi to display `ERR!` instead of `N/A`.
+pub fn is_unsupported_r620_control_on_580(cmd: u32, caller_size: usize) -> bool {
+    cmd == CMD_PMGR_PWR_MONITOR_GET_INFO && caller_size > SIZE_580_PMGR_PWR_MONITOR_INFO
+}
+
 pub const SIZE_580_NVLINK_STATUS: usize = 13_344;
 pub const SIZE_620_NVLINK_STATUS: usize = 27_704;
 const NVLINK_MAX_580: usize = 64;
@@ -787,6 +798,9 @@ mod tests {
         assert_eq!(target_580_size(0x2080_852e, 1_432), None);
         assert_eq!(target_580_size(0x2080_a612, 54_352), None);
         assert_eq!(target_580_size(0x2080_a618, 20_512), None);
+        assert!(is_unsupported_r620_control_on_580(0x2080_a612, 54_352));
+        assert!(!is_unsupported_r620_control_on_580(0x2080_a612, 11_680));
+        assert!(!is_unsupported_r620_control_on_580(0x2080_0102, 54_352));
     }
 
     #[test]

@@ -600,6 +600,22 @@ impl ModesetRegistry {
         n as u32
     }
 
+    /// Copies the GPU ids that currently have at least one open reference.
+    /// The display tick polls native event rings for every open GPU, not only
+    /// the last opened one.
+    pub fn open_gpus(&self, out: &mut [u32]) -> usize {
+        let mut n = 0usize;
+        let mut i = 0usize;
+        while i < self.count && n < out.len() {
+            if self.open_refs[i] != 0 {
+                out[n] = self.gpus[i].gpu_id;
+                n += 1;
+            }
+            i += 1;
+        }
+        n
+    }
+
     pub fn open_gpu(&mut self, gpu_id: u32) -> Result<u32, i32> {
         let mut i = 0;
         while i < self.count {
@@ -763,6 +779,9 @@ mod tests {
         assert_eq!(out[0], gpu);
         assert_eq!(reg.open_gpu(0x0000_b300), Ok(1));
         assert_eq!(reg.open_gpu(0x0000_b300), Ok(2));
+        let mut opens = [0u32; 4];
+        assert_eq!(reg.open_gpus(&mut opens), 1);
+        assert_eq!(opens[0], 0x0000_b300);
         assert_eq!(reg.close_gpu(0x0000_b300), Ok(1));
         assert_eq!(reg.open_gpu(0xdead_beef), Err(-19));
         assert_eq!(reg.set_callbacks(None), -22);

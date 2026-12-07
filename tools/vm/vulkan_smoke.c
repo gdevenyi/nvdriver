@@ -13,6 +13,7 @@
 
 #include <dlfcn.h>
 #include <errno.h>
+#include <stdbool.h>
 #include <fcntl.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -74,6 +75,7 @@ enum {
 };
 
 enum {
+    VK_API_VERSION_1_3 = (1u << 22) | (3u << 12),
     VK_API_VERSION_1_4 = (1u << 22) | (4u << 12),
     VK_QUEUE_GRAPHICS_BIT = 0x1,
     VK_QUEUE_COMPUTE_BIT = 0x2,
@@ -473,13 +475,19 @@ static int check_drm_uapi(const char *explicit_path, struct drm_target_info *out
     int dmabuf_err = dmabuf_rc == 0 ? 0 : errno;
     struct drm_nvidia_get_client_capability_params cap = {.capability = 1, .value = 0};
     int cap_rc = ioctl(fd, DRM_IOCTL_NVIDIA_GET_CLIENT_CAPABILITY, &cap);
+    int cap_err = cap_rc == 0 ? 0 : errno;
     close(fd);
+    // Stock nvidia-drm-drv.c (580.178.04) registers NVIDIA_GET_CLIENT_CAPABILITY without
+    // DRM_RENDER_ALLOW, and so does the standalone nvidia_rs_drm: on a render node the DRM core
+    // refuses it with EACCES before the driver sees it. Only a primary node must answer.
+    bool render_node = minor(st.st_rdev) >= 128;
+    bool cap_ok = cap_rc == 0 || (render_node && cap_err == EACCES);
 
-    printf("DRM_OK node=%s dev=%u:%u driver=nvidia-drm gpu_id=0x%x primary=%u alloc=%u fence_err=%d dmabuf_err=%d cap1_rc=%d cap1=%llu\n",
+    printf("DRM_OK node=%s dev=%u:%u driver=nvidia-drm gpu_id=0x%x primary=%u alloc=%u fence_err=%d dmabuf_err=%d cap1_rc=%d cap1_err=%d cap1=%llu\n",
            used, major(st.st_rdev), minor(st.st_rdev), info.gpu_id, info.primary_index,
-           info.supports_alloc, fence_err, dmabuf_err, cap_rc, (unsigned long long)cap.value);
+           info.supports_alloc, fence_err, dmabuf_err, cap_rc, cap_err, (unsigned long long)cap.value);
 
-    if (info.gpu_id == 0 || cap_rc != 0 ||
+    if (info.gpu_id == 0 || !cap_ok ||
         (fence_rc != 0 && fence_err != EOPNOTSUPP) ||
         (dmabuf_rc != 0 && dmabuf_err != EOPNOTSUPP)) {
         fprintf(stderr, "DRM: unexpected UAPI values\n");
@@ -673,8 +681,10 @@ int main(int argc, char **argv) {
 
     uint32_t loader_ver = 0;
     VK_CHECK(fn_vkEnumerateInstanceVersion(&loader_ver));
-    if (loader_ver < VK_API_VERSION_1_4) {
-        fprintf(stderr, "Vulkan loader version %u.%u.%u < 1.4.0\n",
+    // The device must be Vulkan 1.4 (checked below); the loader only needs 1.3, which is what
+    // Ubuntu 24.04 / Debian 13 ship (1.3.275). Ask the instance for what the loader offers.
+    if (loader_ver < VK_API_VERSION_1_3) {
+        fprintf(stderr, "Vulkan loader version %u.%u.%u < 1.3.0\n",
                 (loader_ver >> 22) & 0x7f, (loader_ver >> 12) & 0x3ff, loader_ver & 0xfff);
         return 1;
     }
@@ -682,7 +692,7 @@ int main(int argc, char **argv) {
     VkApplicationInfo app = {
         .sType = VK_STRUCTURE_TYPE_APPLICATION_INFO,
         .pApplicationName = "nvdriver_vk_smoke",
-        .apiVersion = VK_API_VERSION_1_4,
+        .apiVersion = loader_ver >= VK_API_VERSION_1_4 ? VK_API_VERSION_1_4 : VK_API_VERSION_1_3,
     };
     VkInstanceCreateInfo ici = {
         .sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO,

@@ -393,6 +393,27 @@ class StageBusyboxTests(unittest.TestCase):
         self.assertTrue((self.fs / "bin" / "busybox").is_file())
         self.assertEqual(self._staged_libs(), [])
 
+    def test_static_busybox_detected_under_non_english_locale(self) -> None:
+        # Localised ldd (de_DE) exits 1 with a translated message for static binaries; the
+        # C-locale override must make it report the English text the check matches.
+        src = Path(self.fs.parent) / "fake-busybox"
+        shutil.copy2(sys.executable, src)
+
+        def fake_run(cmd, **kwargs):
+            env = kwargs.get("env") or {}
+            if env.get("LC_ALL") == "C":
+                return subprocess.CompletedProcess(cmd, 1, "", "\tnot a dynamic executable\n")
+            return subprocess.CompletedProcess(
+                cmd, 1, "", "\tDas Programm ist nicht dynamisch gelinkt\n"
+            )
+
+        with mock.patch.dict(vfio.os.environ, {"LC_ALL": "de_DE.UTF-8", "LANG": "de_DE.UTF-8"}):
+            with mock.patch.object(vfio.subprocess, "run", side_effect=fake_run):
+                vfio.stage_busybox(self.fs, src=src)
+
+        self.assertTrue((self.fs / "bin" / "busybox").is_file())
+        self.assertEqual(self._staged_libs(), [])
+
     def test_ldd_failure_raises_instead_of_silently_staging_only_busybox(self) -> None:
         src = Path(self.fs.parent) / "fake-busybox"
         shutil.copy2(sys.executable, src)

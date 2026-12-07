@@ -713,7 +713,13 @@ fn may_share_follows_the_dup_share_policy() {
 /// returned 100.
 #[test]
 fn gsp_host_side_controls_keep_cpu_rm_compute_policy_off_gsp_rm() {
-    for cmd in [0x0080_1401, 0x2080_8165, 0x2080_183c, 0x2080_0195] {
+    for cmd in [
+        0x0080_1401,
+        0x0080_1402,
+        0x2080_8165,
+        0x2080_183c,
+        0x2080_0195,
+    ] {
         assert!(gsp_host_side_control(cmd), "{cmd:#x}");
     }
     let flags = control_info(0x2080_0195).unwrap().flags;

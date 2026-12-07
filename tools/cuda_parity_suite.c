@@ -311,6 +311,26 @@ static void *must_calloc(size_t nmemb, size_t size) {
     return p;
 }
 
+/* The inline PTX in this file is written for sm_70. Volta and newer load it unchanged.
+ * Pre-Volta GPUs (Maxwell sm_5x, Pascal sm_6x) reject a .target above their own arch
+ * (cuModuleLoadData -> CUDA_ERROR_INVALID_PTX), so for them the .target line is lowered to
+ * the device's own sm_XY. Nothing else in the PTX changes; the kernels only use instructions
+ * that sm_50+ supports. Section 1o (WMMA) is the exception and is skipped below sm_70. */
+static char *ptx_for_device(const char *ptx, int cc_major, int cc_minor) {
+    size_t n = strlen(ptx);
+    char *out = must_malloc(n + 1);
+    memcpy(out, ptx, n + 1);
+    if (cc_major >= 7 || cc_major < 1 || cc_major > 9 || cc_minor < 0 || cc_minor > 9)
+        return out;
+    static const char tgt[] = ".target sm_70\n";
+    char *t = strstr(out, tgt);
+    if (t) {
+        t[sizeof(".target sm_") - 1] = (char)('0' + cc_major);
+        t[sizeof(".target sm_")] = (char)('0' + cc_minor);
+    }
+    return out;
+}
+
 static uint32_t expected_word(uint32_t seed, uint32_t i) {
     /* Same formula verified by native_hello.sm70.cubin:
      * check native-hello output or run with seed and compare against stock nvidia! */
@@ -660,6 +680,17 @@ int main(int argc, char **argv) {
     for (size_t i = 0; i < nattrs; i++) {
         CHECK(cuDeviceGetAttribute(&attr_vals[i], attrs[i].attr, dev));
     }
+    int cc_major = 0, cc_minor = 0;
+    CHECK(cuDeviceGetAttribute(&cc_major, 75 /* CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR */, dev));
+    CHECK(cuDeviceGetAttribute(&cc_minor, 76 /* CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR */, dev));
+    const int wmma_skipped = cc_major < 7; /* WMMA (section 1o) needs sm_70 tensor cores */
+    int coop_supported = 0;                /* cooperative launch (section 1n) needs sm_60+ */
+    for (size_t i = 0; i < nattrs; i++)
+        if (attrs[i].attr == 95 /* CU_DEVICE_ATTRIBUTE_COOPERATIVE_LAUNCH */) coop_supported = attr_vals[i];
+    const int coop_skipped = !coop_supported;
+    char *ptx_shmem_atomic = ptx_for_device(PTX_SHMEM_ATOMIC, cc_major, cc_minor);
+    char *ptx_fp64_3d_dynshmem = ptx_for_device(PTX_FP64_3D_DYNSHMEM, cc_major, cc_minor);
+    char *ptx_global_and_tex = ptx_for_device(PTX_GLOBAL_AND_TEX, cc_major, cc_minor);
 
     /* Test 1: Context create/destroy cycle #1 + HtoD/DtoH + memset + pinned host + stream/event */
     CUcontext ctx = NULL;
@@ -825,7 +856,7 @@ int main(int argc, char **argv) {
     /* 1h: Multi-block SM70 PTX kernel (64 blocks x 256 threads = 16,384 threads, shared mem + atomicAdd) */
     CUmodule ptx_mod = NULL;
     CUfunction ptx_fn = NULL;
-    CHECK(cuModuleLoadData(&ptx_mod, PTX_SHMEM_ATOMIC));
+    CHECK(cuModuleLoadData(&ptx_mod, ptx_shmem_atomic));
     CHECK(cuModuleGetFunction(&ptx_fn, ptx_mod, "shmem_atomic_sum"));
     CUdeviceptr d_sum = 0;
     CHECK(cuMemAlloc(&d_sum, 65 * sizeof(uint32_t)));
@@ -851,7 +882,7 @@ int main(int argc, char **argv) {
     /* 1j: FP64 (fma.rn.f64) + 3D grid/block (4x2x2 x 8x8x2 = 2048 threads) + dynamic shared mem */
     CUmodule fp64_mod = NULL;
     CUfunction fp64_fn = NULL;
-    CHECK(cuModuleLoadData(&fp64_mod, PTX_FP64_3D_DYNSHMEM));
+    CHECK(cuModuleLoadData(&fp64_mod, ptx_fp64_3d_dynshmem));
     CHECK(cuModuleGetFunction(&fp64_fn, fp64_mod, "fp64_3d_dyn"));
     CUdeviceptr d_fp64 = 0;
     CHECK(cuMemAlloc(&d_fp64, 2048 * sizeof(double)));
@@ -934,43 +965,50 @@ int main(int argc, char **argv) {
     CHECK(cuGraphDestroy(graph));
     CHECK(cuMemFree(d_graph));
 
-    /* 1n: Cooperative kernel launch (cuLaunchCooperativeKernel) */
-    CUdeviceptr d_coop = 0;
-    CHECK(cuMemAlloc(&d_coop, 64 * sizeof(uint32_t)));
-    uint32_t coop_seed = 0x66666666u;
-    void *coop_p[] = { &d_coop, &n64, &coop_seed };
-    CHECK(cuLaunchCooperativeKernel(fn, 1, 1, 1, 64, 1, 1, 0, stream, coop_p));
-    CHECK(cuStreamSynchronize(stream));
-    uint32_t coop_out[64] = {0};
-    CHECK(cuMemcpyDtoH(coop_out, d_coop, sizeof(coop_out)));
+    /* 1n: Cooperative kernel launch (cuLaunchCooperativeKernel).
+     * Skipped where CU_DEVICE_ATTRIBUTE_COOPERATIVE_LAUNCH is 0 (pre-Pascal);
+     * reported as "coop_skipped":true. */
     uint32_t coop_digest = 2166136261u;
-    for (int i = 0; i < 64; i++) {
-        coop_digest ^= coop_out[i];
-        coop_digest *= 16777619u;
+    if (!coop_skipped) {
+        CUdeviceptr d_coop = 0;
+        CHECK(cuMemAlloc(&d_coop, 64 * sizeof(uint32_t)));
+        uint32_t coop_seed = 0x66666666u;
+        void *coop_p[] = { &d_coop, &n64, &coop_seed };
+        CHECK(cuLaunchCooperativeKernel(fn, 1, 1, 1, 64, 1, 1, 0, stream, coop_p));
+        CHECK(cuStreamSynchronize(stream));
+        uint32_t coop_out[64] = {0};
+        CHECK(cuMemcpyDtoH(coop_out, d_coop, sizeof(coop_out)));
+        for (int i = 0; i < 64; i++) {
+            coop_digest ^= coop_out[i];
+            coop_digest *= 16777619u;
+        }
+        CHECK(cuMemFree(d_coop));
     }
-    CHECK(cuMemFree(d_coop));
 
-    /* 1o: Volta SM70 Tensor Core WMMA (16x16x16 FP16->FP32) + Warp Shuffle (shfl.sync.bfly) */
-    CUmodule wmma_mod = NULL;
-    CUfunction wmma_fn = NULL;
-    CHECK(cuModuleLoadData(&wmma_mod, PTX_WMMA_SHFL));
-    CHECK(cuModuleGetFunction(&wmma_fn, wmma_mod, "wmma_shfl_test"));
-    CUdeviceptr d_wmma = 0, d_shfl = 0;
-    CHECK(cuMemAlloc(&d_wmma, 256 * sizeof(float)));
-    CHECK(cuMemAlloc(&d_shfl, 32 * sizeof(uint32_t)));
-    void *wmma_p[] = { &d_wmma, &d_shfl };
-    CHECK(cuLaunchKernel(wmma_fn, 1, 1, 1, 32, 1, 1, 0, stream, wmma_p, NULL));
-    CHECK(cuStreamSynchronize(stream));
-    float wmma_out[256] = {0};
-    uint32_t shfl_out[32] = {0};
-    CHECK(cuMemcpyDtoH(wmma_out, d_wmma, sizeof(wmma_out)));
-    CHECK(cuMemcpyDtoH(shfl_out, d_shfl, sizeof(shfl_out)));
+    /* 1o: Volta SM70 Tensor Core WMMA (16x16x16 FP16->FP32) + Warp Shuffle (shfl.sync.bfly).
+     * Skipped below sm_70 (no tensor cores); reported as "wmma_shfl_skipped":true. */
     int wmma_shfl_ok = 1;
-    for (int i = 0; i < 256; i++) if (wmma_out[i] != 32.0f) wmma_shfl_ok = 0;
-    for (int i = 0; i < 32; i++) if (shfl_out[i] != 528u) wmma_shfl_ok = 0;
-    CHECK(cuMemFree(d_shfl));
-    CHECK(cuMemFree(d_wmma));
-    CHECK(cuModuleUnload(wmma_mod));
+    if (!wmma_skipped) {
+        CUmodule wmma_mod = NULL;
+        CUfunction wmma_fn = NULL;
+        CHECK(cuModuleLoadData(&wmma_mod, PTX_WMMA_SHFL));
+        CHECK(cuModuleGetFunction(&wmma_fn, wmma_mod, "wmma_shfl_test"));
+        CUdeviceptr d_wmma = 0, d_shfl = 0;
+        CHECK(cuMemAlloc(&d_wmma, 256 * sizeof(float)));
+        CHECK(cuMemAlloc(&d_shfl, 32 * sizeof(uint32_t)));
+        void *wmma_p[] = { &d_wmma, &d_shfl };
+        CHECK(cuLaunchKernel(wmma_fn, 1, 1, 1, 32, 1, 1, 0, stream, wmma_p, NULL));
+        CHECK(cuStreamSynchronize(stream));
+        float wmma_out[256] = {0};
+        uint32_t shfl_out[32] = {0};
+        CHECK(cuMemcpyDtoH(wmma_out, d_wmma, sizeof(wmma_out)));
+        CHECK(cuMemcpyDtoH(shfl_out, d_shfl, sizeof(shfl_out)));
+        for (int i = 0; i < 256; i++) if (wmma_out[i] != 32.0f) wmma_shfl_ok = 0;
+        for (int i = 0; i < 32; i++) if (shfl_out[i] != 528u) wmma_shfl_ok = 0;
+        CHECK(cuMemFree(d_shfl));
+        CHECK(cuMemFree(d_wmma));
+        CHECK(cuModuleUnload(wmma_mod));
+    }
 
     /* 1p: CUDA Stream Capture -> Graph Instantiate -> Launch */
     CUdeviceptr d_cap = 0;
@@ -1467,7 +1505,7 @@ int main(int argc, char **argv) {
         if (ur == 0 && d_uvm != 0) {
             CUmodule mod_uvm = NULL;
             CUfunction fn_uvm = NULL;
-            CHECK(cuModuleLoadData(&mod_uvm, PTX_SHMEM_ATOMIC));
+            CHECK(cuModuleLoadData(&mod_uvm, ptx_shmem_atomic));
             CHECK(cuModuleGetFunction(&fn_uvm, mod_uvm, "shmem_atomic_sum"));
             uint32_t *uptr = (uint32_t *)(uintptr_t)d_uvm;
             for (size_t i = 0; i < 65; i++) uptr[i] = 0;
@@ -1505,7 +1543,7 @@ int main(int argc, char **argv) {
     {
         CUmodule mod_gt = NULL;
         CUfunction fn_glob = NULL, fn_tex = NULL;
-        CHECK(cuModuleLoadData(&mod_gt, PTX_GLOBAL_AND_TEX));
+        CHECK(cuModuleLoadData(&mod_gt, ptx_global_and_tex));
         CHECK(cuModuleGetFunction(&fn_glob, mod_gt, "add_global_bias"));
         CHECK(cuModuleGetFunction(&fn_tex, mod_gt, "sample_tex2d"));
 
@@ -1811,8 +1849,12 @@ int main(int argc, char **argv) {
         nvrtcProgram prog = NULL;
         const char *cuda_arch = getenv("NV_RS_CUDA_ARCH");
         char arch_opt[64];
-        snprintf(arch_opt, sizeof(arch_opt), "--gpu-architecture=%s",
-                 (cuda_arch && *cuda_arch) ? cuda_arch : "compute_70");
+        if (cuda_arch && *cuda_arch)
+            snprintf(arch_opt, sizeof(arch_opt), "--gpu-architecture=%s", cuda_arch);
+        else if (cc_major < 7)
+            snprintf(arch_opt, sizeof(arch_opt), "--gpu-architecture=compute_%d%d", cc_major, cc_minor);
+        else
+            snprintf(arch_opt, sizeof(arch_opt), "--gpu-architecture=compute_70");
         const char *opts[] = {arch_opt};
         CHECK(nvrtcCreateProgram(&prog, src, "saxpy.cu", 0, NULL, NULL));
         CHECK(nvrtcCompileProgram(prog, 1, opts));
@@ -2113,7 +2155,14 @@ int main(int argc, char **argv) {
            concurrent_managed,
            concurrent_managed ? "false" : "true",
            ipc_unsupported ? "true" : "false");
+    if (coop_skipped)
+        printf("\"coop_skipped\":true,");
+    if (wmma_skipped)
+        printf("\"wmma_shfl_skipped\":true,");
     printf("\"kernel_digests\":[\"0x%08x\",\"0x%08x\",\"0x%08x\",\"0x%08x\"]}\n",
            digests[0], digests[1], digests[2], digests[3]);
+    free(ptx_shmem_atomic);
+    free(ptx_fp64_3d_dynshmem);
+    free(ptx_global_and_tex);
     return all_ok ? 0 : 1;
 }
