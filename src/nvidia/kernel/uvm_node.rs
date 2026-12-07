@@ -1197,8 +1197,18 @@ impl Backend for KernelUvmBackend {
         }
         let (runlist_id, group_id, _chid, _inst_addr, ctx_vram, ctx_size) =
             match unsafe { rmapi_node::lookup_channel(channel.client, channel.object) } {
-                Ok(found) => found,
-                Err(st) => return Ok(st),
+                nv_rs_core::uvm::interface_dispatch::RetainedChannelLookup::Found {
+                    runlist_id,
+                    group_id,
+                    chid,
+                    inst_addr,
+                    ctx_vram,
+                    ctx_size,
+                } => (runlist_id, group_id, chid, inst_addr, ctx_vram, ctx_size),
+                nv_rs_core::uvm::interface_dispatch::RetainedChannelLookup::Missing(st)
+                | nv_rs_core::uvm::interface_dispatch::RetainedChannelLookup::ContextCloneError(
+                    st,
+                ) => return Ok(st),
             };
         // channel_alloc already wrote the exact GV100 PDB words (0x200..0x20c, 0x298, 0x2a0..)
         // via channel_image::PdbWords using the PageDir committed in set_page_directory.

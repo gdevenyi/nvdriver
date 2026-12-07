@@ -188,13 +188,15 @@ mod mock_hw_tests {
         assert_ne!(pagepool_pte_before & 1, 0);
         assert_ne!(attrib_pte_before & 1, 0);
 
-        // Switch page directory to new_root, copying old_root's PDE3[0] into new_root.
+        // Switch page directory to new_root, copying old_root's confirmed PDE3[0] into new_root.
+        // Committing a copy from a confirmed source MUST immediately record new_root as sharing
+        // that confirmed branch.
         let inst = 0x1_2000u64;
         assert_eq!(
             eng.uvm_set_page_directory(old_root, true, old_root, false, new_root, true, &[inst]),
             SetPageDirOutcome::Ok
         );
-        assert!(!eng.has_mapped_global_root(new_root));
+        assert!(eng.has_mapped_global_root(new_root));
 
         // Bind maps globals onto new_root (which shares PDE3[0] with old_root), then rolls back.
         assert_eq!(eng.uvm_map_global_ctx_in_pde3(new_root), UvmMapOutcome::Ok);
@@ -346,13 +348,18 @@ mod mock_hw_tests {
         assert_eq!(read_v2_pte(root_b, 0x1_0100_0000), pte_a_attrib);
 
         // Now verify conservative rollback when another live root has an unknown key (0):
-        // copy from an uncached root_d into root_b while failing the refresh PRAMIN read,
-        // then copy root_b -> root_e and fail a checked PTE write during map(root_e).
+        // mark confirmed root_d with an unknown key (0), copy root_d -> root_b while failing
+        // root_b's post-commit refresh read so root_b inherits key=0, forget root_d, then let
+        // an untracked root_e sharing root_b's PDE3[0] fail mid-map during map(root_e).
         let root_d = 0x1_4000u64;
         let root_e = 0x1_5000u64;
         assert_eq!(eng.uvm_map_global_ctx_in_pde3(root_d), UvmMapOutcome::Ok);
         let pte_d_bundle = read_v2_pte(root_d, 0x1_0000_6000);
-        eng.forget_mapped_global_root(root_d);
+        for slot in eng.mapped_global_roots.iter_mut() {
+            if slot.root == root_d {
+                slot.shared_pde_key = 0;
+            }
+        }
         // Fail the refresh PRAMIN read on root_b+0 (skip the initial pre-save read in
         // uvm_set_page_directory, fail the post-commit read_global_shared_pde_key read).
         unsafe { nv_rs_test_mock_fail_vram_read(root_b, 1, 1) };
@@ -361,13 +368,14 @@ mod mock_hw_tests {
             SetPageDirOutcome::Ok
         );
         unsafe { nv_rs_test_mock_fail_vram_read(u64::MAX, 0, 0) };
-        // Copy root_b -> root_e, then force a PTE write failure on the 2nd page of BUNDLE_CB
-        // during uvm_map_global_ctx_in_pde3(root_e) -> rollback_v2_globals MUST stay conservative
-        // and leave root_b's PTEs intact!
-        assert_eq!(
-            eng.uvm_set_page_directory(root_b, true, root_b, false, root_e, true, &[inst]),
-            SetPageDirOutcome::Ok
-        );
+        eng.forget_mapped_global_root(root_d);
+        // Share root_b's PDE3[0] into an untracked root_e, then force a PTE write failure on the
+        // 2nd page of BUNDLE_CB during uvm_map_global_ctx_in_pde3(root_e) -> rollback_v2_globals
+        // MUST stay conservative because live root_b has key=0 and leave root_b's PTEs intact!
+        unsafe {
+            let e3 = nv_rs_test_mock_vram_read64(root_b);
+            nv_rs_test_mock_vram_write64(root_e, e3);
+        }
         let (i3, i2, i1, i0, ip) = mmu_v2::va_indices_4k(0x1_0000_7000);
         let pte_addr = unsafe {
             let e3 = nv_rs_test_mock_vram_read64(root_e + u64::from(i3) * 8);
@@ -387,6 +395,154 @@ mod mock_hw_tests {
         );
         unsafe { nv_rs_test_mock_fail_vram_write(u64::MAX, 0, 0) };
         assert_eq!(read_v2_pte(root_b, 0x1_0000_6000), pte_d_bundle);
+    }
+
+    fn prewire_v2_unpopulated_root(root: u64, pde2: u64, pde1: u64, pde0: u64) {
+        let (i3, i2, i1, _, _) = mmu_v2::va_indices_4k(0x1_0000_6000);
+        unsafe {
+            nv_rs_test_mock_vram_write64(root + u64::from(i3) * 8, mmu_v2::make_single_pde(pde2, true));
+            nv_rs_test_mock_vram_write64(pde2 + u64::from(i2) * 8, mmu_v2::make_single_pde(pde1, true));
+            nv_rs_test_mock_vram_write64(pde1 + u64::from(i1) * 8, mmu_v2::make_single_pde(pde0, true));
+        }
+    }
+
+    #[test]
+    fn v2_copied_untracked_dest_retains_shared_ptes_after_source_forgotten() {
+        unsafe { nv_rs_test_mock_reset() };
+        let mut eng = make_active_v2_engine();
+        let root_a = 0x1_0000u64;
+        let root_b = 0x1_1000u64;
+        let root_c = 0x1_2000u64;
+        let inst = 0x1_3000u64;
+
+        // Map confirmed globals onto root_a.
+        assert_eq!(eng.uvm_map_global_ctx_in_pde3(root_a), UvmMapOutcome::Ok);
+        let pte_bundle = read_v2_pte(root_a, 0x1_0000_6000);
+        let pte_pagepool = read_v2_pte(root_a, 0x1_0020_0000);
+        let pte_attrib = read_v2_pte(root_a, 0x1_0100_0000);
+        assert_ne!(pte_bundle & 1, 0);
+        assert_ne!(pte_pagepool & 1, 0);
+        assert_ne!(pte_attrib & 1, 0);
+
+        // Copy confirmed root_a -> previously UNTRACKED root_b, then forget root_a.
+        assert!(!eng.has_mapped_global_root(root_b));
+        assert_eq!(
+            eng.uvm_set_page_directory(root_a, true, root_a, false, root_b, true, &[inst]),
+            SetPageDirOutcome::Ok
+        );
+        assert!(eng.has_mapped_global_root(root_b));
+        eng.forget_mapped_global_root(root_a);
+        assert!(!eng.has_mapped_global_root(root_a));
+
+        // Another root_c sharing the same PDE3[0] enters rollback_v2_globals and unmap:
+        // root_b's recorded sharing MUST prevent clearing root_b's global-buffer PTEs.
+        unsafe {
+            let e3 = nv_rs_test_mock_vram_read64(root_b);
+            nv_rs_test_mock_vram_write64(root_c, e3);
+        }
+        assert_eq!(
+            eng.test_rollback_v2_globals(root_c, 1, 0x1_0000_6000, 1),
+            UvmMapOutcome::FailedRolledBack
+        );
+        assert_eq!(read_v2_pte(root_b, 0x1_0000_6000), pte_bundle);
+        assert_eq!(read_v2_pte(root_b, 0x1_0020_0000), pte_pagepool);
+        assert_eq!(read_v2_pte(root_b, 0x1_0100_0000), pte_attrib);
+
+        assert!(eng.uvm_unmap_global_ctx_in_pde3(root_c));
+        assert_eq!(read_v2_pte(root_b, 0x1_0000_6000), pte_bundle);
+        assert_eq!(read_v2_pte(root_b, 0x1_0020_0000), pte_pagepool);
+        assert_eq!(read_v2_pte(root_b, 0x1_0100_0000), pte_attrib);
+    }
+
+    #[test]
+    fn v2_set_page_dir_from_unpopulated_fresh_root_never_skips_leaf_ptes() {
+        unsafe { nv_rs_test_mock_reset() };
+        let mut eng = make_active_v2_engine();
+        let root_old = 0x1_0000u64;
+        let root_fresh = 0x1_1000u64;
+        let root_fresh_untracked = 0x1_2000u64;
+        let root_untracked_dst = 0x1_3000u64;
+        let inst = 0x1_4000u64;
+
+        // 1. Copy unpopulated prewired root_fresh -> previously cached root_old:
+        //    root_old MUST keep valid global-buffer leaf PTEs (reinstalled before switch),
+        //    and a subsequent bind on root_fresh MUST end with all 3 leaf PTEs valid.
+        assert_eq!(eng.uvm_map_global_ctx_in_pde3(root_old), UvmMapOutcome::Ok);
+        prewire_v2_unpopulated_root(root_fresh, 0x20_0000, 0x20_1000, 0x20_2000);
+        assert_eq!(read_v2_pte(root_fresh, 0x1_0000_6000), 0);
+        assert_eq!(read_v2_pte(root_fresh, 0x1_0020_0000), 0);
+        assert_eq!(read_v2_pte(root_fresh, 0x1_0100_0000), 0);
+
+        assert_eq!(
+            eng.uvm_set_page_directory(root_fresh, true, root_fresh, false, root_old, true, &[inst]),
+            SetPageDirOutcome::Ok
+        );
+        assert_ne!(read_v2_pte(root_old, 0x1_0000_6000) & 1, 0);
+        assert_ne!(read_v2_pte(root_old, 0x1_0020_0000) & 1, 0);
+        assert_ne!(read_v2_pte(root_old, 0x1_0100_0000) & 1, 0);
+
+        // Even if root_old is unmapped before root_fresh binds, root_fresh MUST write all 3 leaves.
+        assert!(eng.uvm_unmap_global_ctx_in_pde3(root_old));
+        assert_eq!(read_v2_pte(root_fresh, 0x1_0000_6000), 0);
+        assert_eq!(eng.uvm_map_global_ctx_in_pde3(root_fresh), UvmMapOutcome::Ok);
+        assert_ne!(read_v2_pte(root_fresh, 0x1_0000_6000) & 1, 0);
+        assert_ne!(read_v2_pte(root_fresh, 0x1_0020_0000) & 1, 0);
+        assert_ne!(read_v2_pte(root_fresh, 0x1_0100_0000) & 1, 0);
+
+        // 2. If switching unpopulated root_fresh2 -> cached root_old fails on instance write,
+        //    both root_old's prior mappings and root_fresh2's clean unmapped state roll back.
+        let root_old2 = 0x1_5000u64;
+        let root_fresh2 = 0x1_6000u64;
+        assert_eq!(eng.uvm_map_global_ctx_in_pde3(root_old2), UvmMapOutcome::Ok);
+        let old2_bundle = read_v2_pte(root_old2, 0x1_0000_6000);
+        prewire_v2_unpopulated_root(root_fresh2, 0x20_4000, 0x20_5000, 0x20_6000);
+        unsafe { nv_rs_test_mock_fail_vram_write(inst + 0x200, 0, 1) };
+        assert_eq!(
+            eng.uvm_set_page_directory(
+                root_fresh2,
+                true,
+                root_fresh2,
+                false,
+                root_old2,
+                true,
+                &[inst]
+            ),
+            SetPageDirOutcome::FailedRolledBack
+        );
+        unsafe { nv_rs_test_mock_fail_vram_write(u64::MAX, 0, 0) };
+        assert_eq!(read_v2_pte(root_old2, 0x1_0000_6000), old2_bundle);
+        assert!(!eng.has_mapped_global_root(root_fresh2));
+        assert_eq!(read_v2_pte(root_fresh2, 0x1_0000_6000), 0);
+        assert_eq!(eng.uvm_map_global_ctx_in_pde3(root_fresh2), UvmMapOutcome::Ok);
+        assert_ne!(read_v2_pte(root_fresh2, 0x1_0000_6000) & 1, 0);
+        assert_ne!(read_v2_pte(root_fresh2, 0x1_0020_0000) & 1, 0);
+        assert_ne!(read_v2_pte(root_fresh2, 0x1_0100_0000) & 1, 0);
+
+        // 3. Copy unpopulated prewired root_fresh_untracked -> untracked root_untracked_dst:
+        //    NEITHER may be marked confirmed, so binding root_fresh_untracked writes all 3 leaves.
+        prewire_v2_unpopulated_root(root_fresh_untracked, 0x20_8000, 0x20_9000, 0x20_a000);
+        assert_eq!(
+            eng.uvm_set_page_directory(
+                root_fresh_untracked,
+                true,
+                root_fresh_untracked,
+                false,
+                root_untracked_dst,
+                true,
+                &[inst]
+            ),
+            SetPageDirOutcome::Ok
+        );
+        assert!(!eng.has_mapped_global_root(root_untracked_dst));
+        assert!(!eng.has_mapped_global_root(root_fresh_untracked));
+        assert_eq!(read_v2_pte(root_fresh_untracked, 0x1_0000_6000), 0);
+        assert_eq!(
+            eng.uvm_map_global_ctx_in_pde3(root_fresh_untracked),
+            UvmMapOutcome::Ok
+        );
+        assert_ne!(read_v2_pte(root_fresh_untracked, 0x1_0000_6000) & 1, 0);
+        assert_ne!(read_v2_pte(root_fresh_untracked, 0x1_0020_0000) & 1, 0);
+        assert_ne!(read_v2_pte(root_fresh_untracked, 0x1_0100_0000) & 1, 0);
     }
 
     struct EmptyRunlist;
@@ -416,22 +572,26 @@ mod mock_hw_tests {
             Err(status::INVALID_STATE)
         );
         assert!(eng.tsg_gr_ctxs.iter().all(|s| !s.active || s.group_id != 10));
+        assert_eq!(eng.vram_cursor, dst1);
         unsafe { nv_rs_test_mock_fail_vram_write(u64::MAX, 0, 0) };
 
-        // 2. Fresh-slot path: fail the checked bus flush after header writes.
+        // 2. Retry path (reuses dst1): fail the checked bus flush after header writes without
+        //    advancing vram_cursor.
         unsafe { nv_rs_test_mock_set_fail_bus_flush(1) };
         assert_eq!(
             eng.gr_context_buffer_for_group(11, &EmptyRunlist),
             Err(status::INVALID_STATE)
         );
         assert!(eng.tsg_gr_ctxs.iter().all(|s| !s.active || s.group_id != 11));
+        assert_eq!(eng.vram_cursor, dst1);
         unsafe { nv_rs_test_mock_set_fail_bus_flush(0) };
 
-        // 3. Fresh-slot path succeeds once writes + flush succeed, resetting header words.
+        // 3. Succeeds once writes + flush succeed, reusing dst1 without leaking VRAM.
         let (vram12, sz12) = eng
             .gr_context_buffer_for_group(12, &EmptyRunlist)
             .expect("fresh Maxwell clone should succeed");
-        assert_eq!(sz12, 0x1000);
+        assert_eq!((vram12, sz12), (dst1, 0x1000));
+        assert_eq!(eng.vram_cursor, dst1);
         unsafe {
             assert_eq!(nv_rs_test_mock_vram_read32(vram12 + 0x10), 0);
             assert_eq!(nv_rs_test_mock_vram_read32(vram12 + 0x1c), 1);
@@ -465,6 +625,44 @@ mod mock_hw_tests {
         assert_eq!(eng.tsg_gr_ctxs.as_slice()[0].group_id, 15);
         unsafe {
             assert_eq!(nv_rs_test_mock_vram_read32(vram15 + 0x1c), 1);
+        }
+    }
+
+    #[test]
+    fn fresh_gr_ctx_pramin_copy_failure_keeps_vram_reusable_without_advancing_cursor() {
+        unsafe { nv_rs_test_mock_reset() };
+        let mut eng = make_active_v2_engine();
+        eng.gr_ctx_vram = 0x20_0000;
+        eng.gr_ctx_sizes[0].size = 0x1000;
+        unsafe {
+            nv_rs_test_mock_vram_write32(eng.gr_ctx_vram + 0x40, 0x1234_5678);
+        }
+
+        let expected_phys = eng.vram_cursor - 0x1000;
+        // Inject a checked PRAMIN source read failure during clone_gr_ctx_pramin.
+        unsafe { nv_rs_test_mock_fail_vram_read(eng.gr_ctx_vram, 0, 1) };
+        assert_eq!(
+            eng.gr_context_buffer_for_group(20, &EmptyRunlist),
+            Err(status::INVALID_STATE)
+        );
+        assert_eq!(eng.vram_cursor, expected_phys);
+        assert_eq!(eng.tsg_gr_ctxs.len(), 1);
+        assert!(!eng.tsg_gr_ctxs.as_slice()[0].active);
+        assert_eq!(eng.tsg_gr_ctxs.as_slice()[0].vram, expected_phys);
+        unsafe { nv_rs_test_mock_fail_vram_read(u64::MAX, 0, 0) };
+
+        // Retry after the transient error clears MUST reuse the exact same main_phys
+        // without advancing vram_cursor.
+        let (phys, sz) = eng
+            .gr_context_buffer_for_group(21, &EmptyRunlist)
+            .expect("retry after transient PRAMIN read failure should reuse slot");
+        assert_eq!((phys, sz), (expected_phys, 0x1000));
+        assert_eq!(eng.vram_cursor, expected_phys);
+        assert_eq!(eng.tsg_gr_ctxs.len(), 1);
+        assert!(eng.tsg_gr_ctxs.as_slice()[0].active);
+        assert_eq!(eng.tsg_gr_ctxs.as_slice()[0].group_id, 21);
+        unsafe {
+            assert_eq!(nv_rs_test_mock_vram_read32(phys + 0x40), 0x1234_5678);
         }
     }
 }

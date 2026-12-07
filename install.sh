@@ -66,17 +66,117 @@ has_volta_gpu() {
   return 1
 }
 
-selected_pci_target() {
-  # Match Linux modprobe.d(5) + modprobe command-line precedence:
+apply_nvidia_rs_options_str() {
+  # Tokenize a module-option string using Linux kernel `next_arg()` double-quote rules
+  # (lib/cmdline.c) so quoted values containing spaces (e.g.
+  # `pci-target="0000:02:00.0, 0000:03:00.0,0000:01:00.0"` or
+  # `"pci_target=0000:02:00.0, 0000:01:00.0"`) are never truncated at whitespace.
+  # Updates caller-scoped `opt_pci_target`, `opt_pci_target_set`,
+  # `opt_runtime_engines`, and `opt_bringup`.
+  local s=$1
+  local len=${#s} i=0 ch tok in_quote whole_quoted has_eq key val val_lower
+  while [ "$i" -lt "$len" ]; do
+    while [ "$i" -lt "$len" ]; do
+      ch=${s:i:1}
+      case "$ch" in
+        ' '|$'\t') i=$((i + 1)) ;;
+        *) break ;;
+      esac
+    done
+    [ "$i" -lt "$len" ] || break
+
+    tok=""
+    in_quote=0
+    whole_quoted=0
+    if [ "${s:i:1}" = '"' ]; then
+      whole_quoted=1
+      in_quote=1
+      i=$((i + 1))
+    fi
+    while [ "$i" -lt "$len" ]; do
+      ch=${s:i:1}
+      if [ "$in_quote" = "0" ]; then
+        case "$ch" in
+          ' '|$'\t') break ;;
+        esac
+      fi
+      if [ "$ch" = '"' ]; then
+        if [ "$in_quote" = "1" ]; then
+          in_quote=0
+        else
+          in_quote=1
+        fi
+      fi
+      tok+="$ch"
+      i=$((i + 1))
+    done
+
+    if [ "$whole_quoted" = "1" ] && [ "${tok%\"}" != "$tok" ]; then
+      tok=${tok%\"}
+    fi
+
+    has_eq=0
+    if [[ "$tok" == *=* ]]; then
+      has_eq=1
+      key=${tok%%=*}
+      val=${tok#*=}
+      if [[ "$val" == \"* ]]; then
+        val=${val#\"}
+        if [ "${val%\"}" != "$val" ]; then
+          val=${val%\"}
+        fi
+      fi
+    else
+      key=$tok
+      val=""
+    fi
+
+    # Linux `parameq()` treats '-' and '_' identically in module parameter names.
+    key=${key//-/_}
+    case "$key" in
+      pci_target)
+        if [ "$has_eq" = "1" ]; then
+          opt_pci_target=$val
+          opt_pci_target_set=1
+        fi
+        ;;
+      runtime_engines)
+        if [ "$has_eq" = "0" ]; then
+          opt_runtime_engines=1
+        else
+          val_lower=${val,,}
+          case "$val_lower" in
+            0|n|no|f|false|off) opt_runtime_engines=0 ;;
+            1|y|yes|t|true|on) opt_runtime_engines=1 ;;
+          esac
+        fi
+        ;;
+      bringup)
+        if [ "$has_eq" = "1" ]; then
+          if [[ "$val" =~ ^(0[xX][0-9a-fA-F]{1,8}|0[0-7]{0,10}|[1-9][0-9]{0,9})$ ]]; then
+            opt_bringup=$((val))
+          fi
+        fi
+        ;;
+    esac
+  done
+}
+
+resolve_nvidia_rs_options() {
+  # Match Linux modprobe.d(5) + modprobe command-line precedence for `nvidia_rs`
+  # (`pci_target`, `runtime_engines`, `bringup`):
   # 1. Deduplicate *.conf basenames across kmod search directories (first dir wins)
   #    and apply `options nvidia_rs` / `options nvidia-rs` in lexicographic basename
   #    order. When CONFIGURE_MODPROBE=1, /etc/modprobe.d/nvdriver.conf is rewritten
   #    with `options nvidia_rs $MODPROBE_ARGS` before module load, so substitute that
   #    generated content in place of any stale pre-existing nvdriver.conf.
   # 2. Apply MODPROBE_ARGS last (command-line options follow modprobe.d).
-  # 3. Last pci_target=<val> wins; fall back to "*" only when neither supplies one.
-  local target="*" found=0 noglob_was_set=0
-  local dir file base name line full_line kw mod rest tok val
+  # 3. Module defaults match `pci_driver.c` (`pci_target="*"`) and `gpu_owner.c`
+  #    (`runtime_engines=1`, `bringup=0`). Kernel command-line module parameters
+  #    (`nvidia_rs.*` in /proc/cmdline) are not visible to install.sh.
+  local opt_pci_target="*" opt_pci_target_set=0
+  local opt_runtime_engines=1 opt_bringup=0 noglob_was_set=0
+  local dir file base name line full_line kw mod rest
   local -A seen_conf=()
   local -a names=()
   case "$-" in *f*) noglob_was_set=1 ;; esac
@@ -104,20 +204,7 @@ selected_pci_target() {
     mapfile -t sorted_names < <(printf '%s\n' "${names[@]}" | LC_ALL=C sort)
     for name in "${sorted_names[@]}"; do
       if [ "$CONFIGURE_MODPROBE" = "1" ] && [ "$name" = "nvdriver.conf" ]; then
-        # shellcheck disable=SC2086
-        for tok in $MODPROBE_ARGS; do
-          case "$tok" in
-            \"*\") tok=${tok#\"}; tok=${tok%\"} ;;
-          esac
-          case "$tok" in
-            pci_target=*|pci-target=*)
-              val=${tok#*=}
-              val=${val#\"}; val=${val%\"}; val=${val#\'}; val=${val%\'}
-              target=$val
-              found=1
-              ;;
-          esac
-        done
+        apply_nvidia_rs_options_str "$MODPROBE_ARGS"
         continue
       fi
       file=${seen_conf[$name]}
@@ -139,46 +226,30 @@ selected_pci_target() {
         read -r kw mod rest <<< "$full_line"
         full_line=""
         if [ "$kw" = "options" ] && [ "${mod//-/_}" = "nvidia_rs" ]; then
-          # shellcheck disable=SC2086
-          for tok in $rest; do
-            case "$tok" in
-              \"*\") tok=${tok#\"}; tok=${tok%\"} ;;
-            esac
-            case "$tok" in
-              pci_target=*|pci-target=*)
-                val=${tok#*=}
-                val=${val#\"}; val=${val%\"}; val=${val#\'}; val=${val%\'}
-                target=$val
-                found=1
-                ;;
-            esac
-          done
+          apply_nvidia_rs_options_str "$rest"
         fi
       done < "$file"
     done
   fi
 
-  # shellcheck disable=SC2086
-  for tok in $MODPROBE_ARGS; do
-    case "$tok" in
-      \"*\") tok=${tok#\"}; tok=${tok%\"} ;;
-    esac
-    case "$tok" in
-      pci_target=*|pci-target=*)
-        val=${tok#*=}
-        val=${val#\"}; val=${val%\"}; val=${val#\'}; val=${val%\'}
-        target=$val
-        found=1
-        ;;
-    esac
-  done
+  apply_nvidia_rs_options_str "$MODPROBE_ARGS"
   if [ "$noglob_was_set" = "0" ]; then
     set +f
   fi
-  if [ "$found" = "0" ]; then
-    target="*"
+  if [ "$opt_pci_target_set" = "0" ]; then
+    opt_pci_target="*"
   fi
-  printf '%s' "$target"
+  SELECTED_PCI_TARGET=$opt_pci_target
+  EFFECTIVE_RUNTIME_ENGINES=$opt_runtime_engines
+  EFFECTIVE_BRINGUP=$opt_bringup
+  # Matches `resolve_bringup_mode()` + `boot_maxwell_pascal_pre_gsp_inner()` in
+  # `src/nvidia/kernel/adapter_start.rs`: GM20x loads ACR whenever `bringup > 0`
+  # or `runtime_engines != 0`; when both are 0, legacy engine init exits at level 0.
+  if [ "$opt_bringup" -gt 0 ] || [ "$opt_runtime_engines" != "0" ]; then
+    EFFECTIVE_LOADS_GM20X_ACR=1
+  else
+    EFFECTIVE_LOADS_GM20X_ACR=0
+  fi
 }
 
 pci_target_matches() {
@@ -392,14 +463,25 @@ echo "== prepare firmware =="
 # Extract/refresh packed pre-GSP firmware (GV100 / Maxwell / Pascal) BEFORE unbinding or
 # unloading the running driver so a missing or stale GM107 pack fails cleanly without
 # disrupting the live GPU driver.
-SELECTED_PCI_TARGET=$(selected_pci_target)
+# Effective `nvidia_rs` options (`pci_target`, `runtime_engines`, `bringup`) are derived
+# from modprobe.d and MODPROBE_ARGS; kernel command-line module parameters (`nvidia_rs.*`)
+# are not visible to install.sh.
+SELECTED_PCI_TARGET="*"
+EFFECTIVE_RUNTIME_ENGINES=1
+EFFECTIVE_BRINGUP=0
+EFFECTIVE_LOADS_GM20X_ACR=1
+resolve_nvidia_rs_options
 NEED_GM107_FW=0
 NEED_GM20X_ACR_FW=0
 if has_gm107_gpu "$SELECTED_PCI_TARGET"; then
   NEED_GM107_FW=1
 fi
 if has_gm20x_acr_gpu "$SELECTED_PCI_TARGET"; then
-  NEED_GM20X_ACR_FW=1
+  if [ "$EFFECTIVE_LOADS_GM20X_ACR" = "1" ]; then
+    NEED_GM20X_ACR_FW=1
+  else
+    echo "NOTE: GM20x ACR requirement skipped because effective modprobe.d/MODPROBE_ARGS options (runtime_engines=$EFFECTIVE_RUNTIME_ENGINES bringup=$EFFECTIVE_BRINGUP) do not load ACR (kernel command-line nvidia_rs.* module parameters are not visible to install.sh)." >&2
+  fi
 fi
 SKIP_STALE_GM20X_COPY=0
 PRESERVE_SYS_GM20X=0
@@ -427,7 +509,7 @@ if [ "$NEED_GM107_FW" = "1" ] && [ "$NEED_GM20X_ACR_FW" = "1" ]; then
       echo "WARN: staged $GM20X_STAGE_FW does not satisfy both GM107 netlist $GM107_NETLIST_DESC and GM20x ACR; preserving valid $GM20X_SYS_FW." >&2
     fi
   else
-    echo "ABORT: both GM107 and GM20x GPUs are selected (pci_target=$SELECTED_PCI_TARGET), but no single gm20x.fw pack contains both a valid GM107 nonsecure FECS/GPCCS netlist ($GM107_NETLIST_DESC) and valid GM20x ACR records." >&2
+    echo "ABORT: both GM107 and GM20x GPUs are selected (pci_target=$SELECTED_PCI_TARGET, runtime_engines=$EFFECTIVE_RUNTIME_ENGINES, bringup=$EFFECTIVE_BRINGUP; kernel command-line nvidia_rs.* module parameters are not visible to install.sh), but no single gm20x.fw pack contains both a valid GM107 nonsecure FECS/GPCCS netlist ($GM107_NETLIST_DESC) and valid GM20x ACR records." >&2
     echo "       Existing driver was left untouched. Provide the 580.178.04 nv-kernel.o_binary and run:" >&2
     echo "       python3 tools/extract_gv100_firmware.py --rm-object /path/to/580.178.04/nv-kernel.o_binary --family gm20x" >&2
     echo "       (or place it under /usr/src/nvidia-580.178.04/nvidia/nv-kernel.o_binary and rerun ./install.sh)." >&2

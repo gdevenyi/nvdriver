@@ -105,6 +105,25 @@ const fn legacy_chip_name_bytes(id: LegacyChipId) -> &'static [u8] {
     }
 }
 
+/// Result of looking up an RM channel object during UVM channel retention, separating a
+/// missing RM lookup from a GR context-clone failure on an existing channel.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RetainedChannelLookup {
+    /// Channel found in RM (with GR context ready when on runlist 0).
+    Found {
+        runlist_id: u32,
+        group_id: u32,
+        chid: u32,
+        inst_addr: u64,
+        ctx_vram: u64,
+        ctx_size: u64,
+    },
+    /// RM API node not ready or channel handle absent; preserve fallback zeroed metadata.
+    Missing(NvStatus),
+    /// Channel exists in RM, but cloning/preparing its GR context buffer failed; abort retention.
+    ContextCloneError(NvStatus),
+}
+
 /// Active and maximum GPC/TPC geometry for Maxwell (`GM107`–`GM206`) and Pascal
 /// (`GP100`–`GP108`) GPUs reported via `UvmGpuInfo` and `UvmGpuAddressSpaceInfo`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2845,6 +2864,34 @@ impl UvmInterfaceRegistry {
             }
         }
         NV_ERR_INVALID_OBJECT_HANDLE
+    }
+
+    /// Resolves a provisional retained channel handle against RM's channel/context lookup:
+    /// - `Found`: keeps the retained handle and returns the resolved hardware metadata.
+    /// - `Missing`: preserves legacy missing-lookup behavior (keeps handle, returns `Ok(None)`).
+    /// - `ContextCloneError(st)`: releases the provisional handle and propagates `Err(st)`.
+    pub fn finish_retain_channel_lookup(
+        &mut self,
+        retained_channel: u64,
+        lookup: RetainedChannelLookup,
+    ) -> Result<Option<(u32, u32, u32, u64, u64, u64)>, NvStatus> {
+        match lookup {
+            RetainedChannelLookup::Found {
+                runlist_id,
+                group_id,
+                chid,
+                inst_addr,
+                ctx_vram,
+                ctx_size,
+            } => Ok(Some((
+                runlist_id, group_id, chid, inst_addr, ctx_vram, ctx_size,
+            ))),
+            RetainedChannelLookup::Missing(_) => Ok(None),
+            RetainedChannelLookup::ContextCloneError(st) => {
+                let _ = self.release_channel(retained_channel);
+                Err(st)
+            }
+        }
     }
 
     /// `nvUvmInterfacePagingChannelsMap` (`nv_uvm_interface.c:1529-1550`).
@@ -7673,9 +7720,60 @@ mod tests {
             Err(NV_ERR_GPU_UUID_NOT_FOUND)
         );
 
-        // 2. Rebinding the same UUID (even reusing the same gpu_id or a new gpu_id) advances
-        //    bind_epoch: pre-rebind vas1/tsg1 MUST remain rejected, while post-rebind vas2/tsg2
-        //    succeeds and vas1 retains its creation-time gpu_id for cleanup.
+        // 2. Rebinding the same UUID with the SAME numeric gpu_id (10 -> 10) and a new BAR0
+        //    mapping advances bind_epoch: pre-rebind vas1/tsg1 MUST remain rejected (proving
+        //    admission checks bind_epoch rather than gpu_id), while a post-rebind VAS+TSG succeeds.
+        reg.register_live_legacy_gpu(
+            10,
+            gm107,
+            uuid,
+            2 * 1024 * 1024 * 1024,
+            false,
+            0x1800,
+            0xab00_0000,
+            0,
+            0,
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            reg.channel_allocate(tsg1, ch_params),
+            Err(NV_ERR_GPU_UUID_NOT_FOUND)
+        );
+        let tsg1_same_id_late = reg
+            .tsg_allocate(
+                vas1,
+                UvmGpuTsgAllocParams {
+                    engine_type: 1,
+                    engine_index: 0,
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            reg.channel_allocate(tsg1_same_id_late, ch_params),
+            Err(NV_ERR_GPU_UUID_NOT_FOUND)
+        );
+        let (vas_same_id, _) = reg
+            .address_space_create(dev, 0x1000_0000, 0x10_0000_0000, false)
+            .unwrap();
+        reg.set_vas_hw_pdb(vas_same_id, 0x1880_0000, 0x1881_0000);
+        let tsg_same_id = reg
+            .tsg_allocate(
+                vas_same_id,
+                UvmGpuTsgAllocParams {
+                    engine_type: 1,
+                    engine_index: 0,
+                },
+            )
+            .unwrap();
+        let ch_same_id = reg.channel_allocate(tsg_same_id, ch_params).unwrap();
+        assert_eq!(reg.channel_destroy(ch_same_id), NvStatus::OK);
+
+        // 3. Rebinding the same UUID to a different numeric gpu_id (10 -> 20) advances
+        //    bind_epoch again: all earlier TSGs remain rejected, post-rebind vas2/tsg2
+        //    succeeds, and vas1 retains its creation-time gpu_id for cleanup attribution.
+        reg.mark_gpu_removing(&uuid);
         reg.register_live_legacy_gpu(
             20,
             gm107,
@@ -7692,6 +7790,10 @@ mod tests {
         .unwrap();
         assert_eq!(
             reg.channel_allocate(tsg1, ch_params),
+            Err(NV_ERR_GPU_UUID_NOT_FOUND)
+        );
+        assert_eq!(
+            reg.channel_allocate(tsg_same_id, ch_params),
             Err(NV_ERR_GPU_UUID_NOT_FOUND)
         );
         // Even a fresh TSG on stale pre-rebind vas1 must be rejected by channel_allocate.
@@ -7731,5 +7833,82 @@ mod tests {
         assert_eq!(reg.vas_roots_for_cleanup(vas2).unwrap().gpu_id, 20);
         assert!(reg.any_vas_uses_root(10, 0x1110_0000));
         assert!(!reg.any_vas_uses_root(20, 0x1110_0000));
+    }
+
+    #[test]
+    fn finish_retain_channel_lookup_propagates_clone_errors_and_releases_handle() {
+        let mut reg = UvmInterfaceRegistry::new(false, false);
+        let uuid = [0x44u8; 16];
+        let gm107 = crate::gpu::legacy_hal::chip::profile_for_chip(
+            crate::gpu::legacy_hal::chip::ChipId::Gm107,
+        );
+        reg.register_live_legacy_gpu(
+            1,
+            gm107,
+            uuid,
+            2 * 1024 * 1024 * 1024,
+            false,
+            0x1000,
+            0xaa00_0000,
+            0,
+            0,
+            None,
+            None,
+        )
+        .unwrap();
+        let (s, _) = reg.session_create().unwrap();
+        let dev = reg.device_create(s, &uuid).unwrap();
+        let (vas, _) = reg
+            .address_space_create(dev, 0x1000_0000, 0x10_0000_0000, false)
+            .unwrap();
+
+        // Context-clone failures (INVALID_STATE from PRAMIN error, NO_MEMORY, or 0x65 timeout)
+        // must release the provisional retained handle and return the error status.
+        for err in [
+            crate::rmapi::status::INVALID_STATE,
+            crate::rmapi::status::NO_MEMORY,
+            NvStatus(0x65),
+        ] {
+            let h = reg.retain_channel(vas, 0xc1, 0x10).unwrap();
+            assert_eq!(
+                reg.finish_retain_channel_lookup(h, RetainedChannelLookup::ContextCloneError(err)),
+                Err(err)
+            );
+            assert!(reg.retained_channel_info(h).is_none());
+            assert_eq!(reg.release_channel(h), NV_ERR_INVALID_OBJECT_HANDLE);
+        }
+
+        // Missing RM lookup preserves existing behavior: keeps handle retained and returns None.
+        for missing in [
+            crate::rmapi::status::INVALID_CHANNEL,
+            crate::rmapi::status::INVALID_STATE,
+        ] {
+            let h = reg.retain_channel(vas, 0xc1, 0x11).unwrap();
+            assert_eq!(
+                reg.finish_retain_channel_lookup(h, RetainedChannelLookup::Missing(missing)),
+                Ok(None)
+            );
+            assert_eq!(reg.retained_channel_info(h), Some((vas, 0xc1, 0x11)));
+            assert_eq!(reg.release_channel(h), NvStatus::OK);
+        }
+
+        // Successful lookup keeps handle retained and returns exact hardware channel metadata.
+        let h = reg.retain_channel(vas, 0xc1, 0x12).unwrap();
+        assert_eq!(
+            reg.finish_retain_channel_lookup(
+                h,
+                RetainedChannelLookup::Found {
+                    runlist_id: 0,
+                    group_id: 3,
+                    chid: 7,
+                    inst_addr: 0x1234_0000,
+                    ctx_vram: 0x5678_0000,
+                    ctx_size: 0x2_0000,
+                }
+            ),
+            Ok(Some((0, 3, 7, 0x1234_0000, 0x5678_0000, 0x2_0000)))
+        );
+        assert_eq!(reg.retained_channel_info(h), Some((vas, 0xc1, 0x12)));
+        assert_eq!(reg.release_channel(h), NvStatus::OK);
     }
 }

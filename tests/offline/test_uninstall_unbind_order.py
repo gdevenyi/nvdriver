@@ -808,21 +808,138 @@ class InstallGm107FirmwareOrder(unittest.TestCase):
             events,
         )
 
-        # Extraction can refresh split packs into one combined pack before unbind.
+        # Extraction can refresh both a stale staged pack and a missing staged pack into one
+        # combined pack strictly BEFORE unbinding any active device.
+        for label, stage_fw in (('stale_stage_acr_only', acr_only), ('missing_stage', None)):
+            with self.subTest(case=f'refresh_before_unbind_{label}'):
+                rc, events, stderr = self.exercise(
+                    pci_device_id='0x1380',
+                    extra_devices=[('0000:02:00.0', '0x13c2')],
+                    stage_gm20x=stage_fw,
+                    sys_gm20x=gm107_only,
+                    has_source=True,
+                    refresh_ok=True,
+                )
+                self.assertEqual(rc, 0, stderr)
+                ext_idx = next(i for i, e in enumerate(events) if e.startswith('extract:gm20x:'))
+                first_unbind_idx = next(i for i, e in enumerate(events) if e.startswith('unbind:'))
+                self.assertLess(ext_idx, first_unbind_idx, events)
+                self.assertIn(
+                    'install:target/firmware/nvidia-rs/580.178.04/gm20x.fw->/lib/firmware/nvidia-rs/580.178.04/gm20x.fw',
+                    events,
+                )
+
+    def test_quoted_pci_target_list_with_spaces_enforces_gm107_gate(self):
+        # Quoted lists containing spaces where the GM107 BDF (0000:01:00.0) is NOT first must
+        # preserve the complete value after stripping quotes so the GM107 firmware gate stays armed.
+        extra = [('0000:02:00.0', '0x1db5'), ('0000:03:00.0', '0x1db5')]
+        for label, conf_line in (
+            ('value_quoted_hyphen', 'options nvidia_rs pci-target="0000:02:00.0, 0000:03:00.0,0000:01:00.0"\n'),
+            ('whole_token_quoted', 'options nvidia_rs "pci_target=0000:02:00.0, 0000:03:00.0,0000:01:00.0"\n'),
+        ):
+            with self.subTest(source='modprobe.d', case=label):
+                rc, events, stderr = self.exercise(
+                    pci_device_id='0x1380',
+                    extra_devices=extra,
+                    stage_gm20x=_make_fw_pack(False),
+                    has_source=False,
+                    modprobe_args='runtime_engines=1',
+                    modprobe_confs={'nvdriver.conf': conf_line},
+                    configure_modprobe='0',
+                )
+                self.assertNotEqual(rc, 0)
+                self.assertIn('0x1147e08', stderr)
+                self.assertFalse(
+                    [e for e in events if e.startswith(('unbind:', 'rmmod:', 'install:'))],
+                    events,
+                )
+
+        for args in (
+            'runtime_engines=1 pci-target="0000:02:00.0, 0000:03:00.0,0000:01:00.0"',
+            'runtime_engines=1 "pci_target=0000:02:00.0, 0000:03:00.0,0000:01:00.0"',
+        ):
+            for cfg in ('0', '1'):
+                with self.subTest(source='MODPROBE_ARGS', modprobe_args=args, configure_modprobe=cfg):
+                    rc, events, stderr = self.exercise(
+                        pci_device_id='0x1380',
+                        extra_devices=extra,
+                        stage_gm20x=_make_fw_pack(False),
+                        has_source=False,
+                        modprobe_args=args,
+                        configure_modprobe=cfg,
+                    )
+                    self.assertNotEqual(rc, 0)
+                    self.assertIn('0x1147e08', stderr)
+                    self.assertFalse(
+                        [e for e in events if e.startswith(('unbind:', 'rmmod:', 'install:'))],
+                        events,
+                    )
+
+        # Quoted list with spaces excluding GM107 (0000:01:00.0 not an exact comma element) proceeds.
         rc, events, stderr = self.exercise(
             pci_device_id='0x1380',
-            extra_devices=[('0000:02:00.0', '0x13c2')],
-            stage_gm20x=acr_only,
-            sys_gm20x=gm107_only,
-            has_source=True,
-            refresh_ok=True,
+            extra_devices=extra,
+            stage_gm20x=_make_fw_pack(False),
+            has_source=False,
+            modprobe_args='runtime_engines=1',
+            modprobe_confs={
+                'nvdriver.conf': 'options nvidia_rs pci-target="0000:02:00.0, 0000:03:00.0"\n',
+            },
+            configure_modprobe='0',
         )
         self.assertEqual(rc, 0, stderr)
-        self.assertTrue(any(e.startswith('extract:gm20x:') for e in events), events)
-        self.assertIn(
-            'install:target/firmware/nvidia-rs/580.178.04/gm20x.fw->/lib/firmware/nvidia-rs/580.178.04/gm20x.fw',
-            events,
-        )
+        self.assertIn('rmmod:nvidia_rs', events)
+
+    def test_mixed_gm107_gm204_acr_preflight_respects_runtime_engines_and_bringup(self):
+        gm107_only = _make_fw_pack(True, has_gm20x_acr=False)
+
+        # With runtime_engines=0 and bringup=0 (default), GM20x ACR is not loaded, so a mixed
+        # GM107 + GM204 host with a valid GM107-only installed pack must NOT abort.
+        for label, args, confs in (
+            ('modprobe_args_runtime_0', 'runtime_engines=0', None),
+            (
+                'modprobe_conf_runtime_0',
+                'pci_target=*',
+                {'nvdriver.conf': 'options nvidia_rs runtime-engines=0\n'},
+            ),
+        ):
+            with self.subTest(case=label):
+                rc, events, stderr = self.exercise(
+                    pci_device_id='0x1380',
+                    extra_devices=[('0000:02:00.0', '0x13c2')],
+                    stage_gm20x=None,
+                    sys_gm20x=gm107_only,
+                    has_source=False,
+                    modprobe_args=args,
+                    modprobe_confs=confs,
+                    configure_modprobe='0',
+                )
+                self.assertEqual(rc, 0, stderr)
+                self.assertIn('nvidia_rs.*', stderr)
+                self.assertIn('rmmod:nvidia_rs', events)
+
+        # With runtime_engines=1 (default) or bringup >= 1, GM20x ACR IS loaded, so mixed
+        # GM107 + GM204 with only a GM107 netlist must abort before unbind.
+        for label, args in (
+            ('runtime_1', 'runtime_engines=1'),
+            ('runtime_0_bringup_1', 'runtime_engines=0 bringup=1'),
+        ):
+            with self.subTest(case=label):
+                rc, events, stderr = self.exercise(
+                    pci_device_id='0x1380',
+                    extra_devices=[('0000:02:00.0', '0x13c2')],
+                    stage_gm20x=None,
+                    sys_gm20x=gm107_only,
+                    has_source=False,
+                    modprobe_args=args,
+                )
+                self.assertNotEqual(rc, 0)
+                self.assertIn('nvidia_rs.*', stderr)
+                self.assertIn('Existing driver was left untouched', stderr)
+                self.assertFalse(
+                    [e for e in events if e.startswith(('unbind:', 'rmmod:', 'install:'))],
+                    events,
+                )
 
     def test_gv100_only_selection_preserves_installed_gm107_pack_over_acr_only_stage(self):
         # When pci_target selects only GV100, do not overwrite an installed valid GM107 pack

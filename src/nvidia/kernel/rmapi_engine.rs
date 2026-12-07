@@ -2687,6 +2687,7 @@ impl LiveEngine {
 
         let saved_pdes = unsafe { &mut *core::ptr::addr_of_mut!(SAVED_PDE_COPIES) };
         let mut copy_count = 0usize;
+        let mut global_pde_copy_slot: Option<usize> = None;
         let should_copy = copy_src_vram_pde3 != 0 && vidmem && copy_src_vram_pde3 != new_pde3;
         if should_copy {
             if let Some((_, _, gpfifo_start, gpfifo_end)) = maxwell_info {
@@ -2712,6 +2713,9 @@ impl LiveEngine {
                         return false;
                     }
                     saved_pdes[copy_count] = (off, src_lo, src_hi, prev_lo, prev_hi);
+                    if is_gpfifo && pde_idx == gpfifo_start {
+                        global_pde_copy_slot = Some(copy_count);
+                    }
                     copy_count += 1;
                     if is_gpfifo {
                         copied_gpfifo = true;
@@ -2740,6 +2744,7 @@ impl LiveEngine {
                 };
                 saved_pdes[0] = (0, src_lo, src_hi, prev_lo, prev_hi);
                 copy_count = 1;
+                global_pde_copy_slot = Some(0);
             }
         }
 
@@ -2766,6 +2771,59 @@ impl LiveEngine {
                     return SetPageDirOutcome::FailedRolledBack;
                 };
                 saved_insts[idx] = [w0, w1, w2, w3];
+            }
+        }
+
+        let dst_was_confirmed = self.has_mapped_global_root(new_pde3);
+        let mut src_confirmed_key = if global_pde_copy_slot.is_some() {
+            self.confirmed_global_branch_key(copy_src_vram_pde3)
+        } else {
+            None
+        };
+        let mut mapped_src_for_dst = false;
+        if let Some(global_slot) = global_pde_copy_slot {
+            if dst_was_confirmed && src_confirmed_key.is_none() {
+                // `new_pde3` already has confirmed global GR buffer mappings that live channels
+                // rely on, while `copy_src_vram_pde3` is not confirmed populated (e.g. a fresh
+                // MMU v2 VA space with a prewired `PDE3[0]` and no leaf PTEs yet). Reinstall
+                // all 3 global mappings into the source branch BEFORE writing `new_pde3` so
+                // `new_pde3` never loses them and an unpopulated branch is never falsely marked
+                // confirmed.
+                match self.uvm_map_global_ctx_in_pde3(copy_src_vram_pde3) {
+                    UvmMapOutcome::Ok => {
+                        mapped_src_for_dst = self.has_mapped_global_root(copy_src_vram_pde3);
+                        src_confirmed_key = self.confirmed_global_branch_key(copy_src_vram_pde3);
+                        let off = saved_pdes[global_slot].0;
+                        let (Some(src_lo), Some(src_hi)) = (
+                            self.pramin_read32_checked(copy_src_vram_pde3 + off),
+                            self.pramin_read32_checked(copy_src_vram_pde3 + off + 4),
+                        ) else {
+                            if mapped_src_for_dst
+                                && !self.uvm_unmap_global_ctx_in_pde3(copy_src_vram_pde3)
+                            {
+                                return SetPageDirOutcome::FailedUnconfirmed;
+                            }
+                            return SetPageDirOutcome::FailedRolledBack;
+                        };
+                        saved_pdes[global_slot].1 = src_lo;
+                        saved_pdes[global_slot].2 = src_hi;
+                    }
+                    UvmMapOutcome::FailedRolledBack => {
+                        return SetPageDirOutcome::FailedRolledBack;
+                    }
+                    UvmMapOutcome::FailedUnconfirmedRollback => {
+                        return SetPageDirOutcome::FailedUnconfirmed;
+                    }
+                }
+            } else if src_confirmed_key.is_some() && !dst_was_confirmed {
+                // Pre-reserve tracking capacity BEFORE any hardware writes so committing a copy
+                // of a confirmed branch into an untracked `new_pde3` cannot fail to record
+                // sharing under OOM.
+                if !self.mapped_global_roots.iter().any(|slot| slot.root == 0)
+                    && !self.mapped_global_roots.reserve_one()
+                {
+                    return SetPageDirOutcome::FailedRolledBack;
+                }
             }
         }
 
@@ -2886,26 +2944,32 @@ impl LiveEngine {
             if !(old_tlb_ok && new_tlb_ok) {
                 rollback_ok = false;
             }
+            if mapped_src_for_dst && !self.uvm_unmap_global_ctx_in_pde3(copy_src_vram_pde3) {
+                rollback_ok = false;
+            }
             return if rollback_ok {
                 SetPageDirOutcome::FailedRolledBack
             } else {
                 SetPageDirOutcome::FailedUnconfirmed
             };
         }
-        // Refresh destination's cached `shared_pde_key` when a VRAM PDE copy committed
-        // onto a root already tracked in `mapped_global_roots`, so retiring the source
-        // root later cannot leave a stale key that misleads `rollback_v2_globals` or
-        // `uvm_unmap_global_ctx_in_pde3`.
-        if should_copy && copy_count > 0 && self.has_mapped_global_root(new_pde3) {
-            match self.read_global_shared_pde_key(new_pde3) {
-                Ok(Some(k)) => self.record_mapped_global_root(new_pde3, k),
-                Ok(None) => self.forget_mapped_global_root(new_pde3),
-                Err(()) => {
-                    let fallback = self
-                        .mapped_global_root_key(copy_src_vram_pde3)
-                        .unwrap_or(0);
-                    self.record_mapped_global_root(new_pde3, fallback);
+        // Record or refresh `new_pde3` in `mapped_global_roots` ONLY when the copied branch is
+        // confirmed to hold all 3 global GR buffer mappings (including when `new_pde3` was not
+        // previously tracked), so retiring `copy_src_vram_pde3` later cannot leave shared leaf
+        // PTEs unprotected during `rollback_v2_globals` or `uvm_unmap_global_ctx_in_pde3`, while
+        // an unpopulated directory pointer is never falsely marked confirmed.
+        if global_pde_copy_slot.is_some() {
+            if let Some(fallback) = src_confirmed_key {
+                match self.read_global_shared_pde_key(new_pde3) {
+                    Ok(Some(k)) => self.record_mapped_global_root(new_pde3, k),
+                    Ok(None) => self.forget_mapped_global_root(new_pde3),
+                    Err(()) => self.record_mapped_global_root(new_pde3, fallback),
                 }
+                if mapped_src_for_dst {
+                    self.forget_mapped_global_root(copy_src_vram_pde3);
+                }
+            } else if dst_was_confirmed {
+                self.forget_mapped_global_root(new_pde3);
             }
         }
         SetPageDirOutcome::Ok
@@ -3032,6 +3096,36 @@ impl LiveEngine {
             .iter()
             .find(|slot| slot.root == pde3)
             .map(|slot| slot.shared_pde_key)
+    }
+
+    /// Returns `Some(key)` when `pde3`'s global-buffer directory branch is confirmed to contain
+    /// all 3 global GR circular-buffer leaf mappings — either because `pde3` itself is tracked
+    /// in `mapped_global_roots` (`key` may be `0` if unknown) or because its lower shared
+    /// directory matches another confirmed root in `mapped_global_roots`.
+    #[inline(never)]
+    fn confirmed_global_branch_key(&self, pde3: u64) -> Option<u64> {
+        if pde3 == 0 {
+            return None;
+        }
+        if let Some(k) = self.mapped_global_root_key(pde3) {
+            return Some(k);
+        }
+        match self.read_global_shared_pde_key(pde3) {
+            Ok(Some(k)) if self.global_pde_shared_with_other_root(pde3, k) => Some(k),
+            _ => None,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_rollback_v2_globals(
+        &mut self,
+        pde3: u64,
+        completed_idx: usize,
+        partial_va: u64,
+        partial_pages: u64,
+    ) -> UvmMapOutcome {
+        let globals = self.global_ctx_buffers_phys();
+        self.rollback_v2_globals(pde3, &globals, completed_idx, partial_va, partial_pages)
     }
 
     #[inline(never)]
@@ -4588,47 +4682,39 @@ impl LiveEngine {
         if self.scrub_ce.retire_pending && !self.stop_scrub_ce(runlists) {
             return Err(NvStatus(0x65));
         }
-        if let Some(pos) = self
+        let pos = if let Some(pos) = self
             .tsg_gr_ctxs
             .iter()
             .position(|s| !s.active && s.vram != 0)
             .or_else(|| self.tsg_gr_ctxs.iter().position(|s| !s.active))
         {
-            let vram = if self.tsg_gr_ctxs.as_slice()[pos].vram != 0 {
-                self.tsg_gr_ctxs.as_slice()[pos].vram
-            } else {
-                match self.alloc_vram(main_sz, 0x1000) {
-                    Some(v) => v,
-                    None => return Err(status::NO_MEMORY),
-                }
-            };
-            match self.scrub_ce_copy(vram, self.gr_ctx_vram, main_sz, runlists) {
-                ScrubCeOutcome::Done => {
-                    if self.arch_mode.is_maxwell() {
-                        self.reset_maxwell_cloned_gr_ctx_header(vram)?;
-                    }
-                }
-                ScrubCeOutcome::Unavailable => {
-                    self.clone_gr_ctx_pramin(vram, self.gr_ctx_vram, main_sz)?;
-                }
-                ScrubCeOutcome::RetirePending => {
-                    // Quarantine only this destination that actually received a submitted copy
-                    // whose CE retirement failed.
-                    self.tsg_gr_ctxs.as_mut_slice()[pos].vram = 0;
-                    return Err(NvStatus(0x65));
-                }
+            if self.tsg_gr_ctxs.as_slice()[pos].vram == 0 {
+                let Some(v) = self.alloc_vram(main_sz, 0x1000) else {
+                    return Err(status::NO_MEMORY);
+                };
+                self.tsg_gr_ctxs.as_mut_slice()[pos].vram = v;
             }
-            self.tsg_gr_ctxs.as_mut_slice()[pos] = TsgGrCtx {
-                active: true,
-                group_id,
-                vram,
+            pos
+        } else {
+            // Reserve tracking capacity BEFORE advancing `vram_cursor` so an OOM on
+            // `tsg_gr_ctxs` never leaks VRAM, and immediately retain the fresh VRAM in an
+            // inactive slot so a non-CE-pending copy/header/flush failure keeps it reusable.
+            if !self.tsg_gr_ctxs.reserve_one() {
+                return Err(status::NO_MEMORY);
+            }
+            let Some(v) = self.alloc_vram(main_sz, 0x1000) else {
+                return Err(status::NO_MEMORY);
             };
-            return Ok((vram, main_sz));
-        }
-        let vram = match self.alloc_vram(main_sz, 0x1000) {
-            Some(v) => v,
-            None => return Err(status::NO_MEMORY),
+            let Some(pos) = self.tsg_gr_ctxs.push(TsgGrCtx {
+                active: false,
+                group_id: 0,
+                vram: v,
+            }) else {
+                return Err(status::NO_MEMORY);
+            };
+            pos
         };
+        let vram = self.tsg_gr_ctxs.as_slice()[pos].vram;
         match self.scrub_ce_copy(vram, self.gr_ctx_vram, main_sz, runlists) {
             ScrubCeOutcome::Done => {
                 if self.arch_mode.is_maxwell() {
@@ -4638,19 +4724,18 @@ impl LiveEngine {
             ScrubCeOutcome::Unavailable => {
                 self.clone_gr_ctx_pramin(vram, self.gr_ctx_vram, main_sz)?;
             }
-            ScrubCeOutcome::RetirePending => return Err(NvStatus(0x65)),
+            ScrubCeOutcome::RetirePending => {
+                // Quarantine only this destination that actually received a submitted copy
+                // whose CE retirement failed.
+                self.tsg_gr_ctxs.as_mut_slice()[pos].vram = 0;
+                return Err(NvStatus(0x65));
+            }
         }
-        if self
-            .tsg_gr_ctxs
-            .push(TsgGrCtx {
-                active: true,
-                group_id,
-                vram,
-            })
-            .is_none()
-        {
-            return Err(status::NO_MEMORY);
-        }
+        self.tsg_gr_ctxs.as_mut_slice()[pos] = TsgGrCtx {
+            active: true,
+            group_id,
+            vram,
+        };
         Ok((vram, main_sz))
     }
 

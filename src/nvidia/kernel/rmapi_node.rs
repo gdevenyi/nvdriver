@@ -1615,41 +1615,44 @@ pub(crate) unsafe fn set_vaspace_page_directory_full(
     nv_rs_core::rmapi::status::OK
 }
 
-/// Cross-node lookup of a `0xc36f` channel object for `/dev/nvidia-rs-uvm`.
-/// Returns `Ok((runlist_id, group_id, chid, inst_addr, gr_ctx_vram, gr_ctx_size))` or an
-/// RM error status (e.g. `INVALID_CHANNEL`, `NV_ERR_TIMEOUT` on pending CE retirement).
+/// Cross-node lookup of a `0xc36f` channel object for `/dev/nvidia-rs-uvm` and UVM bridge
+/// channel retention, distinguishing a missing RM lookup from a GR context-clone failure.
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) unsafe fn lookup_channel(
     client: u32,
     handle: u32,
-) -> Result<(u32, u32, u32, u64, u64, u64), nv_rs_abi::NvStatus> {
+) -> nv_rs_core::uvm::interface_dispatch::RetainedChannelLookup {
+    use nv_rs_core::uvm::interface_dispatch::RetainedChannelLookup;
     unsafe {
         let ptr = RMAPI_NODE_PTR;
         if ptr.is_null() {
-            return Err(nv_rs_core::rmapi::status::INVALID_STATE);
+            return RetainedChannelLookup::Missing(nv_rs_core::rmapi::status::INVALID_STATE);
         }
         let node = &*ptr;
         let Some(info) = node.classes.channels.channel_info(client, handle) else {
-            return Err(nv_rs_core::rmapi::status::INVALID_CHANNEL);
+            return RetainedChannelLookup::Missing(nv_rs_core::rmapi::status::INVALID_CHANNEL);
         };
         let (ctx_vram, ctx_size) = if info.runlist == 0 {
             match (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).by_gpu_mut(info.gpu) {
                 Some(eng) => {
-                    eng.gr_context_buffer_for_group(info.group_id, &node.classes.channels)?
+                    match eng.gr_context_buffer_for_group(info.group_id, &node.classes.channels) {
+                        Ok(pair) => pair,
+                        Err(st) => return RetainedChannelLookup::ContextCloneError(st),
+                    }
                 }
                 None => (0, 0),
             }
         } else {
             (0, 0)
         };
-        Ok((
-            info.runlist,
-            info.group_id,
-            info.id,
-            info.instance.address,
+        RetainedChannelLookup::Found {
+            runlist_id: info.runlist,
+            group_id: info.group_id,
+            chid: info.id,
+            inst_addr: info.instance.address,
             ctx_vram,
             ctx_size,
-        ))
+        }
     }
 }
 
