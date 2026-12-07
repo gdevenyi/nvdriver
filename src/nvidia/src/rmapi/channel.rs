@@ -2540,6 +2540,10 @@ impl<A: RmAlloc> Table<A> {
         else {
             return status::INVALID_STATE;
         };
+        let dis_st = self.confirm_pending_rollback_disables(engine, channel.gpu, channel.runlist);
+        if dis_st != status::OK {
+            return dis_st;
+        }
         let result = engine.bind(channel.gpu, channel.id, word);
         if result != status::OK {
             return result;
@@ -3240,6 +3244,33 @@ impl<A: RmAlloc> Table<A> {
         status::OK
     }
 
+    /// Confirms any unfinished rollback disable on live `on_runlist` channels belonging to
+    /// `(gpu, runlist)` before a runlist image is built and submitted. Returns `status::OK` only
+    /// once every such channel has confirmed `engine.disable` (`OK` or `NOT_SUPPORTED`), leaving
+    /// unconfirmed channels pending and returning the failing error status immediately otherwise.
+    fn confirm_pending_rollback_disables(
+        &mut self,
+        engine: &mut dyn Engine,
+        gpu: u32,
+        runlist: u32,
+    ) -> NvStatus {
+        for channel in self.channels.iter_mut().flatten().filter(|ch| {
+            !ch.retire_pending
+                && ch.gpu == gpu
+                && ch.runlist == runlist
+                && ch.on_runlist
+                && ch.rollback_disable_pending
+        }) {
+            let disable_st = engine.disable(channel.gpu, channel.id);
+            if disable_st != status::OK && disable_st != status::NOT_SUPPORTED {
+                return disable_st;
+            }
+            channel.enabled = false;
+            channel.rollback_disable_pending = false;
+        }
+        status::OK
+    }
+
     fn submit_runlist_with_capacity_internal(
         &self,
         engine: &mut dyn Engine,
@@ -3247,6 +3278,18 @@ impl<A: RmAlloc> Table<A> {
         runlist: u32,
         max_entries: usize,
     ) -> (NvStatus, RunlistInterleaveMode, bool) {
+        // Defense-in-depth: never build or submit a runlist image containing a live channel whose
+        // prior rollback disable is still unconfirmed. Mutable callers confirm pending disables
+        // first via `confirm_pending_rollback_disables` so the confirmation path stays reachable.
+        if self.channels.iter().flatten().any(|ch| {
+            !ch.retire_pending
+                && ch.gpu == gpu
+                && ch.runlist == runlist
+                && ch.on_runlist
+                && ch.rollback_disable_pending
+        }) {
+            return (status::INVALID_STATE, RunlistInterleaveMode::Uniform, false);
+        }
         let max_entries = max_entries.min(engine.runlist_max_entries(gpu));
         let result = engine.runlist_begin(gpu, runlist);
         if result != status::OK {
@@ -3626,6 +3669,13 @@ impl<A: RmAlloc> Table<A> {
             channel.enabled = false;
             channel.rollback_disable_pending = false;
         }
+        // Also confirm any sibling group's live `on_runlist` channel on `(group.gpu, runlist)`
+        // whose rollback disable is still pending before staging this group or building the
+        // shared runlist image.
+        let sibling_dis_st = self.confirm_pending_rollback_disables(engine, group.gpu, runlist);
+        if sibling_dis_st != status::OK {
+            return sibling_dis_st;
+        }
         let (was_in_use, was_schedule_pending) = (group.in_use, group.schedule_pending);
         // Once a group is already in use (whether retrying a timed-out submission or servicing
         // a channel stopped externally with `reenable_on_bind`), already-staged members keep
@@ -3863,6 +3913,13 @@ impl<A: RmAlloc> Table<A> {
         if !in_use {
             return status::OK;
         }
+        let dis_st = self.confirm_pending_rollback_disables(engine, gpu, runlist);
+        if dis_st != status::OK {
+            if let Some(group_mut) = self.group_mut(client, handle) {
+                group_mut.timeslice_us = prev_timeslice;
+            }
+            return dis_st;
+        }
         let st = self.submit_runlist(engine, gpu, runlist);
         if st != status::OK {
             if let Some(group_mut) = self.group_mut(client, handle) {
@@ -3951,6 +4008,14 @@ impl<A: RmAlloc> Table<A> {
         }
         if !in_use {
             return (status::OK, RunlistInterleaveMode::Uniform);
+        }
+        let dis_st = self.confirm_pending_rollback_disables(engine, gpu, runlist);
+        if dis_st != status::OK {
+            if let Some(group_mut) = self.group_mut(client, handle) {
+                group_mut.timeslice_us = prev_timeslice;
+                group_mut.interleave_level = prev_interleave;
+            }
+            return (dis_st, RunlistInterleaveMode::Uniform);
         }
         let max_entries = engine.runlist_max_entries(gpu);
         let (st, mode) =
@@ -4263,7 +4328,9 @@ impl<A: RmAlloc> Table<A> {
             group.in_use = false;
             group.schedule_pending = false;
         }
-        let _ = self.submit_runlist(engine, gpu, runlist);
+        if self.confirm_pending_rollback_disables(engine, gpu, runlist) == status::OK {
+            let _ = self.submit_runlist(engine, gpu, runlist);
+        }
 
         // 3. Write Xid error notifier (index 0) on every channel in the faulting TSG.
         let time = engine.timestamp(gpu);
@@ -4716,6 +4783,9 @@ impl<A: RmAlloc> Table<A> {
         if engine.runlist_wait(gpu, runlist) != status::OK {
             return;
         }
+        if self.confirm_pending_rollback_disables(engine, gpu, runlist) != status::OK {
+            return;
+        }
         let (st, _, _) = self.submit_runlist_internal(engine, gpu, runlist);
         if st == status::OK {
             engine.runlist_flush(gpu);
@@ -4879,8 +4949,12 @@ impl<A: RmAlloc> Table<A> {
                     if let Some(channel) = self.channels[index].as_mut() {
                         channel.on_runlist = false;
                     }
-                    let (rm_st, _, submit_attempted) =
-                        self.submit_runlist_internal(engine, gpu, runlist);
+                    let dis_st = self.confirm_pending_rollback_disables(engine, gpu, runlist);
+                    let (rm_st, _, submit_attempted) = if dis_st == status::OK {
+                        self.submit_runlist_internal(engine, gpu, runlist)
+                    } else {
+                        (dis_st, RunlistInterleaveMode::Uniform, false)
+                    };
                     if rm_st == status::OK {
                         self.finalize_retired_on_runlist_with(engine, memory_os, gpu, runlist);
                     } else {
@@ -5216,20 +5290,31 @@ impl<A: RmAlloc> Table<A> {
             })
     }
 
-    /// Records that `stop_channel_context` confirmed the hardware CCSR disable for `(client,
-    /// channel)` even though the subsequent TSG preemption, WFI clear, or bus flush failed/timed
-    /// out. Tracks `eviction_unconfirmed = true` separately from original enable intent so
-    /// `CMD_SCHEDULE` cannot enable a channel whose context was not restored, while preserving
-    /// `reenable_on_bind` ONLY when the channel originally wanted to be enabled.
-    pub fn mark_channel_ccsr_disabled_unconfirmed(&mut self, client: u32, channel: u32) -> bool {
+    /// Records that `stop_channel_context` confirmed the hardware CCSR disable (or may have
+    /// disabled an enabled channel when readback failed) for `(client, channel)` even though
+    /// full context eviction failed/timed out. Tracks `eviction_unconfirmed = true` separately
+    /// from original enable intent so `CMD_SCHEDULE` cannot enable a channel whose context was
+    /// not restored, while preserving `reenable_on_bind` ONLY when the channel originally wanted
+    /// to be enabled. Clears `rollback_disable_pending` ONLY when `confirmed_disabled` is `true`
+    /// (CCSR readback confirmed `ENABLE == 0`); on `PossibleDisable` (`confirmed_disabled ==
+    /// false`), `rollback_disable_pending` stays set so a subsequent submit-only schedule still
+    /// retries `engine.disable`.
+    pub fn mark_channel_ccsr_disabled_unconfirmed(
+        &mut self,
+        client: u32,
+        channel: u32,
+        confirmed_disabled: bool,
+    ) -> bool {
         let Some(ch) = self.channel_mut(client, channel) else {
             return false;
         };
         ch.eviction_unconfirmed = true;
         if ch.rollback_disable_pending {
-            ch.enabled = false;
-            ch.rollback_disable_pending = false;
             ch.enable_staged = false;
+            if confirmed_disabled {
+                ch.enabled = false;
+                ch.rollback_disable_pending = false;
+            }
         } else if ch.enabled || ch.reenable_on_bind {
             ch.enabled = false;
             ch.enable_staged = false;
@@ -7869,7 +7954,7 @@ mod unit_tests {
             c.enable_staged = true;
             c.context_bound = true;
         }
-        assert!(table5.mark_channel_ccsr_disabled_unconfirmed(client, repl_h));
+        assert!(table5.mark_channel_ccsr_disabled_unconfirmed(client, repl_h, true));
         let c_after = table5.channel(client, repl_h).unwrap();
         assert!(c_after.context_bound);
         assert!(!c_after.enabled);
@@ -7900,7 +7985,7 @@ mod unit_tests {
             c.enable_staged = false;
             c.reenable_on_bind = false;
         }
-        assert!(table5.mark_channel_ccsr_disabled_unconfirmed(client, repl_h));
+        assert!(table5.mark_channel_ccsr_disabled_unconfirmed(client, repl_h, true));
         let c_unenabled = table5.channel(client, repl_h).unwrap();
         assert!(!c_unenabled.reenable_on_bind);
         assert!(c_unenabled.eviction_unconfirmed);
@@ -7917,5 +8002,38 @@ mod unit_tests {
             status::OK
         );
         assert_eq!(sched_eng.enables, 1);
+
+        // PossibleDisable (`confirmed_disabled = false`) on a channel with
+        // `rollback_disable_pending = true` must block enabling via `eviction_unconfirmed`
+        // WITHOUT clearing `rollback_disable_pending` or `enabled`, so a submit-only retry after
+        // `clear_eviction_unconfirmed` still retries `engine.disable`.
+        if let Some(c) = table5.channel_mut(client, repl_h) {
+            c.enabled = true;
+            c.rollback_disable_pending = true;
+            c.enable_staged = false;
+            c.reenable_on_bind = false;
+            c.disables = 1;
+        }
+        assert!(table5.mark_channel_ccsr_disabled_unconfirmed(client, repl_h, false));
+        let c_possible = table5.channel(client, repl_h).unwrap();
+        assert!(c_possible.eviction_unconfirmed);
+        assert!(c_possible.rollback_disable_pending);
+        assert!(c_possible.enabled);
+        assert!(!c_possible.reenable_on_bind);
+        assert!(table5.clear_eviction_unconfirmed(client, repl_h));
+        assert!(
+            table5
+                .channel(client, repl_h)
+                .unwrap()
+                .rollback_disable_pending
+        );
+        assert_eq!(
+            table5.schedule(&mut sched_eng, &DummyResolver, client, group_h, &[1, 0, 1]),
+            status::OK
+        );
+        let c_done = table5.channel(client, repl_h).unwrap();
+        assert!(!c_done.rollback_disable_pending);
+        assert!(!c_done.enabled);
+        assert_eq!(c_done.disables, 1);
     }
 }

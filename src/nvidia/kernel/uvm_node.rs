@@ -11,10 +11,11 @@ use nv_rs_core::uvm::ioctl::{self, MappingAttributes};
 use nv_rs_core::uvm::replayable_faults::{CoalescedFault, FaultMapResult, FaultPageMapper};
 use nv_rs_core::uvm::status;
 use nv_rs_core::uvm::va_space::{
-    map_external_host_pages, Backend, ChannelBindOutcome, ChannelInfo, ChannelMapOutcome,
-    ChannelResource, ChannelStop, ChannelUnmapOutcome, Environment, ExternalUnmapFailure,
-    GpuProperties, KernelFile, Protection, RmUserObject, SemaphorePoolMapOutcome,
-    SemaphorePoolRetention, TreeHold, Vma, FILE_CHANNELS, FILE_RANGES,
+    alloc_tree_pin_key as core_alloc_tree_pin_key, map_external_host_pages, Backend,
+    ChannelBindOutcome, ChannelInfo, ChannelMapOutcome, ChannelResource, ChannelStop,
+    ChannelUnmapOutcome, Environment, ExternalUnmapFailure, GpuProperties, KernelFile, Protection,
+    RmUserObject, SemaphorePoolMapOutcome, SemaphorePoolRetention, TreeHold, Vma, FILE_CHANNELS,
+    FILE_RANGES,
 };
 use nv_rs_core::gpu::legacy_hal::mmu_v1;
 use nv_rs_core::uvm::{mmu_v1 as uvm_mmu_v1, mmu_v2, mmu_v3};
@@ -777,12 +778,7 @@ static HAS_KEPT_TREES: core::sync::atomic::AtomicBool =
     core::sync::atomic::AtomicBool::new(false);
 
 fn alloc_tree_pin_key() -> u64 {
-    loop {
-        let key = NEXT_TREE_PIN_KEY.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-        if key != 0 {
-            return key;
-        }
-    }
+    core_alloc_tree_pin_key(&NEXT_TREE_PIN_KEY)
 }
 
 /// Lock-free hint checked by `rmapi_node` when a GPU confirms quiescence so the UVM deferred
@@ -2386,9 +2382,6 @@ impl Backend for KernelUvmBackend {
             if mapped_any {
                 tree.unmap_range(base, pool_len);
                 if !unsafe { flush_tree_tlb(tree) } {
-                    if tree.hold == TreeHold::Normal {
-                        tree.hold = TreeHold::Unstopped;
-                    }
                     table.record_pending_tree(pool_idx, tree_idx);
                     return Ok(SemaphorePoolMapOutcome::FailedRollbackUnconfirmed(NvStatus(
                         0x65,
@@ -2400,9 +2393,6 @@ impl Backend for KernelUvmBackend {
         if !unsafe { flush_tree_tlb(tree) } {
             tree.unmap_range(base, pool_len);
             if !unsafe { flush_tree_tlb(tree) } {
-                if tree.hold == TreeHold::Normal {
-                    tree.hold = TreeHold::Unstopped;
-                }
                 table.record_pending_tree(pool_idx, tree_idx);
                 return Ok(SemaphorePoolMapOutcome::FailedRollbackUnconfirmed(NvStatus(
                     0x65,

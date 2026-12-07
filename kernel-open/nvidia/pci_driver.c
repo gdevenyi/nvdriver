@@ -1943,19 +1943,64 @@ static int nv_rs_pci_recover_runtime_pm(struct nv_rs_gpu_owner *owner)
                     error = -EIO;
                 } else {
                     /* Teardown is now confirmed clear (or none pending).
-                     * Return PCI cleanly to D3hot/disabled with Bus Master off
-                     * so hardware state, Rust PM state (RUNTIME_SUSPENDED),
-                     * and Linux PM status (RPM_SUSPENDED) agree before clearing
-                     * dev->power.runtime_error. Rollback must confirm PCI_D3hot
-                     * (including keeping runtime_error and Rust recovery state
-                     * latched on PCI_DEV_FLAGS_NO_D3 or if D3hot is refused). */
-                    if (nv_rs_pm_suspend_rollback_pci(pdev, true) ||
-                        READ_ONCE(pdev->current_state) != PCI_D3hot) {
-                        error = -EIO;
-                    } else {
+                     * First try returning PCI cleanly to D3hot/disabled with Bus Master off
+                     * so hardware state, Rust PM state (RUNTIME_SUSPENDED), and Linux PM
+                     * status (RPM_SUSPENDED) agree before clearing dev->power.runtime_error.
+                     * If the device cannot complete the D3hot round trip (e.g.
+                     * PCI_DEV_FLAGS_NO_D3 or D3hot refused), complete active D0 recovery
+                     * instead so the device is not permanently stuck with runtime_error
+                     * latched after teardown has cleared, while keeping the fail-closed DMA
+                     * gate intact on any failure. */
+                    if (!nv_rs_pm_suspend_rollback_pci(pdev, true) &&
+                        READ_ONCE(pdev->current_state) == PCI_D3hot) {
                         error = pm_runtime_set_suspended(dev);
                         if (!error)
                             nv_rs_gpu_owner_clear_rpm_recovery(owner);
+                    } else {
+                        bool restarted_runtime = false;
+
+                        pci_set_power_state(pdev, PCI_D0);
+                        pci_restore_state(pdev);
+                        pci_clear_master(pdev);
+                        error = pci_enable_device_mem(pdev);
+                        if (error) {
+                            nv_rs_pm_suspend_rollback_pci(pdev, false);
+                            error = -EIO;
+                        } else {
+                            pci_clear_master(pdev);
+                            if (READ_ONCE(pdev->current_state) != PCI_D0 ||
+                                nv_rs_gpu_pm_verify_alive(gpu)) {
+                                nv_rs_pm_suspend_rollback_pci(pdev, true);
+                                error = -EIO;
+                            } else {
+                                pci_set_master(pdev);
+                                if ((flags & NV_RS_PM_RESUME_RESTART_RUNTIME) &&
+                                    nv_rs_runtime_engines()) {
+                                    nv_rs_gpu_owner_pm_resume_enter(owner);
+                                    nv_rs_pci_pm_resume_enter(lease);
+                                    error = nv_rs_gpu_owner_runtime_start(owner);
+                                    nv_rs_pci_pm_resume_leave(lease);
+                                    nv_rs_gpu_owner_pm_resume_leave(owner);
+                                    if (!error)
+                                        restarted_runtime = true;
+                                }
+                                if (error) {
+                                    nv_rs_pm_suspend_rollback_pci(pdev, true);
+                                    error = -EIO;
+                                } else {
+                                    error = pm_runtime_set_active(dev);
+                                    if (!error) {
+                                        nv_rs_gpu_pm_runtime_resume_finish(gpu);
+                                        nv_rs_gpu_owner_clear_rpm_recovery(owner);
+                                    } else {
+                                        if (restarted_runtime)
+                                            nv_rs_gpu_owner_runtime_stop(owner);
+                                        nv_rs_pm_suspend_rollback_pci(pdev, true);
+                                        error = -EIO;
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
             }

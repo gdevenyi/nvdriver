@@ -8062,6 +8062,354 @@ fn schedule_retries_failed_rollback_disable_before_submit_only_retry() {
     );
 }
 
+#[test]
+fn pending_rollback_disable_blocks_shared_runlist_image_until_confirmed() {
+    let mut world = World::new();
+    let client = world.client;
+    const TSG1_H: u32 = 0x5c00_2600;
+    const CH_1: u32 = 0x5c00_2601;
+    const TSG2_H: u32 = 0x5c00_2610;
+    const CH_2: u32 = 0x5c00_2611;
+    const TSG3_H: u32 = 0x5c00_2620;
+    const CH_3A: u32 = 0x5c00_2621;
+    const CH_3B: u32 = 0x5c00_2622;
+
+    // 1. Place CH_1 on runlist 2 (`ENGINE_COPY0 + 2`) with `disables == 1, on_runlist = true,
+    //    enabled = false` via `[1, 0, 1]`, then trigger a failed `[1, 0, 0]` rollback whose
+    //    `engine.disable` fails -> CH_1 keeps `on_runlist = true, enabled = true,
+    //    rollback_disable_pending = true`.
+    assert_eq!(
+        world
+            .alloc(
+                DEVICE,
+                TSG1_H,
+                channel::CLASS_GROUP,
+                &group_params(0, SPACE, channel::ENGINE_COPY0 + 2),
+            )
+            .0,
+        0
+    );
+    assert_eq!(
+        world
+            .channel(TSG1_H, CH_1, &ChannelParams::workload(0, NOTIFIER, 0))
+            .0,
+        0
+    );
+    assert!(world
+        .node
+        .classes
+        .channels
+        .set_context_bound(client, CH_1, true));
+    assert_eq!(
+        world.control(TSG1_H, channel::CMD_SCHEDULE, &[1, 0, 0]).0,
+        0
+    );
+    let ch_1_id = world.id(CH_1);
+    let ch_1_inst = world
+        .node
+        .classes
+        .channels
+        .channel(client, CH_1)
+        .unwrap()
+        .instance
+        .address;
+    assert!(world
+        .node
+        .classes
+        .channels
+        .rc_recover_by_instance(&mut world.engine, &mut world.os, GPU, ch_1_inst, 31, 1)
+        .is_some());
+    assert_eq!(
+        world.control(TSG1_H, channel::CMD_SCHEDULE, &[1, 0, 1]).0,
+        0
+    );
+    let ch1_rl = world
+        .node
+        .classes
+        .channels
+        .channel(client, CH_1)
+        .unwrap()
+        .runlist;
+
+    // Schedule sibling group TSG2 on the same runlist.
+    assert_eq!(
+        world
+            .alloc(
+                DEVICE,
+                TSG2_H,
+                channel::CLASS_GROUP,
+                &group_params(0, SPACE, channel::ENGINE_COPY0 + 2),
+            )
+            .0,
+        0
+    );
+    assert_eq!(
+        world
+            .channel(TSG2_H, CH_2, &ChannelParams::workload(1, NOTIFIER, 0))
+            .0,
+        0
+    );
+    assert!(world
+        .node
+        .classes
+        .channels
+        .set_context_bound(client, CH_2, true));
+    assert_eq!(
+        world.control(TSG2_H, channel::CMD_SCHEDULE, &[1, 0, 0]).0,
+        0
+    );
+
+    // Fail runlist-begin + disable on TSG1 `[1, 0, 0]` -> CH_1 keeps `on_runlist = true` AND
+    // `rollback_disable_pending = true`.
+    world.engine.fail = Some(("runlist-begin", status::TIMEOUT));
+    world.engine.fail_extra = Some(("disable", status::TIMEOUT));
+    assert_eq!(
+        world.control(TSG1_H, channel::CMD_SCHEDULE, &[1, 0, 0]).0,
+        status::TIMEOUT.0
+    );
+    {
+        let c1 = world.node.classes.channels.channel(client, CH_1).unwrap();
+        assert!(c1.on_runlist && c1.enabled && c1.rollback_disable_pending && c1.disables == 1);
+    }
+
+    // (a) Direct shared image builder MUST refuse to build/submit while `rollback_disable_pending`
+    //     is set on any `on_runlist` channel.
+    world.engine.fail = Some(("disable", status::TIMEOUT));
+    world.engine.fail_extra = None;
+    world.engine.take();
+    assert_eq!(
+        world.node.classes.channels.submit_runlist_with_capacity(
+            &mut world.engine,
+            GPU,
+            ch1_rl,
+            64
+        ),
+        status::INVALID_STATE
+    );
+    assert!(
+        !world
+            .engine
+            .log
+            .iter()
+            .any(|e| e.starts_with("runlist-begin")),
+        "shared image builder must abort before runlist-begin: {:?}",
+        world.engine.log
+    );
+
+    // (b) Timeslice update on sibling group TSG2 on the SAME runlist MUST retry `disable` on
+    //     CH_1 and abort without submitting or updating timeslice while `disable` fails.
+    let orig_ts = world
+        .node
+        .classes
+        .channels
+        .group(client, TSG2_H)
+        .unwrap()
+        .timeslice_us;
+    let new_ts_bytes = 5000u64.to_le_bytes();
+    world.engine.take();
+    assert_eq!(
+        world
+            .control(TSG2_H, channel::CMD_SET_TIMESLICE, &new_ts_bytes)
+            .0,
+        status::TIMEOUT.0
+    );
+    assert!(
+        world
+            .engine
+            .log
+            .iter()
+            .any(|e| e == &format!("disable ch={ch_1_id:x}")),
+        "sibling timeslice update must attempt pending rollback disable: {:?}",
+        world.engine.log
+    );
+    assert!(
+        !world
+            .engine
+            .log
+            .iter()
+            .any(|e| e.starts_with("runlist-begin")),
+        "sibling timeslice update must not build runlist while disable fails: {:?}",
+        world.engine.log
+    );
+    assert_eq!(
+        world
+            .node
+            .classes
+            .channels
+            .group(client, TSG2_H)
+            .unwrap()
+            .timeslice_us,
+        orig_ts
+    );
+
+    // Once `disable` succeeds, TSG2's timeslice update confirms CH_1 disable BEFORE building
+    // the runlist and completes cleanly!
+    world.engine.fail = None;
+    world.engine.take();
+    assert_eq!(
+        world
+            .control(TSG2_H, channel::CMD_SET_TIMESLICE, &new_ts_bytes)
+            .0,
+        0
+    );
+    let dis_pos = world
+        .engine
+        .log
+        .iter()
+        .position(|e| e == &format!("disable ch={ch_1_id:x}"))
+        .expect("sibling timeslice update must confirm pending disable");
+    let begin_pos = world
+        .engine
+        .log
+        .iter()
+        .position(|e| e.starts_with("runlist-begin"))
+        .expect("runlist must be built after disable confirms");
+    assert!(dis_pos < begin_pos);
+    {
+        let c1 = world.node.classes.channels.channel(client, CH_1).unwrap();
+        assert!(!c1.enabled && !c1.rollback_disable_pending && c1.disables == 1);
+    }
+    assert_eq!(
+        world
+            .node
+            .classes
+            .channels
+            .group(client, TSG2_H)
+            .unwrap()
+            .timeslice_us,
+        5000
+    );
+
+    // 2. Retirement reap inside `schedule` (with `retiring_runlist` set) while a sibling
+    //    `on_runlist` channel has `rollback_disable_pending = true`: reap refuses to submit while
+    //    `disable` fails (returning BUSY_RETRY without building runlist), and once `disable`
+    //    succeeds, reap confirms disable, finishes retirement, and `schedule` succeeds!
+    assert_eq!(
+        world
+            .alloc(
+                DEVICE,
+                TSG3_H,
+                channel::CLASS_GROUP,
+                &group_params(0, SPACE, channel::ENGINE_COPY0 + 2),
+            )
+            .0,
+        0
+    );
+    assert_eq!(
+        world
+            .channel(TSG3_H, CH_3A, &ChannelParams::workload(2, NOTIFIER, 0))
+            .0,
+        0
+    );
+    assert!(world
+        .node
+        .classes
+        .channels
+        .set_context_bound(client, CH_3A, true));
+    assert_eq!(
+        world.control(TSG3_H, channel::CMD_SCHEDULE, &[1, 0, 0]).0,
+        0
+    );
+    // Free CH_3A with preempt failing so TSG3 has `retiring_runlist = Some(ch1_rl)`.
+    world.engine.fail = Some(("preempt", status::TIMEOUT));
+    assert_eq!(world.free(CH_3A), 0);
+    world.engine.fail = None;
+    assert_eq!(
+        world
+            .node
+            .classes
+            .channels
+            .group(client, TSG3_H)
+            .unwrap()
+            .retiring_runlist,
+        Some(ch1_rl)
+    );
+    let mut ch_3b_params = ChannelParams::workload(3, NOTIFIER, 0);
+    ch_3b_params.flags |= 1 << 6;
+    assert_eq!(world.channel(TSG3_H, CH_3B, &ch_3b_params).0, 0);
+    assert!(world
+        .node
+        .classes
+        .channels
+        .set_context_bound(client, CH_3B, true));
+
+    // Re-arm `rollback_disable_pending` on `on_runlist` CH_1.
+    world.engine.fail = Some(("runlist-begin", status::TIMEOUT));
+    world.engine.fail_extra = Some(("disable", status::TIMEOUT));
+    assert_eq!(
+        world.control(TSG1_H, channel::CMD_SCHEDULE, &[1, 0, 0]).0,
+        status::TIMEOUT.0
+    );
+    assert!(
+        world
+            .node
+            .classes
+            .channels
+            .channel(client, CH_1)
+            .unwrap()
+            .rollback_disable_pending
+    );
+
+    // While `disable` still fails, scheduling TSG3 must NOT submit a runlist with CH_1 unconfirmed.
+    world.engine.fail = Some(("disable", status::TIMEOUT));
+    world.engine.fail_extra = None;
+    world.engine.take();
+    assert_eq!(
+        world.control(TSG3_H, channel::CMD_SCHEDULE, &[1, 0, 0]).0,
+        channel::NV_ERR_BUSY_RETRY.0
+    );
+    assert!(
+        !world
+            .engine
+            .log
+            .iter()
+            .any(|e| e.starts_with("runlist-begin")),
+        "retirement reap must not build runlist while pending rollback disable fails: {:?}",
+        world.engine.log
+    );
+
+    // Once `disable` succeeds, scheduling TSG3 confirms CH_1's disable inside retirement reap,
+    // completes retirement, clears `retiring_runlist`, and schedules TSG3 without deadlocking!
+    world.engine.fail = None;
+    world.engine.take();
+    assert_eq!(
+        world.control(TSG3_H, channel::CMD_SCHEDULE, &[1, 0, 0]).0,
+        0
+    );
+    let reap_dis = world
+        .engine
+        .log
+        .iter()
+        .position(|e| e == &format!("disable ch={ch_1_id:x}"))
+        .expect("retirement reap must confirm pending rollback disable on CH_1");
+    let reap_begin = world
+        .engine
+        .log
+        .iter()
+        .position(|e| e.starts_with("runlist-begin"))
+        .expect("retirement reap must build runlist after confirming disable");
+    assert!(reap_dis < reap_begin);
+    assert!(
+        !world
+            .node
+            .classes
+            .channels
+            .channel(client, CH_1)
+            .unwrap()
+            .rollback_disable_pending
+    );
+    assert_eq!(
+        world
+            .node
+            .classes
+            .channels
+            .group(client, TSG3_H)
+            .unwrap()
+            .retiring_runlist,
+        None
+    );
+}
+
 /// The record of the original (`tools/check_rmapi_channel_binary.py`). Until that record
 /// exists this only checks that the path is given.
 #[test]

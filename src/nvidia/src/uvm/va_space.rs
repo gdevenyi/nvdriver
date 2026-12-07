@@ -315,6 +315,18 @@ pub enum SemaphorePoolMapOutcome {
     FailedRollbackUnconfirmed(NvStatus),
 }
 
+/// Allocates the next monotonic non-zero pin key for a page-tree lifetime (skipping `0` on
+/// `u64` wraparound) so reusing an RM `(client, handle)` VA-space token after a prior tree
+/// was kept never aliases UVM backing pins across distinct page-tree lifetimes.
+pub fn alloc_tree_pin_key(counter: &core::sync::atomic::AtomicU64) -> u64 {
+    loop {
+        let key = counter.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        if key != 0 {
+            return key;
+        }
+    }
+}
+
 /// Retention classification for an attached GPU VA space queried by
 /// [`Backend::semaphore_pool_retention_on_va_space`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2147,6 +2159,11 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
                 }
                 match self.gpu_va_space(gpu) {
                     Some(token) => {
+                        if backend.semaphore_pool_retention_on_va_space(range.start, token)
+                            == SemaphorePoolRetention::Held
+                        {
+                            continue;
+                        }
                         if backend
                             .semaphore_pool_unmap_user(range.start, token)
                             .is_ok()

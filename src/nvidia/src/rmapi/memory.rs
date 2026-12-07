@@ -8809,48 +8809,50 @@ mod tests {
         let mut table: Table = Table::new();
         let gpu_id = 0x300u32;
         let inc = 42u64;
-        // Distinct per-tree pin keys allocated for two SysmemPageTree lifetimes that shared the
-        // same RM `(client, handle)` VA-space token after the first tree became `TreeHold::Kept`.
-        let kept_tree_key = 1u64;
-        let second_tree_key = 2u64;
-        let kept_pages: OsToken = 0xdead_1111;
-        let second_pages: OsToken = 0xdead_2222;
-        let kept_obj = Object {
-            client: 1,
-            handle: 0x41,
-            gpu: gpu_id,
-            size: 0x2000,
-            backing: Backing::System {
-                pages: kept_pages,
-                contiguous: true,
-                cache: 0,
-                gpu_cacheable: false,
-                kernel_mapped: false,
-                shared: false,
-            },
-            p2p: 0,
-            duped: false,
-        };
-        let second_obj = Object {
-            client: 1,
-            handle: 0x42,
-            gpu: gpu_id,
-            size: 0x2000,
-            backing: Backing::System {
-                pages: second_pages,
-                contiguous: true,
-                cache: 0,
-                gpu_cacheable: false,
-                kernel_mapped: false,
-                shared: false,
-            },
-            p2p: 0,
-            duped: false,
-        };
-        table.insert(kept_obj).unwrap();
-        table.insert(second_obj).unwrap();
+        // Exercise the production monotonic pin-key allocator (`alloc_tree_pin_key`) when two
+        // `SysmemPageTree` lifetimes reuse the same RM `(client, handle)` VA-space token after
+        // the first tree becomes `TreeHold::Kept` (including wraparound skipping `0`).
+        let wrap_counter = core::sync::atomic::AtomicU64::new(u64::MAX);
+        assert_eq!(
+            crate::uvm::va_space::alloc_tree_pin_key(&wrap_counter),
+            u64::MAX
+        );
+        assert_eq!(crate::uvm::va_space::alloc_tree_pin_key(&wrap_counter), 1);
 
-        // Both trees map and quarantine external backing at the exact same GPU VA on `(gpu_id, inc)`.
+        let key_counter = core::sync::atomic::AtomicU64::new(1);
+        let kept_tree_key = crate::uvm::va_space::alloc_tree_pin_key(&key_counter);
+        let second_tree_key = crate::uvm::va_space::alloc_tree_pin_key(&key_counter);
+        assert_ne!(kept_tree_key, 0);
+        assert_ne!(second_tree_key, 0);
+        assert_ne!(kept_tree_key, second_tree_key);
+
+        let kept_pages: OsToken = 0xdead_1111;
+        let second_unmap_pages: OsToken = 0xdead_2222;
+        let second_live_pages: OsToken = 0xdead_3333;
+        let mk_obj = |handle: u32, pages: OsToken| Object {
+            client: 1,
+            handle,
+            gpu: gpu_id,
+            size: 0x2000,
+            backing: Backing::System {
+                pages,
+                contiguous: true,
+                cache: 0,
+                gpu_cacheable: false,
+                kernel_mapped: false,
+                shared: false,
+            },
+            p2p: 0,
+            duped: false,
+        };
+        let kept_obj = mk_obj(0x41, kept_pages);
+        let second_unmap_obj = mk_obj(0x42, second_unmap_pages);
+        let second_live_obj = mk_obj(0x43, second_live_pages);
+        table.insert(kept_obj).unwrap();
+        table.insert(second_unmap_obj).unwrap();
+        table.insert(second_live_obj).unwrap();
+
+        // Kept tree maps `[0x1000_0000, +0x2000)` and is promoted for `TreeHold::Kept`.
         let res1 = table.reserve_dma_quarantine_pins(1).unwrap();
         table.pin_object_for_uvm_live_mapping_incarnation(
             gpu_id,
@@ -8864,6 +8866,9 @@ mod tests {
             kept_obj,
             res1,
         );
+        // Second tree (same RM VA-space handle, distinct `pin_key`) maps TWO distinct ranges:
+        // one at the identical VA `0x1000_0000` (which will be range-unmapped) and a second live
+        // range at `0x2000_0000` (which will be released only by tree retirement).
         let res2 = table.reserve_dma_quarantine_pins(1).unwrap();
         table.pin_object_for_uvm_live_mapping_incarnation(
             gpu_id,
@@ -8874,8 +8879,21 @@ mod tests {
                 base: 0x1000_0000,
                 length: 0x2000,
             },
-            second_obj,
+            second_unmap_obj,
             res2,
+        );
+        let res3 = table.reserve_dma_quarantine_pins(1).unwrap();
+        table.pin_object_for_uvm_live_mapping_incarnation(
+            gpu_id,
+            inc,
+            false,
+            UvmPinRange {
+                gpu_va_space: second_tree_key,
+                base: 0x2000_0000,
+                length: 0x2000,
+            },
+            second_live_obj,
+            res3,
         );
         assert!(table.promote_uvm_external_range_for_kept_va_space(
             gpu_id,
@@ -8889,9 +8907,11 @@ mod tests {
         ));
         let _ = table.remove(1, 0x41);
         let _ = table.remove(1, 0x42);
+        let _ = table.remove(1, 0x43);
 
-        // Retiring the second tree (and even unmapping the identical VA range on it) MUST free
-        // ONLY `second_pages` while keeping `kept_pages` pinned for the kept tree.
+        // 1. Confirmed range unmap on the second tree IMMEDIATELY frees `second_unmap_pages`
+        //    without waiting for tree retirement, while preserving BOTH `second_live_pages` and
+        //    the kept tree's `kept_pages` at the identical VA `0x1000_0000`.
         let mut os = TrackOs {
             freed_tokens: std::vec::Vec::new(),
         };
@@ -8903,14 +8923,28 @@ mod tests {
             0x2000,
             &mut os,
         );
-        table.release_uvm_pins_for_va_space(gpu_id, inc, second_tree_key, &mut os);
-        assert_eq!(os.freed_tokens, std::vec![second_pages]);
+        assert_eq!(os.freed_tokens, std::vec![second_unmap_pages]);
+        assert!(table.has_backing_ref(second_live_obj.gpu, second_live_obj.backing));
         assert!(table.has_backing_ref(kept_obj.gpu, kept_obj.backing));
         assert!(table.has_quarantined_dma_for_gpu(gpu_id));
 
-        // Only retiring the kept tree itself releases `kept_pages`.
+        // 2. Retiring the second tree releases its remaining live pin (`second_live_pages`)
+        //    while STILL preserving the kept tree's promoted pin (`kept_pages`).
+        table.release_uvm_pins_for_va_space(gpu_id, inc, second_tree_key, &mut os);
+        assert_eq!(
+            os.freed_tokens,
+            std::vec![second_unmap_pages, second_live_pages]
+        );
+        assert!(!table.has_backing_ref(second_live_obj.gpu, second_live_obj.backing));
+        assert!(table.has_backing_ref(kept_obj.gpu, kept_obj.backing));
+        assert!(table.has_quarantined_dma_for_gpu(gpu_id));
+
+        // 3. Only retiring the kept tree itself releases `kept_pages`.
         table.release_uvm_pins_for_va_space(gpu_id, inc, kept_tree_key, &mut os);
-        assert_eq!(os.freed_tokens, std::vec![second_pages, kept_pages]);
+        assert_eq!(
+            os.freed_tokens,
+            std::vec![second_unmap_pages, second_live_pages, kept_pages]
+        );
         assert!(!table.has_backing_ref(kept_obj.gpu, kept_obj.backing));
         assert!(!table.has_quarantined_dma_for_gpu(gpu_id));
     }

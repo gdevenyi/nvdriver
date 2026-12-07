@@ -481,11 +481,6 @@ impl Backend for Mock {
             if fail_token == token {
                 self.log.push(entry);
                 if rollback_unconfirmed {
-                    if let Some(tree) = self.tree(token) {
-                        if tree.hold == TreeHold::Normal {
-                            tree.hold = TreeHold::Unstopped;
-                        }
-                    }
                     if let Some((_, pending)) =
                         self.retained_pools.iter_mut().find(|(b, _)| *b == base)
                     {
@@ -7450,6 +7445,34 @@ fn semaphore_pool_free_tracks_non_held_mapped_trees_across_held_sibling_retireme
     );
     assert_eq!(mock.retained_pools, vec![(0x3500_0000, vec![0x101, 0x102])]);
 
+    // Verify retry classification BEFORE detaching GPU A: zombie cleanup while GPU B still fails
+    // MUST retry `pool_unmap_user` ONLY on non-held GPU B (0x102) and NEVER unmap held GPU A (0x101).
+    mock.taken();
+    assert_eq!(
+        call(
+            &mut file,
+            &mut mock,
+            ioctl::UVM_CLEAN_UP_ZOMBIE_RESOURCES,
+            &[]
+        )
+        .0,
+        0
+    );
+    let log_mixed_retry = mock.taken();
+    assert!(
+        log_mixed_retry
+            .iter()
+            .any(|e| e == "pool_unmap_user 35000000 102"),
+        "cleanup must retry unmap on PendingUnmap GPU B: {log_mixed_retry:?}"
+    );
+    assert!(
+        !log_mixed_retry
+            .iter()
+            .any(|e| e == "pool_unmap_user 35000000 101"),
+        "cleanup must NEVER unmap Held GPU A: {log_mixed_retry:?}"
+    );
+    assert_eq!(mock.retained_pools, vec![(0x3500_0000, vec![0x101, 0x102])]);
+
     // Part B: GPU B's TLB invalidation succeeds during UVM_FREE(0x3600_0000).
     mock.fail_pool_unmap_user_on_token = None;
     assert_eq!(
@@ -7546,6 +7569,78 @@ fn semaphore_pool_free_tracks_non_held_mapped_trees_across_held_sibling_retireme
             &mut mock,
             ioctl::UVM_CREATE_EXTERNAL_RANGE,
             0x3500_0000,
+            0x1000
+        ),
+        0
+    );
+
+    // Part C: If a tree starts as `PendingUnmap` (failing unmap during UVM_FREE) and LATER
+    // becomes `Held` (unconfirmed channel stop on GPU B), subsequent zombie cleanup or
+    // overlapping allocation MUST skip `pool_unmap_user` on the now-held tree and keep the VA
+    // reserved until GPU B detaches.
+    assert_eq!(pool(&mut file, &mut mock, 0x3700_0000, 0x1000, &[], 0), 0);
+    mock.fail_pool_unmap_user_on_token = Some(0x102);
+    assert_eq!(
+        range(&mut file, &mut mock, ioctl::UVM_FREE, 0x3700_0000, 0x1000),
+        0
+    );
+    assert_eq!(mock.retained_pools, vec![(0x3700_0000, vec![0x102])]);
+    mock.channels = vec![(0x61, Some(6), vec![resource(0, 0x1000, 0x2000, 0x1000)])];
+    assert_eq!(
+        register_channel(&mut file, &mut mock, &UUID_B, 0x61, 0x4100_0000, 0x10_0000),
+        0
+    );
+    mock.stop_replies = Some([Err(ETIMEDOUT), Err(ETIMEDOUT)]);
+    assert_eq!(unregister_channel(&mut file, &mut mock, 0x61), 0);
+    // Clear the transient unmap fault: even though unmap would succeed now, GPU B is `Held` so
+    // cleanup MUST skip unmapping and preserve the VA reservation until GPU B detaches.
+    mock.fail_pool_unmap_user_on_token = None;
+    mock.taken();
+    assert_eq!(
+        call(
+            &mut file,
+            &mut mock,
+            ioctl::UVM_CLEAN_UP_ZOMBIE_RESOURCES,
+            &[]
+        )
+        .0,
+        0
+    );
+    let log_held_skip = mock.taken();
+    assert!(
+        !log_held_skip
+            .iter()
+            .any(|e| e == "pool_unmap_user 37000000 102"),
+        "cleanup must skip unmapping a PendingUnmap pool once its tree became Held: {log_held_skip:?}"
+    );
+    assert_eq!(mock.retained_pools, vec![(0x3700_0000, vec![0x102])]);
+    assert_eq!(
+        range(
+            &mut file,
+            &mut mock,
+            ioctl::UVM_CREATE_EXTERNAL_RANGE,
+            0x3700_0000,
+            0x1000
+        ),
+        IN_USE
+    );
+    // Detaching GPU B keeps tree 0x102 whole and releases the VA reservation in VaSpace.
+    assert_eq!(
+        call(
+            &mut file,
+            &mut mock,
+            ioctl::UVM_UNREGISTER_GPU_VASPACE,
+            &[(0, &UUID_B)]
+        )
+        .0,
+        0
+    );
+    assert_eq!(
+        range(
+            &mut file,
+            &mut mock,
+            ioctl::UVM_CREATE_EXTERNAL_RANGE,
+            0x3700_0000,
             0x1000
         ),
         0

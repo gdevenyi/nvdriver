@@ -504,21 +504,34 @@ unsafe fn unmap_and_free_alloc(
             return NvStatus(0x65).0;
         }
         if hw_mapped && pde3 != 0 && pde0 != 0 {
+            let alloc_inc = iface
+                .live_alloc_gpu_incarnation(va_space, gpu_va)
+                .map_or(0, |(_, inc)| inc);
             match unsafe {
-                crate::rmapi_node::uvm_hw_unmap_range(gpu_id, pde3, pde0, gpu_va, length)
+                crate::rmapi_node::uvm_hw_unmap_range_for_incarnation(
+                    gpu_id, alloc_inc, pde3, pde0, gpu_va, length,
+                )
             } {
-                crate::rmapi_node::UvmMapOutcome::Ok => {
+                crate::rmapi_node::UvmIncarnationUnmapOutcome::StaleQuiesced
+                | crate::rmapi_node::UvmIncarnationUnmapOutcome::Outcome(
+                    crate::rmapi_node::UvmMapOutcome::Ok,
+                ) => {
                     iface.memory_free(va_space, gpu_va);
                     iface.release_internal_gpu_va(gpu_va, length);
                     return NvStatus::OK.0;
                 }
-                crate::rmapi_node::UvmMapOutcome::FailedRolledBack => {
+                crate::rmapi_node::UvmIncarnationUnmapOutcome::StaleUnconfirmed
+                | crate::rmapi_node::UvmIncarnationUnmapOutcome::Outcome(
+                    crate::rmapi_node::UvmMapOutcome::FailedRolledBack,
+                ) => {
                     if !iface.quarantine_memory_alloc(va_space, gpu_va, gpu_id, false) {
                         iface.mark_vas_quarantine_overflow(va_space);
                     }
                     return NvStatus(0x65).0;
                 }
-                crate::rmapi_node::UvmMapOutcome::FailedUnconfirmedRollback { ptes_cleared } => {
+                crate::rmapi_node::UvmIncarnationUnmapOutcome::Outcome(
+                    crate::rmapi_node::UvmMapOutcome::FailedUnconfirmedRollback { ptes_cleared },
+                ) => {
                     if !iface.quarantine_memory_alloc(va_space, gpu_va, gpu_id, ptes_cleared) {
                         iface.mark_vas_quarantine_overflow(va_space);
                     }

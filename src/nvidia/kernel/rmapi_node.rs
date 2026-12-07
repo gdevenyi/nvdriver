@@ -2186,16 +2186,26 @@ pub(crate) unsafe fn stop_channel_context(
             let mut hw_disabled = false;
             if let Some(eng) = pool.by_gpu_mut(info.gpu) {
                 if eng.active {
-                    let (evict_st, ccsr_disabled) =
+                    let (evict_st, ccsr_outcome) =
                         eng.evict_ctx_checked(info.gpu, info.group_id, info.id, info.instance);
                     if evict_st != nv_rs_core::rmapi::status::OK {
-                        // Preserve CCSR re-enable intent if CCSR disable confirmed before TSG
-                        // preempt or PRAMIN WFI clear failed, while still reporting Unconfirmed.
-                        if ccsr_disabled {
-                            let _ = node
-                                .classes
-                                .channels
-                                .mark_channel_ccsr_disabled_unconfirmed(client, handle);
+                        // Preserve CCSR re-enable intent if CCSR disable confirmed or may have
+                        // disabled an enabled channel, passing `confirmed_disabled` explicitly so
+                        // `PossibleDisable` (readback failed) never clears `rollback_disable_pending`.
+                        match ccsr_outcome {
+                            crate::rmapi_engine::CcsrDisableOutcome::ConfirmedDisabled => {
+                                let _ = node
+                                    .classes
+                                    .channels
+                                    .mark_channel_ccsr_disabled_unconfirmed(client, handle, true);
+                            }
+                            crate::rmapi_engine::CcsrDisableOutcome::PossibleDisable => {
+                                let _ = node
+                                    .classes
+                                    .channels
+                                    .mark_channel_ccsr_disabled_unconfirmed(client, handle, false);
+                            }
+                            crate::rmapi_engine::CcsrDisableOutcome::NotDisabled => {}
                         }
                         return ChannelStop::Unconfirmed;
                     }
@@ -3311,6 +3321,84 @@ pub(crate) unsafe fn uvm_hw_unmap_range(
     _bytes: u64,
 ) -> UvmMapOutcome {
     UvmMapOutcome::Ok
+}
+
+/// Outcome of an incarnation-checked UVM bridge hardware unmap.
+pub(crate) enum UvmIncarnationUnmapOutcome {
+    /// Active engine matched `expected_incarnation` (or `expected_incarnation == 0`) and ran.
+    Outcome(UvmMapOutcome),
+    /// Allocation belongs to a prior PCI incarnation already confirmed quiesced: release
+    /// software/VA state without dispatching to replacement hardware.
+    StaleQuiesced,
+    /// Allocation belongs to a prior PCI incarnation not confirmed quiesced (or no matching
+    /// active engine): quarantine without touching replacement hardware.
+    StaleUnconfirmed,
+}
+
+/// Atomically verifies under `nv_rs_rmapi_node_lock` that `gpu_id`'s active PCI incarnation
+/// matches `expected_incarnation` before dispatching `uvm_unmap_range`, preventing a late
+/// bridge `MemoryFree` from unmapping PTEs on replacement hardware at the same `gpu_id`.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn uvm_hw_unmap_range_for_incarnation(
+    gpu_id: u32,
+    expected_incarnation: u64,
+    pde3: u64,
+    pde0: u64,
+    va_base: u64,
+    bytes: u64,
+) -> UvmIncarnationUnmapOutcome {
+    unsafe extern "C" {
+        fn nv_rs_rmapi_node_lock();
+        fn nv_rs_rmapi_node_unlock();
+    }
+    unsafe {
+        nv_rs_rmapi_node_lock();
+        let res = {
+            let engines = &mut *ptr::addr_of_mut!(LIVE_ENGINES);
+            if expected_incarnation != 0 {
+                let cur = engines.current_incarnation_pub(gpu_id);
+                if cur != expected_incarnation {
+                    if is_gpu_confirmed_quiesced_locked(gpu_id, expected_incarnation) {
+                        UvmIncarnationUnmapOutcome::StaleQuiesced
+                    } else {
+                        UvmIncarnationUnmapOutcome::StaleUnconfirmed
+                    }
+                } else {
+                    match engines.by_gpu_mut(gpu_id) {
+                        Some(eng) => UvmIncarnationUnmapOutcome::Outcome(
+                            eng.uvm_unmap_range(pde3, pde0, va_base, bytes),
+                        ),
+                        None => UvmIncarnationUnmapOutcome::StaleUnconfirmed,
+                    }
+                }
+            } else {
+                match engines.by_gpu_mut(gpu_id) {
+                    Some(eng) => UvmIncarnationUnmapOutcome::Outcome(
+                        eng.uvm_unmap_range(pde3, pde0, va_base, bytes),
+                    ),
+                    None => UvmIncarnationUnmapOutcome::Outcome(
+                        UvmMapOutcome::FailedUnconfirmedRollback {
+                            ptes_cleared: false,
+                        },
+                    ),
+                }
+            }
+        };
+        nv_rs_rmapi_node_unlock();
+        res
+    }
+}
+
+#[cfg(nv_rs_edu_guest)]
+pub(crate) unsafe fn uvm_hw_unmap_range_for_incarnation(
+    _gpu_id: u32,
+    _expected_incarnation: u64,
+    _pde3: u64,
+    _pde0: u64,
+    _va_base: u64,
+    _bytes: u64,
+) -> UvmIncarnationUnmapOutcome {
+    UvmIncarnationUnmapOutcome::Outcome(UvmMapOutcome::Ok)
 }
 
 #[cfg(not(nv_rs_edu_guest))]

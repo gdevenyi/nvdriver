@@ -424,6 +424,18 @@ pub enum UvmMapOutcome {
     FailedUnconfirmedRollback { ptes_cleared: bool },
 }
 
+/// CCSR disable verification outcome returned by [`LiveEngine::evict_ctx_checked`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CcsrDisableOutcome {
+    /// Disable write failed or readback showed `ENABLE` still set (or channel was already off).
+    NotDisabled,
+    /// Disable write succeeded on a previously enabled channel, but readback failed so `ENABLE`
+    /// being clear is unconfirmed; preserve resume intent without clearing pending rollback disable.
+    PossibleDisable,
+    /// Write and readback both succeeded and confirmed CCSR `ENABLE == 0`.
+    ConfirmedDisabled,
+}
+
 /// Outcome of migrating a UVM VA space's root page directory (`uvm_set_page_directory`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SetPageDirOutcome {
@@ -996,7 +1008,15 @@ impl LiveEngine {
             return (false, false);
         };
         let was_enabled = (cur & 1) != 0;
-        if !self.wr32_checked(reg, cur | 0x800) {
+        let wrote = if self.arch_mode.is_legacy_8b_runlist() {
+            match legacy_fifo::ccsr_disable_mmio(channel, cur) {
+                MmioOp::Write32 { reg, val } => self.wr32_checked(u64::from(reg), val),
+                _ => false,
+            }
+        } else {
+            self.wr32_checked(reg, cur | 0x800)
+        };
+        if !wrote {
             return (false, false);
         }
         match self.rd32_checked(reg) {
@@ -1011,10 +1031,12 @@ impl LiveEngine {
     }
 
     /// Disables `channel` in CCSR (with readback verification), preempts its TSG, and clears
-    /// `NV_RAMIN_ENGINE_WFI_PTR` (`instance + 0x210/0x214`). Returns `(status, ccsr_disabled)`
-    /// so callers preserve resume intent if an enabled channel's disable write may have
-    /// succeeded (even when readback fails) or if CCSR disable confirmed before TSG preemption
-    /// or PRAMIN clear failed, while keeping status unconfirmed until stop verification succeeds.
+    /// `NV_RAMIN_ENGINE_WFI_PTR` (`instance + 0x210/0x214`). Returns `(status, ccsr_outcome)`
+    /// distinguishing:
+    /// - `ConfirmedDisabled`: CCSR readback confirmed `ENABLE == 0` (even if a later step failed).
+    /// - `PossibleDisable`: write succeeded on a previously enabled channel but readback failed,
+    ///   so callers preserve resume intent WITHOUT treating rollback disable as confirmed.
+    /// - `NotDisabled`: disable did not succeed and did not possibly disable an enabled channel.
     #[inline(never)]
     pub fn evict_ctx_checked(
         &mut self,
@@ -1022,24 +1044,31 @@ impl LiveEngine {
         group: u32,
         channel: u32,
         instance: Instance,
-    ) -> (NvStatus, bool) {
+    ) -> (NvStatus, CcsrDisableOutcome) {
         let (disabled, resume_intent) = self.disable_channel_detailed(channel);
         if !disabled {
-            return (NvStatus(0x65), resume_intent);
+            return (
+                NvStatus(0x65),
+                if resume_intent {
+                    CcsrDisableOutcome::PossibleDisable
+                } else {
+                    CcsrDisableOutcome::NotDisabled
+                },
+            );
         }
         let preempt = self.preempt_group(gpu, group, true, None);
         if preempt != status::OK && preempt != status::NOT_SUPPORTED {
-            return (preempt, true);
+            return (preempt, CcsrDisableOutcome::ConfirmedDisabled);
         }
         self.flush_bus();
         if !self.pramin_write32_checked(instance.address + 0x210, 0x4)
             || !self.pramin_write32_checked(instance.address + 0x214, 0)
         {
-            return (status::RESOURCE_LOST, true);
+            return (status::RESOURCE_LOST, CcsrDisableOutcome::ConfirmedDisabled);
         }
         match self.flush_bus_checked() {
-            Ok(()) => (status::OK, true),
-            Err(err) => (err, true),
+            Ok(()) => (status::OK, CcsrDisableOutcome::ConfirmedDisabled),
+            Err(err) => (err, CcsrDisableOutcome::ConfirmedDisabled),
         }
     }
 
@@ -6841,12 +6870,10 @@ impl Engine for LiveEngine {
     }
 
     fn disable(&mut self, _gpu: u32, channel: u32) -> NvStatus {
-        let reg = CCSR_BASE + 4 + 8 * u64::from(channel);
-        let cur = self.rd32(reg);
-        if self.arch_mode.is_legacy_8b_runlist() {
-            self.exec_legacy_mmio(legacy_fifo::ccsr_disable_mmio(channel, cur));
-        } else {
-            self.wr32(reg, cur | 0x800);
+        // Confirm CCSR ENABLE (bit 0) is clear via checked write + readback so an unconfirmed
+        // disable never clears `rollback_disable_pending` or allows submit-only retries.
+        if !self.disable_channel_checked(channel) {
+            return status::RESOURCE_LOST;
         }
         status::OK
     }
