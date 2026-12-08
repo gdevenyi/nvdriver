@@ -44,6 +44,40 @@ def _read_optional_text(path, default):
         return default
 
 
+def _firmware_suffixes():
+    # Compressed forms the kernel's firmware loader reads, as in nv_rs_firmware_installed
+    # (kernel-open/nvidia/ga10x_adapter.c). Without a readable kernel config, accept both.
+    release = os.uname().release
+    config = ''
+    try:
+        import gzip
+        config = gzip.open('/proc/config.gz', 'rt').read()
+    except OSError:
+        config = _read_optional_text(pathlib.Path(f'/boot/config-{release}'), '')
+    if not config:
+        return ['', '.zst', '.xz']
+    major, minor = (int(x) for x in release.split('.')[:2])
+    suffixes = ['']
+    if 'CONFIG_FW_LOADER_COMPRESS_ZSTD=y' in config:
+        suffixes.append('.zst')
+    if 'CONFIG_FW_LOADER_COMPRESS_XZ=y' in config or (
+            'CONFIG_FW_LOADER_COMPRESS=y' in config and (major, minor) < (5, 19)):
+        suffixes.append('.xz')
+    return suffixes
+
+
+def _gsp_firmware_installed(version):
+    # Same directories and order as nv_rs_firmware_installed: firmware_class.path when set, then
+    # /lib/firmware/updates/<release>, /lib/firmware/updates, /lib/firmware/<release>, /lib/firmware.
+    release = os.uname().release
+    custom = _read_optional_text(pathlib.Path('/sys/module/firmware_class/parameters/path'), '').rstrip('\n/')
+    roots = ([custom] if custom else []) + [f'/lib/firmware/updates/{release}', '/lib/firmware/updates',
+                                            f'/lib/firmware/{release}', '/lib/firmware']
+    names = [f'{ns}/{version}/gsp_{chip}.bin' for ns in ('nvidia', 'nvdriver') for chip in ('ga10x', 'tu10x')]
+    suffixes = _firmware_suffixes()
+    return any(os.path.isfile(f'{root}/{name}{suffix}') for name in names for root in roots for suffix in suffixes)
+
+
 def expected_default_version():
     p = pathlib.Path('/sys/module/nvidia_rs/parameters')
     dv = _read_optional_text(p / 'driver_version', '580.178.04')
@@ -51,6 +85,10 @@ def expected_default_version():
         # Mirror nv_rs_core::rmapi::client::default_auto_driver_version: with ga10x_gsp
         # enabled (the default) GA10x GSP-RM always boots an R580 image, so auto is 580.
         ga10x_gsp = _read_optional_text(p / 'ga10x_gsp', 'Y').lower() in ('y', '1', 'true')
+        # Mirror auto_default_version_for_abi in kernel/rmapi_node.rs: with ga10x_gsp enabled and
+        # no 580.178.04 GSP-RM image installed, a host carrying 580.196.07 images answers 580.196.07.
+        if ga10x_gsp and not _gsp_firmware_installed('580.178.04') and _gsp_firmware_installed('580.196.07'):
+            return b'580.196.07'
         abi = _read_optional_text(p / 'gsp_abi', '620')
         return b'580.178.04' if ga10x_gsp or abi == '580' else b'620.73.04'
     return dv.encode()
