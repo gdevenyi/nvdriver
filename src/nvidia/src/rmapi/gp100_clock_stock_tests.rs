@@ -46,10 +46,34 @@ fn gp100_p0_rows_8_and_9_match_the_recorded_domain_order() {
 
     // Status answer (0x74c): the second value of each pair is the status
     // maximum for a range's max slot and 0 for a fixed clock.
-    assert_eq!(word(&status_buf, 0x74c + 8 * 0x1c + 8), 648_000, "row 8 second min");
-    assert_eq!(word(&status_buf, 0x74c + 8 * 0x1c + 16), 1_080_000, "row 8 second max");
-    assert_eq!(word(&status_buf, 0x74c + 8 * 0x1c + 24), 810_000, "row 8 second nominal");
-    assert_eq!(word(&status_buf, 0x74c + 9 * 0x1c + 8), 0, "row 9 second min");
-    assert_eq!(word(&status_buf, 0x74c + 9 * 0x1c + 16), 0, "row 9 second max");
-    assert_eq!(word(&status_buf, 0x74c + 9 * 0x1c + 24), 0, "row 9 second nominal");
+    assert_eq!(
+        word(&status_buf, 0x74c + 8 * 0x1c + 8),
+        648_000,
+        "row 8 second min"
+    );
+    assert_eq!(
+        word(&status_buf, 0x74c + 8 * 0x1c + 16),
+        1_080_000,
+        "row 8 second max"
+    );
+    assert_eq!(
+        word(&status_buf, 0x74c + 8 * 0x1c + 24),
+        810_000,
+        "row 8 second nominal"
+    );
+    assert_eq!(
+        word(&status_buf, 0x74c + 9 * 0x1c + 8),
+        0,
+        "row 9 second min"
+    );
+    assert_eq!(
+        word(&status_buf, 0x74c + 9 * 0x1c + 16),
+        0,
+        "row 9 second max"
+    );
+    assert_eq!(
+        word(&status_buf, 0x74c + 9 * 0x1c + 24),
+        0,
+        "row 9 second nominal"
+    );
 }
