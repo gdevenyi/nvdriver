@@ -104,10 +104,10 @@ def expected_default_versions():
         if has_178 is True:
             return (fallback,)
         has_196 = _gsp_firmware_installed('580.196.07')
+        if has_196 is False:
+            return (fallback,)
         if has_178 is False and has_196 is True:
             return (b'580.196.07',)
-        if has_178 is False and has_196 is False:
-            return (fallback,)
         return (b'580.196.07', fallback)
     return (dv.encode(),)
 
