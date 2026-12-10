@@ -8,8 +8,28 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tools"))
+REPO = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(REPO / "tools"))
 from qualification_cargo import prepare, run
+
+_saved_toolchain = None
+
+
+def setUpModule():
+    # The fixtures run cargo in temporary checkouts outside the repository, where its
+    # rust-toolchain.toml does not apply. On a rustup host without a default toolchain cargo
+    # then refuses to run, so pin the repository's channel unless the caller already chose one.
+    global _saved_toolchain
+    import tomllib
+    _saved_toolchain = os.environ.get("RUSTUP_TOOLCHAIN")
+    if _saved_toolchain is None:
+        channel = tomllib.loads((REPO / "rust-toolchain.toml").read_text())["toolchain"]["channel"]
+        os.environ["RUSTUP_TOOLCHAIN"] = channel
+
+
+def tearDownModule():
+    if _saved_toolchain is None:
+        os.environ.pop("RUSTUP_TOOLCHAIN", None)
 
 
 @unittest.skipUnless(all(shutil.which(t) for t in ("cargo", "rustc", "git")),
